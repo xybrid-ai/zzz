@@ -1,0 +1,171 @@
+.github/workflows/ci.yml
+  s_28b1349e061c3e::t_6e692dadaf61f6 1-88
+.gitignore
+  s_28b1349e061c3e::t_72ac5b03c4bb2e 1-7
+ARTWORK.md
+  s_28b1349e061c3e::t_4e41ee577dc35a 1-50
+BINARY_CONTRACT.md
+  s_28b1349e061c3e::t_1683c84d17e6c1 1-75
+LICENSE
+  s_28b1349e061c3e::t_eeb7e68b9c2b15 1-201
+NOTICE
+  s_28b1349e061c3e::t_e088c89354a823 1-28
+README.md
+  s_28b1349e061c3e::t_94233077176301 1-129
+build.zig
+  s_28b1349e061c3e::t_36d3987293a187 1-11
+build.zig.zon
+  s_28b1349e061c3e::t_f4a0bc8dce170c 1-18
+build_support.zig
+  s_28b1349e061c3e::t_8a362f19f8e1a6 1-244
+shared/engine_contract.zig
+  s_28b1349e061c3e::t_19bfd2516a3880 1-186
+shared/gguf_metadata.zig
+  s_28b1349e061c3e::t_66804f8caebac6 1-181
+shared/mmap_reader.zig
+  s_28b1349e061c3e::t_848b380bdd2a2d 1-116
+shared/net_compat.zig
+  s_28b1349e061c3e::t_386d5a509ba78d 1-390
+shared/proto.zig
+  s_28b1349e061c3e::t_7ec9334b89ce55 1-1442
+shared/recap_bars.zig
+  s_28b1349e061c3e::t_2f3b1c333ee818 1-242
+shared/time_compat.zig
+  s_28b1349e061c3e::t_b0443f0e414cc7 1-58
+zzzbench/bundle.zig
+  s_28b1349e061c3e::t_554b597131d7d5 1-107
+zzzbench/cli.zig
+  s_28b1349e061c3e::t_4255b5aca98427 1-678
+zzzbench/comparison.zig
+  s_28b1349e061c3e::t_70334ad9b4ad31 1-1105
+zzzbench/comparison_receipt.zig
+  s_28b1349e061c3e::t_6560477e5b2409 1-454
+zzzbench/comparison_report.zig
+  s_28b1349e061c3e::t_7a00b5bcdfc9dd 1-183
+zzzbench/device_comparison.zig
+  s_28b1349e061c3e::t_0fed5987593a0a 1-88
+zzzbench/device_picker.zig
+  s_28b1349e061c3e::t_6cf794e1bbe1e1 1-313
+zzzbench/discovery/android.zig
+  s_28b1349e061c3e::t_e92e63902a380c 1-366
+zzzbench/discovery/bootstrap_android.zig
+  s_28b1349e061c3e::t_dfef57468d28aa 1-615
+zzzbench/discovery/candidate.zig
+  s_28b1349e061c3e::t_f8917593da05f6 1-96
+zzzbench/discovery/catalog.zig
+  s_28b1349e061c3e::t_b2e326efd0b12f 1-129
+zzzbench/discovery/device.zig
+  s_28b1349e061c3e::t_39a56d3c921771 1-45
+zzzbench/discovery/ios.zig
+  s_28b1349e061c3e::t_b10f8f5cd76add 1-350
+zzzbench/discovery/setup.zig
+  s_28b1349e061c3e::t_adb66c555738a2 1-346
+zzzbench/engine.zig
+  s_28b1349e061c3e::t_7d9627368b5632 1-594
+zzzbench/engine_command.zig
+  s_28b1349e061c3e::t_d053b930baea36 1-267
+zzzbench/engine_manifest.zig
+  s_28b1349e061c3e::t_b29c7d0f19ed77 1-637
+zzzbench/engine_parser.zig
+  s_28b1349e061c3e::t_85ef1e17e062fe 1-522
+zzzbench/engine_registry.zig
+  s_28b1349e061c3e::t_5960e2213c597c 1-356
+zzzbench/engines/llamacpp-depth.toml
+  s_28b1349e061c3e::t_55b6635fae72f2 1-23
+zzzbench/engines/llamacpp.toml
+  s_28b1349e061c3e::t_c3b203f56c369c 1-21
+zzzbench/engines/zzz.toml
+  s_28b1349e061c3e::t_247c23fd3a22c7 1-21
+zzzbench/exec_client.zig
+  s_28b1349e061c3e::t_3ec3e86365e59d 1-585
+zzzbench/keys.zig
+  s_28b1349e061c3e::t_9dadf8caa9c7c6 1-119
+zzzbench/logos_preview.zig
+  s_28b1349e061c3e::t_dff9a420a02067 1-109
+zzzbench/main.zig
+  s_28b1349e061c3e::t_93554c0ee21b81 1-3578
+zzzbench/measurement_stats.zig
+  s_28b1349e061c3e::t_9198ad5c24513f 1-47
+zzzbench/model_catalog.zig
+  s_28b1349e061c3e::t_5a43805300f570 1-413
+zzzbench/model_picker.zig
+  s_28b1349e061c3e::t_7c89f031799558 1-79
+zzzbench/model_sync.zig
+  s_28b1349e061c3e::t_e424472813db28 1-451
+zzzbench/output.zig
+  s_28b1349e061c3e::t_7b1c802800e5f0 1-173
+zzzbench/params_editor.zig
+  s_28b1349e061c3e::t_53d6a6b9039b64 1-112
+zzzbench/peer.zig
+  s_28b1349e061c3e::t_91fcef5035dc00 1-198
+zzzbench/probe_test.zig
+  s_28b1349e061c3e::t_0555859ed5a7d7 1-201
+zzzbench/run_policy.zig
+  s_28b1349e061c3e::t_1bd25f33cee587 1-272
+zzzbench/series.zig
+  s_28b1349e061c3e::t_af8c7da19088b9 1-21
+zzzbench/testdata/engine-v1.sh
+  s_28b1349e061c3e::t_fda818b7ec8e0a 1-8
+zzzbench/testdata/invalid-engine.toml
+  s_28b1349e061c3e::t_a1685035c24d50 1-7
+zzzbench/testdata/json-object.json
+  s_28b1349e061c3e::t_c32624e58809d8 1-5
+zzzbench/testdata/llama-bench.json
+  s_28b1349e061c3e::t_e01115ad84142e 1-20
+zzzbench/tests.zig
+  s_28b1349e061c3e::t_0768be08f2edca 1-55
+zzzbench/tty.zig
+  s_28b1349e061c3e::t_08dd18988d38ed 1-43
+zzzbench/ui/comparison_screen.zig
+  s_28b1349e061c3e::t_04a6578a0f4885 1-550
+zzzbench/ui/credit.zig
+  s_28b1349e061c3e::t_98bdbde801e93a 1-348
+zzzbench/ui/dashboard.zig
+  s_28b1349e061c3e::t_6ecbaafae5fe27 1-1494
+zzzbench/ui/export.zig
+  s_28b1349e061c3e::t_583c3c6ccef692 1-216
+zzzbench/ui/hero.zig
+  s_28b1349e061c3e::t_488430c69452d9 1-1160
+zzzbench/ui/logo_art.zig
+  s_28b1349e061c3e::t_39d8bdfc88dde1 1-968
+zzzbench/ui/logos.zig
+  s_28b1349e061c3e::t_64cf9dc8be9571 1-198
+zzzbench/ui/output.zig
+  s_28b1349e061c3e::t_ca021400c425a5 1-406
+zzzbench/ui/peer_band.zig
+  s_28b1349e061c3e::t_fd6eebbd428bf7 1-618
+zzzbench/ui/picker_screen.zig
+  s_28b1349e061c3e::t_e388a79ab3c28d 1-1015
+zzzbench/ui/race.zig
+  s_28b1349e061c3e::t_6735f8f76c67ff 1-584
+zzzbench/ui/splash.zig
+  s_28b1349e061c3e::t_5a7a2b85e4b888 1-301
+zzzbench/ui/state.zig
+  s_28b1349e061c3e::t_c6663600bf6d59 1-149
+zzzbench/ui/stats.zig
+  s_28b1349e061c3e::t_ff88c487c46d5f 1-389
+zzzbench/ui/testdata/dashboard.golden
+  s_28b1349e061c3e::t_eb1e3e491aabb0 1-779
+zzzbench/ui/theme.zig
+  s_28b1349e061c3e::t_22d7145585682c 1-140
+zzzbench/ui/title_bar.zig
+  s_28b1349e061c3e::t_699f9698db82db 1-376
+zzzbench/wire.zig
+  s_28b1349e061c3e::t_a2b0098f81f12b 1-470
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.6.15",
+  "base_commit_sha": "a0fced1aade0c2fdfce539415c0fd4ddcd908839",
+  "prompts": {},
+  "sessions": {
+    "s_28b1349e061c3e": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a0d1e7-def6-72b0-80e2-e885ecfb92aa",
+        "model": "gpt-6-astra"
+      },
+      "human_author": "Glenn Sonna <kenpachi.os@gmail.com>"
+    }
+  }
+}
