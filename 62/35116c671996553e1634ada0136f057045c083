@@ -1,0 +1,33 @@
+.github/pull_request_template.md
+  s_8c30a7e17e0de9::t_a50f35a9f0a7b2 1-20
+.github/workflows/ci.yml
+  s_8c30a7e17e0de9::t_847f237fdfe051 3-4
+CONTRIBUTING.md
+  s_8c30a7e17e0de9::t_9573616a71c3fa 1-94
+README.md
+  s_8c30a7e17e0de9::t_95ce6371cd314c 8-24,107-108
+build.zig.zon
+  s_8c30a7e17e0de9::t_77cc78a1fed1cc 8-9,16
+docs/adapters.md
+  s_8c30a7e17e0de9::t_f551ff2e020f41 1-148
+docs/architecture.md
+  s_8c30a7e17e0de9::t_6cb552ed36e4ae 1-68
+zzzbench/main.zig
+  s_8c30a7e17e0de9::t_87937307666325 16,23
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.6.15",
+  "base_commit_sha": "6235116c671996553e1634ada0136f057045c083",
+  "prompts": {},
+  "sessions": {
+    "s_8c30a7e17e0de9": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "01a0d1e7-def6-72b0-80e2-e885ecfb92aa",
+        "model": "unknown"
+      },
+      "human_author": "Glenn Sonna <kenpachi.os@gmail.com>"
+    }
+  }
+}
