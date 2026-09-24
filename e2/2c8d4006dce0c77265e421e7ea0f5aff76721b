@@ -1,0 +1,50 @@
+README.md
+  s_28b1349e061c3e::t_882ac67f99203a 1,3-4,6-16
+  s_28b1349e061c3e::t_63d016dc1dccd9 17-27,33,123
+docs/architecture.md
+  s_28b1349e061c3e::t_882ac67f99203a 3-16
+  s_28b1349e061c3e::t_4a906e640ba73f 17-37,60-69,72
+CONTRIBUTING.md
+  s_28b1349e061c3e::t_882ac67f99203a 1,3-9
+  s_28b1349e061c3e::t_164d1975bb61af 22,34,50,55-57,62-63,69,80-81
+.github/pull_request_template.md
+  s_28b1349e061c3e::t_3162a68b4af819 9-10
+.github/workflows/ci.yml
+  s_28b1349e061c3e::t_055f288ca158d4 1,84-85
+AGENTS.md
+  s_28b1349e061c3e::t_0122b1fa8d4698 1-28
+ARTWORK.md
+  s_28b1349e061c3e::t_3b6dfb5322fba7 3,50
+build.zig.zon
+  s_28b1349e061c3e::t_0ed6532b75cde5 2,4,16
+build_support.zig
+  s_28b1349e061c3e::t_d99d2636a734c3 1,24,26,32,38,45,51,55-57,65-68,90,102-103,108,135
+docs/adapters.md
+  s_28b1349e061c3e::t_7e347b22228bae 5,144
+docs/engine.md
+  s_28b1349e061c3e::t_01cacbe92661cb 1-41
+docs/installation.md
+  s_28b1349e061c3e::t_7b5ac1801642ca 1-42
+runtime/README.md
+  s_28b1349e061c3e::t_39f64570df7823 1-21
+tools/zzzbench/tests.zig
+  s_28b1349e061c3e::t_d77eefcb8f6d76 3
+tools/zzzbench/ui/dashboard.zig
+  s_28b1349e061c3e::t_cc4d54f0e80764 656,661
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.6.15",
+  "base_commit_sha": "e22c8d4006dce0c77265e421e7ea0f5aff76721b",
+  "prompts": {},
+  "sessions": {
+    "s_28b1349e061c3e": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a0d1e7-def6-72b0-80e2-e885ecfb92aa",
+        "model": "gpt-6-astra"
+      },
+      "human_author": "Glenn Sonna <kenpachi.os@gmail.com>"
+    }
+  }
+}
