@@ -1,0 +1,44 @@
+README.md
+  s_28b1349e061c3e::t_882ac67f99203a 17
+  s_28b1349e061c3e::t_950eb7a3e9e46c 18-19
+tools/zzzbench/ui/test_marks.zig
+  s_28b1349e061c3e::t_58260735b7e031 1-12,15-30
+  s_28b1349e061c3e::t_ddbf24602df880 13
+  s_28b1349e061c3e::t_aa4c27ba4cc62c 14
+tools/zzzbench/main.zig
+  s_28b1349e061c3e::t_2127739764abf1 14,105,108
+AGENTS.md
+  s_28b1349e061c3e::t_452dbbc96fae5a 27-30
+ARTWORK.md
+  s_28b1349e061c3e::t_c168eb2781eeb9 1,3-6,8-10,12-15
+CONTRIBUTING.md
+  s_28b1349e061c3e::t_ea23d06a9fdfe4 28
+NOTICE
+  s_28b1349e061c3e::t_5089959596f457 1,3-5,7-9
+tools/zzzbench/cli.zig
+  s_28b1349e061c3e::t_3eb07e88f5cda0 150-157,468,471-475,478
+tools/zzzbench/logos_preview.zig
+  s_28b1349e061c3e::t_d71ac367c8cd4d 1,5,8,12,15-16,19-20
+tools/zzzbench/ui/dashboard.zig
+  s_28b1349e061c3e::t_852c96b57257f1 21,1184,1192,1198,1202,1204,1214,1301-1302
+tools/zzzbench/ui/hero.zig
+  s_28b1349e061c3e::t_ca06f007926662 517,1142
+tools/zzzbench/ui/logos.zig
+  s_28b1349e061c3e::t_3b209b7b176e16 1-2,14,18,22,24,32,45-47,50,53-55
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.6.15",
+  "base_commit_sha": "be868aff10636e806d247452e551fdf06c4b9da5",
+  "prompts": {},
+  "sessions": {
+    "s_28b1349e061c3e": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a0d1e7-def6-72b0-80e2-e885ecfb92aa",
+        "model": "gpt-6-astra"
+      },
+      "human_author": "Glenn Sonna <kenpachi.os@gmail.com>"
+    }
+  }
+}
