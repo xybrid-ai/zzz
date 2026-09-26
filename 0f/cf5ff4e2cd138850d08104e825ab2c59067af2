@@ -1,0 +1,68 @@
+tools/zzzbench/wire.zig
+  s_8533ac58dfcb7e::t_48b7529244f2cf 329-330
+tools/zzzbench/ui/dashboard.zig
+  s_8533ac58dfcb7e::t_069c961ed0eea5 91
+tools/zzzbench/run_policy.zig
+  s_8533ac58dfcb7e::t_1d468c988df080 12-13,18-19
+tools/zzzbench/exec_client.zig
+  s_8533ac58dfcb7e::t_1d468c988df080 546
+tools/zzzbench/discovery/android.zig
+  s_8533ac58dfcb7e::t_48b7529244f2cf 229
+tools/zzzbench/peer.zig
+  s_8533ac58dfcb7e::t_1d468c988df080 58-59
+tools/zzzbench/probe_test.zig
+  s_8533ac58dfcb7e::t_069c961ed0eea5 95,126
+README.md
+  s_6cad2c92f6e2bc::t_ebc78127ee4530 65,79
+shared/AGENTS.md
+  s_8533ac58dfcb7e::t_3c3ad305d4d5f2 12-13
+shared/proto.zig
+  s_8533ac58dfcb7e::t_3c3ad305d4d5f2 1250-1252,1356-1362
+  s_8533ac58dfcb7e::t_ce0bd97bb1bd1c 30-31,65-66,125-126,131,141,231-232,259-260,289-290,1061
+  s_8533ac58dfcb7e::t_4aab6a52f36fcc 160-161
+  s_8533ac58dfcb7e::t_48b7529244f2cf 723-724
+tools/zzzbench/main.zig
+  s_8533ac58dfcb7e::t_1d468c988df080 654-655,2213
+  s_8533ac58dfcb7e::t_069c961ed0eea5 1455,1539,1541,1701
+  s_8533ac58dfcb7e::t_cb413335d347ef 2214-2215
+shared/net_compat.zig
+  s_8533ac58dfcb7e::t_3c3ad305d4d5f2 1,6-7,9,92,175,235
+tools/zzzbench/cli.zig
+  s_8533ac58dfcb7e::t_069c961ed0eea5 469,530
+docs/engine.md
+  s_6cad2c92f6e2bc::t_ebc78127ee4530 36
+tools/zzzbench/ui/picker_screen.zig
+  s_8533ac58dfcb7e::t_069c961ed0eea5 484
+docs/installation.md
+  s_6cad2c92f6e2bc::t_ebc78127ee4530 57,86
+  s_6cad2c92f6e2bc::t_64f9d88b26f7f0 100-101
+docs/usage.md
+  s_6cad2c92f6e2bc::t_b6d7db0c4aecc4 21-23
+  s_6cad2c92f6e2bc::t_64f9d88b26f7f0 26-27
+  s_6cad2c92f6e2bc::t_ebc78127ee4530 12,34-35,43-44,51,65,77,89,117,125,139
+  s_6cad2c92f6e2bc::t_46ccd1cc8e966e 24
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.6.15",
+  "base_commit_sha": "0fcf5ff4e2cd138850d08104e825ab2c59067af2",
+  "prompts": {},
+  "sessions": {
+    "s_6cad2c92f6e2bc": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "dcb0f33d-1b71-4b1e-84ce-9ad7d86064e6",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "Glenn Sonna <kenpachi.os@gmail.com>"
+    },
+    "s_8533ac58dfcb7e": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a0dc1d-7e75-7103-9dcc-f5571d1dab26",
+        "model": "gpt-6-sol"
+      },
+      "human_author": "Glenn Sonna <kenpachi.os@gmail.com>"
+    }
+  }
+}
