@@ -1,0 +1,27 @@
+docs/usage.md
+  s_bf5771d6067b81::t_f03b75fa8e59e6 47-52
+tools/zzzbench/cli.zig
+  s_bf5771d6067b81::t_b6adf3eab7e51e 45-48,125,405-409,630-641
+tools/zzzbench/discovery/bootstrap_android.zig
+  s_bf5771d6067b81::t_e25d767dbd8847 7,18-30,37,63-86,105-475,516-517,531,535,586-587,590-591,593-596,598,602,606-624,648-693,695-701,703,705-706,708-715,760,765-773,796-799,802
+tools/zzzbench/discovery/setup.zig
+  s_bf5771d6067b81::t_a0e240aaf8378d 68-71,81,108-122,147,176
+tools/zzzbench/main.zig
+  s_bf5771d6067b81::t_d82626228fcfe3 412,1051-1058,1232-1242
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.6.15",
+  "base_commit_sha": "68dfd1966e74459167503405a6a8b0f70a07f868",
+  "prompts": {},
+  "sessions": {
+    "s_bf5771d6067b81": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "6116b286-13ed-47ef-8240-713a18f9b459",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "Glenn Sonna <3216616+theGlenn@users.noreply.github.com>"
+    }
+  }
+}
