@@ -90,7 +90,9 @@ executable interface; other adapters use their own commands and output formats.
 - A named, supported `zzzbench` library module is not exported yet. Only `proto`
   and `engine_contract` are exported; importing those is different from consuming
   the whole comparison coordinator as a library. The other `shared/` modules are
-  application utilities.
+  application utilities. A package that assembles runtime bundles reads the v1
+  layout from `@import("zzz").bundle_layout` in its build.zig, and the installed
+  `zzzbench` artifact from the dependency.
 - The interactive application targets macOS; Linux builds it for the tests and
   SSH checks. Android and SSH setup transfer supplied binaries. Runtime download, signing, and
   installation automation are separate work.
