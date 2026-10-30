@@ -8,6 +8,8 @@ fidelity = "streaming"
 # the host default; Android uses the staged target binary.
 bin.host = "{workspace}/zig-out/bin/zzz"
 bin.android = "{workspace}/zzz"
+# ssh:HOST:DIR: the bootstrap layout puts the engine beside the probe.
+bin.linux = "{workspace}/zzz"
 
 # One untimed prefill pass precedes the measured pass.
 argv = [

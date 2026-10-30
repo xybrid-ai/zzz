@@ -298,8 +298,10 @@ fn writeTelemetry(lw: anytype, p: *const Peer) !void {
     if (ios_probe or std.math.isNan(frame.cpu_util_pct[0])) {
         try lw.print("{s}     —{s}", .{ theme.faint, theme.reset });
     } else {
-        try lw.print("{s}{d: >5.0}%{s} {s}prime{s}", .{
-            theme.mid, frame.cpu_util_pct[0], theme.reset, theme.label, theme.reset,
+        // A Mac sends its performance cores' average there, not a core.
+        const label: []const u8 = if (p.have_hello and wire.isSampledMac(p.helloPtr())) "P-core" else "prime";
+        try lw.print("{s}{d: >5.0}%{s} {s}{s}{s}", .{
+            theme.mid, frame.cpu_util_pct[0], theme.reset, theme.label, label, theme.reset,
         });
     }
 }

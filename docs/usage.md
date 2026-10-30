@@ -1,8 +1,9 @@
 # zzzbench TUI Guide
 
-zzzbench runs an engine on a Mac or an Android phone and records what it
-measured. On Android it also streams the phone's telemetry while the engine runs.
-Set up the engine and probe first — see [Installation](installation.md).
+zzzbench runs an engine on a Mac, an Android phone, or an aarch64 Linux host
+reached over SSH, and records what it measured. It streams the device's
+telemetry while the engine runs. Set up the engine and probe first — see
+[Installation](installation.md).
 
 ## Launch the TUI
 
@@ -28,11 +29,12 @@ zzzbench on your `PATH`, use `zzzbench`. Add `--help` for a summary of the optio
 
 ## Pick a Device
 
-Limit discovery to Android phones or your Mac:
+Limit discovery to Android phones, your Mac, or [SSH hosts](#ssh-hosts):
 
 ```sh
 zig build zzzbench -Doptimize=ReleaseFast -- --platform android
 zig build zzzbench -Doptimize=ReleaseFast -- --platform host
+zig build zzzbench -Doptimize=ReleaseFast -- --platform linux
 ```
 
 Android discovery requires `adb` on your Mac, USB debugging enabled on the phone,
@@ -50,12 +52,108 @@ In a terminal it asks before stopping it; without one it refuses and prints the
 `adb shell kill` command to run. Pass `--replace-probe` to stop it without asking.
 Stopping a probe also stops any benchmark it is running.
 
+Your Mac's probe listens on `tcp:7779` and serves one dashboard at a time. When
+zzzbench can neither reach it nor start one, it names the processes involved and
+the fix:
+
+| Error | Meaning |
+|-------|---------|
+| `HostProbeBusy` | A probe holds the port and serves another dashboard; quit that dashboard. A probe from another build is named too: stop it, and this build starts its own |
+| `HostProbeNotAnswering` | A probe holds the port but answers nobody; stop it |
+| `HostProbePortTaken` | Another program holds the port |
+| `HostProbeExited` | The probe zzzbench started exited; its last line is quoted |
+| `HostProbeSlow` | The probe zzzbench started has not answered within 3 s; it may still be starting |
+| `HostProbeBootstrapFailed` | The cause could not be told apart without `lsof`; run `lsof -nP -iTCP:7779` |
+
+The probe zzzbench starts writes its output to
+`$XDG_CACHE_HOME/zzzbench/host-probe.log`, else `~/.cache/zzzbench/host-probe.log`.
+
 Use comma-separated IDs for several devices, or `--all` for all available devices
 (up to five). An explicit probe endpoint connects directly and skips discovery:
 
 ```sh
 zig build zzzbench -Doptimize=ReleaseFast -- tcp:17879
 ```
+
+## SSH Hosts
+
+zzzbench also benchmarks aarch64 Linux hosts, such as a Raspberry Pi 5, over SSH.
+A host needs OpenSSH access and a login shell that prints nothing for
+non-interactive sessions: the probe's binary stream shares that channel, as scp
+does. The engine and probe come from the runtime bundle or the
+[Linux overrides](installation.md#aarch64-linux-over-ssh).
+
+Hosts in `~/.ssh/config` are listed under one row at the bottom of the picker.
+Open it with **Space** or **→**; each host is contacted only then. Hosts you use
+often can be named in `config.toml` instead, and are checked as soon as the
+picker opens:
+
+```toml
+ssh_hosts = ["bench@board.example"]
+ssh_config_exclude = ["work-*", "nas"]   # hide ~/.ssh/config aliases; ["*"] hides them all
+```
+
+```sh
+zig build zzzbench -Doptimize=ReleaseFast -- --platform linux
+zig build zzzbench -Doptimize=ReleaseFast -- --devices ssh:my-pi
+```
+
+An SSH host's ID is `ssh:` followed by its `ssh_hosts` entry or alias. Each host
+is asked once what it is, without prompting. A host that cannot be used stays
+listed with its reason:
+
+| State | Meaning |
+|-------|---------|
+| `password`, `new-host-key` | Needs a password or a new host key confirmed; select it to log in |
+| `auth-failed` | Every key was refused and the host accepts nothing else |
+| `host-key-changed` | The host key differs from your `known_hosts` |
+| `unresolved`, `unreachable` | The name does not resolve, or the host does not answer |
+| `unsupported` | Not aarch64 Linux |
+| `ssh-missing`, `ssh-unusable` | This computer's OpenSSH client is missing or broken |
+| `shell-output` | A login script writes to stdout in non-interactive sessions |
+
+Select a `password` or `new-host-key` host and launch: OpenSSH asks in the
+terminal, and zzzbench never sees what you type. That login carries every
+connection to the host for the rest of the run, so you type the password once per
+host. Without a terminal the host is refused, unless `SSH_ASKPASS` and
+`SSH_ASKPASS_REQUIRE=force` are set. No other ssh that zzzbench starts prompts.
+
+zzzbench stages the probe and the engine for the host's CPU in
+`~/.cache/zzzbench/zzz-<id>/` on the host, one directory per checkout. Each
+upload is verified by SHA-256, then checked — the engine for its contract and CPU
+tier, the probe for a Linux greeting — before it replaces the previous file.
+Unchanged files are not uploaded again. `ssh:HOST` stages and then connects;
+`ssh:HOST:DIR` connects to a directory as it is. Models sync to `DIR/models/`, as
+they do to a phone.
+
+To compare against llama.cpp, build it on the host at `~/llama.cpp/build`; staging
+links it as `DIR/llamacpp`, where the built-in adapters look. On a Raspberry Pi
+the probe also reads the firmware's throttling state and measured ARM clock,
+which needs the SSH user in the `video` group.
+
+> **Warning**: Never expose a probe started with `--allow-exec` on a TCP port
+> another machine can reach. The probe does not authenticate clients, so anyone
+> who can connect can run commands as its user. Use SSH for any device other
+> than this Mac.
+
+### Check an SSH Host
+
+```sh
+zig build zzzbench -Doptimize=ReleaseFast -- ssh check my-pi --json
+```
+
+`ssh check` verifies that a probe and the processes it starts end when their
+session does: on disconnect, crash, timeout, or a stalled connection. It needs
+key access but no model or engine. It stages a probe and small fixture scripts in
+a private temporary directory on the host and removes them afterwards. `--json`
+prints the report to stdout.
+
+| Exit | Meaning |
+|------|---------|
+| `0` | Every case passed and cleanup was verified |
+| `1` | A lifecycle case failed |
+| `2` | Bad usage, a missing prerequisite, an unsupported host, or an incomplete check |
+| `130` | Interrupted; cleanup was attempted and reported |
 
 ## Models
 
@@ -134,7 +232,23 @@ zig build zzzbench -Doptimize=ReleaseFast -- tcp:17879 --engine-bin /absolute/pa
 
 Both comparison modes connect to an already running probe; they do not perform
 device discovery. Model and executable paths must be accessible on the machine
-running that probe. Install `llama-bench` separately and configure its path in
+running that probe. An SSH host is the exception: `compare ssh:HOST` stages the
+host first, and syncs a `--model` this computer can read:
+
+```sh
+zig build zzzbench -Doptimize=ReleaseFast -- compare ssh:bench@board.example \
+  --model /absolute/path/to/model.gguf --vs llamacpp
+```
+
+A device runs one measurement at a time. On a device busy with another bench's
+run, `compare` asks again every 5 s for up to 10 minutes, and a dashboard **`r`**
+starts nothing.
+
+On a Linux host, a repetition is void — recorded with its reason and left out of
+the results — if the firmware reports throttling, under-voltage, or a frequency
+cap during it, if pages are swapped out while it runs, or if the device has a
+firmware interface the probe cannot read. Android repetitions are not judged this
+way. Install `llama-bench` separately and configure its path in
 an adapter manifest if it differs from the built-in default.
 
 Built-in adapters cover llama.cpp's `llama-bench`. Add your own with manifests
@@ -157,7 +271,7 @@ See [Engine adapters](adapters.md) for the manifest format.
 |--------|----------|
 | Comparison receipts | `$ZZZBENCH_RUNS_DIR`, else `$XDG_STATE_HOME/zzzbench/runs`, else `~/.local/state/zzzbench/runs`, else `./zzzbench-runs` |
 | Screen exports | `./exports` |
-| Android upload record | `$XDG_CACHE_HOME/zzzbench/pushed.json`, else `~/.cache/zzzbench/pushed.json` |
+| Model upload record | `$XDG_CACHE_HOME/zzzbench/pushed.json`, else `~/.cache/zzzbench/pushed.json` |
 
 Each receipt holds the plan, the raw output of every process, the result JSON,
 and a `SUMMARY.md`. Receipts can contain local paths, device identifiers, and

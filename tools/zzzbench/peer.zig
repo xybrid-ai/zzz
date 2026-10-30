@@ -36,6 +36,9 @@ pub const Peer = struct {
     /// — and for TokenText, once its header has.
     read_buf: [proto.max_frame_bytes]u8 align(@alignOf(proto.TelemetryFrame)) = undefined,
     read_pos: usize = 0,
+    /// When anything last arrived on the connection: the measure of a
+    /// session gone quiet (`wire.silentTooLong`).
+    last_heard_ns: i128 = 0,
     current: proto.TelemetryFrame = std.mem.zeroes(proto.TelemetryFrame),
     have_frame: bool = false,
     hardware_info: proto.HardwareInfo = .{},
@@ -144,6 +147,8 @@ pub const Peer = struct {
         if (wire.connectAndReadHello(self.endpoint, &self.hello_buf)) |fd| {
             wire.requestHardwareInfo(fd) catch {};
             self.sock_opt = fd;
+            // After the connect, which over SSH can take seconds.
+            self.last_heard_ns = time_compat.nanoTimestamp();
             self.have_hello = true;
             self.backoff_ms = wire.reconnect_min_ms;
             self.read_pos = 0;

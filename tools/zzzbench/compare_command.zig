@@ -25,6 +25,12 @@ const tty = @import("tty.zig");
 const wire = @import("wire.zig");
 const Peer = peer_mod.Peer;
 const bootstrap_android = @import("discovery/bootstrap_android.zig");
+const discovery_setup = @import("discovery/setup.zig");
+const model_catalog = @import("model_catalog.zig");
+const model_sync = @import("model_sync.zig");
+const remote_digest = @import("remote_digest.zig");
+const ssh_store = @import("ssh_store.zig");
+const ssh_transport = @import("ssh_transport.zig");
 
 /// Everything a comparison needs, resolved and connected. Shared by the
 /// headless `compare` and the dashboard's `--vs`, so the two front-ends
@@ -33,6 +39,8 @@ const bootstrap_android = @import("discovery/bootstrap_android.zig");
 const PreparedComparison = struct {
     fd: net.fd_t,
     telemetry_available: bool,
+    /// Already spent waiting for the device, while hashing on it.
+    busy_waited_ms: u64 = 0,
     plan: comparison.Plan,
     engine_ids: []const []const u8,
     sources: []const []const u8,
@@ -74,7 +82,9 @@ fn prepareComparison(
         );
         return error.MultiDeviceCompare;
     }
-    const endpoint = opts.endpoint;
+    // `compare ssh:HOST` stages the probe and engine first, like the
+    // dashboard does for a discovered host.
+    const endpoint = try discovery_setup.resolveSshEndpoint(gpa, arena, io, workspace_path, opts.endpoint);
     var hello_buf: [@sizeOf(proto.Hello)]u8 align(@alignOf(proto.Hello)) = undefined;
     const fd = wire.connectAndReadHello(endpoint, &hello_buf) catch |err| {
         std.debug.print(
@@ -98,13 +108,20 @@ fn prepareComparison(
         return error.ExecUnavailable;
     }
 
-    // The probe reports what it is reading, which is also what says
-    // whether the manifests' android or host paths apply.
-    const platform: engine_manifest.Platform = if (std.mem.eql(
-        u8,
-        proto.Hello.sourceSlice(&hello.source),
-        "linux sysfs",
-    )) .android else .host;
+    // A probe at a typed `ssh:HOST:DIR` may predate heartbeats: its run
+    // goes on if this bench vanishes, until the host's TCP gives up.
+    if (ssh_transport.isSsh(endpoint) and hello.capabilities & proto.capability_heartbeat == 0) {
+        std.debug.print("zzzbench compare: this probe predates heartbeats, so its run would outlive this bench if it vanished; " ++
+            "a bare ssh:HOST stages a current one\n", .{});
+    }
+
+    // The probe reports its operating system, which says whether the
+    // manifests' android, linux or host paths apply.
+    const platform: engine_manifest.Platform = switch (wire.probePlatform(hello)) {
+        .android => .android,
+        .linux => .linux,
+        .darwin, .unknown => .host,
+    };
 
     // A relative `--model` means one file to the bench (which hashes it)
     // and another to the probe (which opens it in its own working
@@ -121,13 +138,20 @@ fn prepareComparison(
             return error.ModelUnreadable;
         };
         break :resolved try arena.dupe(u8, model_path_buf[0..length]);
-    } else opts.model;
+    } else if (ssh_transport.isSsh(endpoint))
+        try sshComparisonModel(gpa, arena, io, environ, workspace_path, endpoint, opts.model)
+    else
+        opts.model;
 
     var remote_workspace_buf: [96]u8 = undefined;
-    const workspace = if (platform == .android)
-        bootstrap_android.remoteWorkspacePath(workspace_path, &remote_workspace_buf)
-    else
-        workspace_path;
+    const workspace: ?[]const u8 = switch (platform) {
+        .android => bootstrap_android.remoteWorkspacePath(workspace_path, &remote_workspace_buf),
+        // The remote directory is part of the endpoint; no other source
+        // knows the remote home. A Linux probe reached any other way can
+        // still run manifests whose `bin.linux` is absolute.
+        .linux => if (ssh_transport.parse(endpoint)) |ep| ep.dir else |_| null,
+        .host => workspace_path,
+    };
 
     var arms = try std.ArrayListUnmanaged(comparison.ArmPlan).initCapacity(
         arena,
@@ -151,13 +175,33 @@ fn prepareComparison(
     // renders as mojibake in the device row, which is how this was
     // caught.
     const device_label = try arena.dupe(u8, proto.Hello.nameSlice(&hello.device_name));
+    // Waiting for a busy device starts here, while the device hashes the
+    // files; the comparison's runs share what is left of the limit.
+    var busy_waited_ms: u64 = 0;
+    const run_id = comparisonRunId();
+    const telemetry_available = !std.mem.eql(u8, proto.Hello.sourceSlice(&hello.source), "synthetic");
     var model_digest_buf: [64]u8 = undefined;
-    const model_digest = if (platform == .host)
-        try arena.dupe(u8, hostFileSha256(io, model_path, &model_digest_buf))
-    else
-        "";
+    const model_digest = switch (platform) {
+        .host => try arena.dupe(u8, hostFileSha256(io, model_path, &model_digest_buf)),
+        // What the engines on the device will read, hashed there. The
+        // comparison's own exec runs count up from `run_id << 8`, so that
+        // id itself is free.
+        .android, .linux => try deviceDigests(
+            gpa,
+            arena,
+            io,
+            fd,
+            endpoint,
+            run_id << 8,
+            if (platform == .android) .android else .linux,
+            telemetry_available,
+            model_path,
+            arms.items,
+            .{ .notice = ProbeTransport.waitingNotice(&device_label), .waited_ms = &busy_waited_ms },
+        ),
+    };
     const plan: comparison.Plan = .{
-        .run_id = comparisonRunId(),
+        .run_id = run_id,
         .device = device_label,
         .model_path = model_path,
         .model_sha256 = model_digest,
@@ -169,6 +213,7 @@ fn prepareComparison(
             .n_prompt = opts.n_prompt,
             .n_generate = opts.n_generate,
         },
+        .conditions = conditionsFor(platform, hello),
         .arms = arms.items,
     };
 
@@ -188,12 +233,108 @@ fn prepareComparison(
     return .{
         .fd = fd,
         .plan = plan,
-        .telemetry_available = !std.mem.eql(u8, proto.Hello.sourceSlice(&hello.source), "synthetic"),
+        .telemetry_available = telemetry_available,
+        .busy_waited_ms = busy_waited_ms,
         .engine_ids = engine_ids,
         .sources = sources.items,
         .receipt_root = receipt_root,
         .stamp = stamp,
     };
+}
+
+/// Whether this comparison's repetitions can be voided by the device's
+/// state. A Linux device is judged on what its probe reports: firmware
+/// throttle bits and swap. Android's behaviour is unchanged, and a probe
+/// that predates the reports is left unjudged rather than passed as clean.
+fn conditionsFor(platform: engine_manifest.Platform, hello: *const proto.Hello) comparison.Conditions {
+    if (platform != .linux) return .unjudged;
+    if (hello.capabilities & proto.capability_device_conditions == 0) {
+        std.debug.print("zzzbench compare: this probe predates device-condition reports, so throttling and swap are not judged; " ++
+            "a bare ssh:HOST stages a current one\n", .{});
+        return .unjudged;
+    }
+    return .linux;
+}
+
+test "a Linux device's runs are judged only on a probe that reports conditions" {
+    var hello: proto.Hello = .{};
+    try std.testing.expectEqual(comparison.Conditions.unjudged, conditionsFor(.android, &hello));
+    try std.testing.expectEqual(comparison.Conditions.unjudged, conditionsFor(.linux, &hello));
+    hello.capabilities = proto.capability_device_conditions;
+    try std.testing.expectEqual(comparison.Conditions.linux, conditionsFor(.linux, &hello));
+    try std.testing.expectEqual(comparison.Conditions.unjudged, conditionsFor(.android, &hello));
+}
+
+/// `--model` for an SSH device: a GGUF this host can read is synced to the
+/// endpoint's `DIR/models/` — content-addressed and verified, as the
+/// dashboard does — and runs from there. Anything else is taken as a path
+/// on the device.
+fn sshComparisonModel(
+    gpa: std.mem.Allocator,
+    arena: std.mem.Allocator,
+    io: std.Io,
+    environ: *const std.process.Environ.Map,
+    workspace_path: []const u8,
+    endpoint: []const u8,
+    wanted: []const u8,
+) ![]const u8 {
+    const model = model_catalog.inspect(gpa, arena, wanted, .config) catch return wanted;
+    const cache_root = try model_sync.cacheRoot(arena, workspace_path, environ);
+    const targets = [_]model_sync.Target{.{ .kind = .ssh, .endpoint = endpoint }};
+    var log: SyncPhaseLog = .{};
+    const prepared = try model_sync.prepare(gpa, arena, io, workspace_path, cache_root, &targets, model, log.reporter());
+    return prepared.paths[0];
+}
+
+/// Model sync for a headless `compare`: one stderr line per phase it
+/// actually goes through, so an upload of several hundred MiB is not a
+/// silent minute, and a model already in place does not claim one.
+const SyncPhaseLog = struct {
+    last: ?model_sync.Status.Phase = null,
+
+    fn reporter(self: *SyncPhaseLog) model_sync.Reporter {
+        return .{ .ctx = self, .paint = paint };
+    }
+
+    fn paint(ctx: *anyopaque, status: model_sync.Status) void {
+        const self: *SyncPhaseLog = @ptrCast(@alignCast(ctx));
+        if (self.last == status.phase) return;
+        self.last = status.phase;
+        std.debug.print("zzzbench compare: {s} — {s} ({d} MiB)\n", .{ status.model, status.phase.label(), status.total_bytes >> 20 });
+    }
+};
+
+/// SHA-256 of the model and of every arm's executable, computed on the
+/// device: over ssh for an SSH host, by the probe otherwise
+/// (`remote_digest`). Fills each arm's `binary_sha256` and returns the
+/// model's. A device that cannot hash leaves them empty — unknown, not the
+/// digest of something else — and says so.
+fn deviceDigests(
+    gpa: std.mem.Allocator,
+    arena: std.mem.Allocator,
+    io: std.Io,
+    fd: net.fd_t,
+    endpoint: []const u8,
+    run_id: u64,
+    platform: remote_digest.Platform,
+    telemetry_available: bool,
+    model_path: []const u8,
+    arms: []comparison.ArmPlan,
+    wait: exec_client.Wait,
+) ![]const u8 {
+    const paths = try arena.alloc([]const u8, arms.len + 1);
+    paths[0] = model_path;
+    for (arms, paths[1..]) |arm, *path| path.* = arm.argv[0];
+    const hashed = if (ssh_transport.parse(endpoint)) |ep|
+        ssh_store.sha256Paths(gpa, arena, io, ep.host, paths)
+    else |_|
+        remote_digest.hash(arena, fd, run_id, remote_digest.sha256sumPath(platform), paths, telemetry_available, wait);
+    const digests = hashed catch |err| {
+        std.debug.print("zzzbench compare: could not hash files on the device ({s}); the receipt records them as unknown\n", .{@errorName(err)});
+        return "";
+    };
+    for (arms, digests[1..]) |*arm, digest| arm.binary_sha256 = digest;
+    return digests[0];
 }
 
 /// The headless half of `--vs`: resolve manifests, run the comparison on
@@ -232,7 +373,13 @@ pub fn runComparison(
         );
     };
 
-    var transport: ProbeTransport = .{ .fd = prepared.fd, .run_id = plan.run_id << 8, .telemetry_available = prepared.telemetry_available };
+    var transport: ProbeTransport = .{
+        .fd = prepared.fd,
+        .run_id = plan.run_id << 8,
+        .telemetry_available = prepared.telemetry_available,
+        .busy_notice = ProbeTransport.waitingNotice(&plan.device),
+        .busy_waited_ms = prepared.busy_waited_ms,
+    };
     const result = try comparison.execute(arena, plan, transport.transport(), receipt.recorder());
     // The measurements are done; losing the receipt is diagnostic loss,
     // not a reason to throw away the only remaining copy of the numbers.
@@ -305,6 +452,7 @@ pub fn runComparisonScreen(
         .plan = prepared.plan,
         .fd = prepared.fd,
         .telemetry_available = prepared.telemetry_available,
+        .busy_waited_ms = prepared.busy_waited_ms,
         .live = &live,
     };
     const thread = try std.Thread.spawn(.{}, ComparisonWorker.run, .{&worker});
@@ -384,12 +532,19 @@ const ComparisonWorker = struct {
     plan: comparison.Plan,
     fd: net.fd_t,
     telemetry_available: bool,
+    busy_waited_ms: u64 = 0,
     live: *LiveComparison,
     result: ?comparison.Result = null,
     failure: ?anyerror = null,
 
     fn run(self: *ComparisonWorker) void {
-        var transport: ProbeTransport = .{ .fd = self.fd, .run_id = self.plan.run_id << 8, .telemetry_available = self.telemetry_available };
+        var transport: ProbeTransport = .{
+            .fd = self.fd,
+            .run_id = self.plan.run_id << 8,
+            .telemetry_available = self.telemetry_available,
+            .busy_waited_ms = self.busy_waited_ms,
+            .busy_stop = .{ .context = self.live, .requested = LiveComparison.stopRequested },
+        };
         self.result = comparison.execute(
             self.arena,
             self.plan,
@@ -569,7 +724,7 @@ fn appendArm(
     manifests: []const engine_manifest.Manifest,
     id: []const u8,
     platform: engine_manifest.Platform,
-    workspace: []const u8,
+    workspace: ?[]const u8,
     environ: *const std.process.Environ.Map,
     opts: cli.Options,
     model_path: []const u8,
@@ -667,6 +822,14 @@ const ProbeTransport = struct {
     fd: net.fd_t,
     run_id: u64,
     telemetry_available: bool = true,
+    /// Says why a run is waiting for the device. The live view leaves it
+    /// unset: its row already shows the run as started and unfinished.
+    busy_notice: ?exec_client.Wait.Notice = null,
+    /// Time this comparison has waited for the device so far, the digests
+    /// included: one limit for the whole comparison.
+    busy_waited_ms: u64 = 0,
+    /// The live view's `q`, so a stopped comparison stops waiting.
+    busy_stop: ?exec_client.Wait.Stop = null,
 
     fn transport(self: *ProbeTransport) comparison.Transport {
         return .{ .context = self, .execute = execute };
@@ -679,7 +842,7 @@ const ProbeTransport = struct {
     ) anyerror!exec_client.Outcome {
         const self: *ProbeTransport = @ptrCast(@alignCast(context));
         self.run_id += 1;
-        return exec_client.run(self.fd, .{
+        return exec_client.runWhenFree(self.fd, .{
             .run_id = self.run_id,
             .timeout_ms = invocation.timeout_ms,
             .argv = invocation.argv,
@@ -692,7 +855,21 @@ const ProbeTransport = struct {
             // outcome keeps metrics null. New probes emit an extra frame.
             .metrics = true,
             .telemetry_available = self.telemetry_available,
-        }, sink);
+        }, sink, .{ .notice = self.busy_notice, .waited_ms = &self.busy_waited_ms, .stop = self.busy_stop });
+    }
+
+    /// Headless: one stderr line per wait, so a quiet minute is explained.
+    /// `label` must outlive the comparison.
+    fn waitingNotice(label: *const []const u8) exec_client.Wait.Notice {
+        return .{ .context = @ptrCast(@constCast(label)), .waiting = printWaiting };
+    }
+
+    fn printWaiting(context: *anyopaque, wait: exec_client.Wait) void {
+        const label: *const []const u8 = @ptrCast(@alignCast(context));
+        std.debug.print(
+            "zzzbench compare: {s} is running another bench's measurement; asking again every {d} s for up to {d} min\n",
+            .{ label.*, wait.retry_ms / 1000, wait.limit_ms / 60_000 },
+        );
     }
 };
 

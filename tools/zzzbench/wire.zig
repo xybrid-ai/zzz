@@ -8,6 +8,7 @@ const std = @import("std");
 const proto = @import("proto");
 const net = @import("net_compat");
 const time_compat = @import("time_compat");
+const ssh_transport = @import("ssh_transport.zig");
 
 /// Reconnect backoff bounds, shared by the primary probe and every
 /// peer added via `--probe`. Each connection tracks its own next-
@@ -129,6 +130,65 @@ pub fn isIosProbe(hello: *const proto.Hello) bool {
         std.mem.startsWith(u8, soc, "iPad");
 }
 
+/// This Mac's own kind of probe: one that samples the Mac
+/// (`proto.source_darwin`), or an older one whose frames are placeholders.
+pub fn isMacProbe(hello: *const proto.Hello) bool {
+    const source = proto.Hello.sourceSlice(&hello.source);
+    return std.mem.eql(u8, source, proto.source_darwin) or std.mem.eql(u8, source, "synthetic");
+}
+
+/// A Mac probe that samples its Mac: per-cluster load in CPU slots 0 and 1,
+/// memory, and the thermal state; no clocks, temperatures or power.
+pub fn isSampledMac(hello: *const proto.Hello) bool {
+    return std.mem.eql(u8, proto.Hello.sourceSlice(&hello.source), proto.source_darwin);
+}
+
+test "a Mac probe is told by its source, sampled or not" {
+    var sampled = proto.Hello{};
+    @memcpy(sampled.source[0..proto.source_darwin.len], proto.source_darwin);
+    try std.testing.expect(isMacProbe(&sampled) and isSampledMac(&sampled));
+    var placeholder = proto.Hello{};
+    @memcpy(placeholder.source[0.."synthetic".len], "synthetic");
+    try std.testing.expect(isMacProbe(&placeholder) and !isSampledMac(&placeholder));
+    var phone = proto.Hello{};
+    @memcpy(phone.source[0.."linux sysfs".len], "linux sysfs");
+    try std.testing.expect(!isMacProbe(&phone) and !isSampledMac(&phone));
+}
+
+pub const ProbePlatform = enum { android, linux, darwin, unknown };
+
+/// The operating system behind a probe: `Hello.platform` when the probe
+/// reports it, else what its telemetry source implied before the field
+/// existed — "linux sysfs" was always an Android phone then. Telemetry alone
+/// cannot tell a phone from a Raspberry Pi, and the two need different
+/// remote paths.
+pub fn probePlatform(hello: *const proto.Hello) ProbePlatform {
+    return switch (hello.platform) {
+        proto.platform_android => .android,
+        proto.platform_linux => .linux,
+        proto.platform_darwin => .darwin,
+        else => if (std.mem.eql(u8, proto.Hello.sourceSlice(&hello.source), "linux sysfs"))
+            .android
+        else
+            .unknown,
+    };
+}
+
+test "probe platform comes from Hello.platform, else the legacy source inference" {
+    var hello = proto.Hello{};
+    @memcpy(hello.source[0.."linux sysfs".len], "linux sysfs");
+    try std.testing.expectEqual(ProbePlatform.android, probePlatform(&hello));
+    hello.platform = proto.platform_linux;
+    try std.testing.expectEqual(ProbePlatform.linux, probePlatform(&hello));
+    hello.platform = proto.platform_android;
+    try std.testing.expectEqual(ProbePlatform.android, probePlatform(&hello));
+    var mac = proto.Hello{};
+    @memcpy(mac.source[0.."synthetic".len], "synthetic");
+    try std.testing.expectEqual(ProbePlatform.unknown, probePlatform(&mac));
+    mac.platform = proto.platform_darwin;
+    try std.testing.expectEqual(ProbePlatform.darwin, probePlatform(&mac));
+}
+
 // --- connecting ---------------------------------------------------
 
 /// Cap on the time spent in a single connect attempt. Picked short so
@@ -169,6 +229,7 @@ pub fn parseTcpEndpoint(endpoint: []const u8) !TcpEndpoint {
 /// stays non-blocking — the rest of the bench polls before every read,
 /// so blocking semantics aren't required.
 pub fn connectEndpoint(endpoint: []const u8) !net.fd_t {
+    if (ssh_transport.isSsh(endpoint)) return ssh_transport.connect(endpoint);
     if (std.mem.startsWith(u8, endpoint, "tcp:")) {
         const tcp = try parseTcpEndpoint(endpoint);
         const addr = if (tcp.host) |host|
@@ -249,7 +310,11 @@ pub fn connectAndReadHello(
     // Hello could block the render loop indefinitely. Deadline-driven:
     // each iteration polls for the remaining budget and reads what's
     // ready, treating WouldBlock as "more not ready yet, re-poll".
-    const deadline_ns = time_compat.nanoTimestamp() + 1 * std.time.ns_per_s;
+    const budget_ns: i128 = if (ssh_transport.isSsh(endpoint))
+        ssh_transport.hello_timeout_ns
+    else
+        1 * std.time.ns_per_s;
+    const deadline_ns = time_compat.nanoTimestamp() + budget_ns;
     var got: usize = 0;
     while (got < hello_buf.len) {
         const remaining_ns = deadline_ns - time_compat.nanoTimestamp();
@@ -273,7 +338,28 @@ pub fn connectAndReadHello(
     const hello: *const proto.Hello = @ptrCast(@alignCast(hello_buf));
     if (hello.magic != proto.hello_magic) return error.BadHelloMagic;
     if (hello.version != 1) return error.HelloVersionMismatch;
+    // Over SSH, nothing else would tell a probe that this bench is gone, so
+    // a probe that ends quiet sessions hears from it while this one lasts.
+    if (ssh_transport.isSsh(endpoint) and hello.capabilities & proto.capability_heartbeat != 0) {
+        ssh_transport.armHeartbeat(sock, ssh_transport.heartbeat_idle_ms);
+    }
     return sock;
+}
+
+/// Whether the session at `endpoint`, last heard from at `last_heard_ns`,
+/// has been quiet long enough to call it lost. Only SSH sessions are
+/// judged: their telemetry never pauses, and ssh's own keep-alives take
+/// most of a minute to give up on a dead network. A local socket breaks
+/// loudly instead.
+pub fn silentTooLong(endpoint: []const u8, last_heard_ns: i128, now_ns: i128) bool {
+    return ssh_transport.isSsh(endpoint) and now_ns - last_heard_ns > ssh_transport.silence_ns;
+}
+
+test "only an SSH session is judged lost by its silence" {
+    const quiet = ssh_transport.silence_ns + 1;
+    try std.testing.expect(silentTooLong("ssh:pi:/srv/zzz", 0, quiet));
+    try std.testing.expect(!silentTooLong("ssh:pi:/srv/zzz", 0, ssh_transport.silence_ns));
+    try std.testing.expect(!silentTooLong("tcp:7779", 0, quiet));
 }
 
 /// One connect + Hello round-trip, then hang up. Discovery and

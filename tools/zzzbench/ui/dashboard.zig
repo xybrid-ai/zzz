@@ -229,6 +229,7 @@ pub fn draw(snap: Snapshot, ui: *UiState, view: tui.Viewport, out: *std.Io.Write
         .frame = snap.frame,
         .tok_lane = snap.tok_lane,
         .prime_lane = snap.prime_lane,
+        .prime_label = if (wire.isSampledMac(snap.hello)) "P-cores" else "prime",
         .telemetry_available = !isSynthetic(snap.hello),
         .engine = snap.engine,
         .compare = snap.compare,
@@ -250,6 +251,7 @@ pub fn draw(snap: Snapshot, ui: *UiState, view: tui.Viewport, out: *std.Io.Write
         .hello = snap.hello,
         .hardware_info = snap.hardware_info,
         .ios_probe = wire.isIosProbe(snap.hello),
+        .mac_probe = wire.isSampledMac(snap.hello),
         .idle = !running,
     }, content_w);
 
@@ -421,6 +423,44 @@ test "single-device synthetic telemetry is explicitly unavailable" {
             try expectFits(out.buffered(), cols, rows, view.content_w, "synthetic telemetry");
             try std.testing.expect(std.mem.indexOf(u8, out.buffered(), "Device telemetry unavailable") != null);
             try std.testing.expect(std.mem.indexOf(u8, out.buffered(), "T H E R M A L") == null);
+        }
+    }
+}
+
+test "a sampled Mac shows its telemetry instead of the unavailable notice" {
+    var hello: proto.Hello = .{ .platform = proto.platform_darwin };
+    fillName(&hello.source, proto.source_darwin);
+    var frame = proto.sentinelFrame(0);
+    frame.cpu_util_pct[0] = 47;
+    frame.cpu_util_pct[1] = 9;
+    frame.sys_used_mb = 48 * 1024;
+    frame.sys_total_mb = 128 * 1024;
+    frame.ios_thermal_state = @intFromEnum(proto.IosThermalState.nominal);
+    var series: Series = .{};
+    var ui: UiState = .{};
+    var buf: [64 * 1024]u8 = undefined;
+    for ([_]u16{ 56, 57, 60, 64, 67, 68, 80, 150 }) |cols| {
+        for ([_]u16{ 27, 45 }) |rows| {
+            var out: std.Io.Writer = .fixed(&buf);
+            const view = tui.Viewport.fromWinsize(.{
+                .col = cols,
+                .row = rows,
+                .xpixel = 0,
+                .ypixel = 0,
+            }, theme.limits);
+            try draw(.{
+                .hello = &hello,
+                .frame = &frame,
+                .engine = .{ .name = "zzz", .tok_s = 0 },
+                .compare = null,
+                .hardware_info = null,
+                .tok_lane = &series,
+                .prime_lane = &series,
+                .peers = &.{},
+            }, &ui, view, &out);
+            try expectFits(out.buffered(), cols, rows, view.content_w, "sampled Mac telemetry");
+            try std.testing.expect(std.mem.indexOf(u8, out.buffered(), "Device telemetry unavailable") == null);
+            try std.testing.expect(std.mem.indexOf(u8, out.buffered(), "P-core") != null);
         }
     }
 }

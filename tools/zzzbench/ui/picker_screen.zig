@@ -168,10 +168,34 @@ fn modelRow(canvas: *tui.Canvas, model: catalog.Model, on_cursor: bool, content_
 /// list: unusable devices get a footnote under the legend.
 pub const device_chrome_rows: usize = 7;
 
-pub fn renderDevices(candidates: []const device.Candidate, selected: anytype, cursor: usize) !void {
+/// One line of the device list: a device, or the header of the SSH config
+/// group, whose members follow it while it is open.
+pub const Line = union(enum) {
+    device: usize,
+    group,
+};
+
+/// What a device frame shows.
+pub const DeviceList = struct {
+    candidates: []const device.Candidate,
+    lines: []const Line,
+    /// Index into `lines`.
+    cursor: usize,
+    /// Picked candidates, by index.
+    picked: []const usize,
+    /// Whether the SSH config group shows its members.
+    expanded: bool = false,
+    /// How many hosts the SSH config group holds.
+    group_len: usize = 0,
+    /// Said under the legend in place of the cursor row's explanation: a
+    /// launch waiting on a host, a host dropped from the selection.
+    note: ?[]const u8 = null,
+};
+
+pub fn renderDevices(list: DeviceList) !void {
     var buf: [frame_buf_size]u8 = undefined;
     var out: std.Io.Writer = .fixed(&buf);
-    try drawDevices(candidates, selected, cursor, view(), &out);
+    try drawDeviceList(list, view(), &out, false);
     try tty.writeErr(out.buffered());
 }
 
@@ -226,15 +250,16 @@ fn drawComparePreparing(name: []const u8, v: tui.Viewport, out: *std.Io.Writer) 
 }
 
 /// Returns false when the viewport hides the choices behind a resize hint.
-pub fn renderCompareDevices(candidates: []const device.Candidate, selected: anytype, cursor: usize) !bool {
+pub fn renderCompareDevices(list: DeviceList) !bool {
     var buf: [frame_buf_size]u8 = undefined;
     var out: std.Io.Writer = .fixed(&buf);
     const v = view();
-    try drawCompareDevices(candidates, selected, cursor, v, &out);
+    try drawDeviceList(list, v, &out, true);
     try tty.write(out.buffered());
     return !v.too_small;
 }
 
+/// A device list with no group: every candidate on its own line.
 pub fn drawDevices(
     candidates: []const device.Candidate,
     selected: anytype,
@@ -242,7 +267,7 @@ pub fn drawDevices(
     v: tui.Viewport,
     out: *std.Io.Writer,
 ) !void {
-    try drawDeviceChoices(candidates, selected, cursor, v, out, false);
+    try drawFlat(candidates, selected, cursor, v, out, false);
 }
 
 pub fn drawCompareDevices(
@@ -252,13 +277,37 @@ pub fn drawCompareDevices(
     v: tui.Viewport,
     out: *std.Io.Writer,
 ) !void {
-    try drawDeviceChoices(candidates, selected, cursor, v, out, true);
+    try drawFlat(candidates, selected, cursor, v, out, true);
 }
 
-fn drawDeviceChoices(
+fn drawFlat(
     candidates: []const device.Candidate,
     selected: anytype,
     cursor: usize,
+    v: tui.Viewport,
+    out: *std.Io.Writer,
+    comptime comparison_mode: bool,
+) !void {
+    var lines: [256]Line = undefined;
+    var picked: [256]usize = undefined;
+    const count = @min(candidates.len, lines.len);
+    var picked_len: usize = 0;
+    for (0..count) |index| {
+        lines[index] = .{ .device = index };
+        if (!selected.contains(index)) continue;
+        picked[picked_len] = index;
+        picked_len += 1;
+    }
+    try drawDeviceList(.{
+        .candidates = candidates,
+        .lines = lines[0..count],
+        .cursor = cursor,
+        .picked = picked[0..picked_len],
+    }, v, out, comparison_mode);
+}
+
+pub fn drawDeviceList(
+    list: DeviceList,
     v: tui.Viewport,
     out: *std.Io.Writer,
     comptime comparison_mode: bool,
@@ -272,35 +321,122 @@ fn drawDeviceChoices(
         return canvas.finish();
     }
     try header(&canvas, if (comparison_mode) "compare devices" else "select devices", v.content_w);
-    if (comparison_mode) try compareIntro(&canvas, candidates, v.content_w);
+    if (comparison_mode) try compareIntro(&canvas, list.candidates, v.content_w);
     const columns = DeviceColumns.fit(v.content_w);
     try deviceHead(&canvas, columns);
     try canvas.rule(v.content_w);
 
-    const chrome = if (comparison_mode) device_chrome_rows + 2 else device_chrome_rows;
-    const visible = @min(candidates.len, if (v.rowsOr(24) > chrome + 1)
+    const chrome = if (comparison_mode) device_chrome_rows + 3 else device_chrome_rows;
+    const visible = @min(list.lines.len, if (v.rowsOr(24) > chrome + 1)
         v.rowsOr(24) - chrome
     else
         1);
-    const start = windowStart(cursor, candidates.len, visible);
-    const end = @min(start + visible, candidates.len);
+    const start = windowStart(list.cursor, list.lines.len, visible);
+    const end = @min(start + visible, list.lines.len);
     var any_unusable = false;
-    for (candidates[start..end], start..) |candidate, index| {
-        if (!candidate.selectable) any_unusable = true;
-        try deviceRow(&canvas, candidate, index == cursor, selected.contains(index), columns);
-    }
-    if (candidates.len == 0) try canvas.rowPrint("{s}{s}No devices found.{s}", .{ theme.margin_pad, theme.faint, theme.reset });
+    for (list.lines[start..end], start..) |line, at| switch (line) {
+        .device => |index| {
+            const candidate = list.candidates[index];
+            if (!candidate.selectable) any_unusable = true;
+            try deviceRow(&canvas, candidate, at == list.cursor, isPicked(list.picked, index), columns);
+        },
+        .group => try groupRow(&canvas, list, at == list.cursor, columns),
+    };
+    if (list.lines.len == 0) try canvas.rowPrint("{s}{s}No devices found.{s}", .{ theme.margin_pad, theme.faint, theme.reset });
     try canvas.blank();
+    var explain_buf: [256]u8 = undefined;
+    const explanation = explain(list, &explain_buf);
     if (comparison_mode) {
-        try compareFooter(&canvas, selected.len, v.content_w);
+        try compareFooter(&canvas, list.picked.len, explanation, v.content_w);
     } else {
-        try deviceFooter(&canvas, any_unusable, v.content_w);
+        try deviceFooter(&canvas, any_unusable, explanation, v.content_w);
     }
     try canvas.writeRaw(theme.reset);
     try canvas.finish();
 }
 
-fn deviceFooter(canvas: *tui.Canvas, any_unusable: bool, content_w: usize) !void {
+fn isPicked(picked: []const usize, index: usize) bool {
+    return std.mem.indexOfScalar(usize, picked, index) != null;
+}
+
+/// The SSH config group's header: a disclosure mark, where a device has its
+/// selection mark, then how many hosts it holds and how they stand.
+fn groupRow(canvas: *tui.Canvas, list: DeviceList, on_cursor: bool, columns: DeviceColumns) !void {
+    var lw: std.Io.Writer = .fixed(&canvas.scratch);
+    try lw.print("{s}{s}{s} {s}{s} ", .{
+        theme.margin_pad,
+        if (on_cursor) theme.accent else theme.faint,
+        if (on_cursor) "›" else " ",
+        if (on_cursor) theme.accent else theme.sub,
+        if (list.expanded) "▾" else "▸",
+    });
+    try lw.writeAll(if (on_cursor) theme.accent else theme.text);
+    try deviceCell(&lw, "~/.ssh/config", columns.name);
+    var summary_buf: [96]u8 = undefined;
+    try lw.writeAll(if (on_cursor) theme.sub else theme.mid);
+    const rest = columns.soc + columns.platform + columns.transport + columns.state + columns.probe;
+    try deviceCell(&lw, groupSummary(list, &summary_buf), rest);
+    try lw.writeAll(theme.reset);
+    try canvas.row(lw.buffered());
+}
+
+fn groupSummary(list: DeviceList, buf: []u8) []const u8 {
+    var ready: usize = 0;
+    var checking: usize = 0;
+    var picked: usize = 0;
+    for (list.candidates, 0..) |candidate, index| {
+        if (candidate.source != .ssh_config) continue;
+        ready += @intFromBool(std.mem.eql(u8, candidate.transport_state, "ready"));
+        checking += @intFromBool(std.mem.eql(u8, candidate.transport_state, device.state_checking));
+        picked += @intFromBool(isPicked(list.picked, index));
+    }
+    var w: std.Io.Writer = .fixed(buf);
+    w.print("{d} host{s}", .{ list.group_len, if (list.group_len == 1) "" else "s" }) catch {};
+    if (ready > 0) w.print(" · {d} ready", .{ready}) catch {};
+    if (checking > 0) w.print(" · {d} checking", .{checking}) catch {};
+    if (picked > 0) w.print(" · {d} selected", .{picked}) catch {};
+    return w.buffered();
+}
+
+/// What the line under the cursor needs said, or the picker's own note.
+fn explain(list: DeviceList, buf: []u8) ?[]const u8 {
+    if (list.note) |note| return note;
+    if (list.cursor >= list.lines.len) return null;
+    return switch (list.lines[list.cursor]) {
+        .group => if (list.expanded)
+            "space or ← closes the group"
+        else
+            std.fmt.bufPrint(buf, "{d} host{s} from ~/.ssh/config — space or → opens the group and asks each what it is", .{
+                list.group_len,
+                if (list.group_len == 1) "" else "s",
+            }) catch null,
+        .device => |index| explainDevice(list.candidates[index], buf),
+    };
+}
+
+/// Why a device row reads as it does, when its state needs words: a login
+/// to come, a check in flight, a host the bundle cannot serve.
+pub fn explainDevice(candidate: device.Candidate, buf: []u8) ?[]const u8 {
+    const state = candidate.transport_state;
+    const name = candidate.name;
+    if (std.mem.eql(u8, state, "password"))
+        return std.fmt.bufPrint(buf, "{s} asks for a password — you type it once, at ssh's own prompt, after enter", .{name}) catch null;
+    if (std.mem.eql(u8, state, "new-host-key"))
+        return std.fmt.bufPrint(buf, "{s} is new to this Mac — ssh shows its key fingerprint for you to confirm, after enter", .{name}) catch null;
+    if (std.mem.eql(u8, state, device.state_checking))
+        return std.fmt.bufPrint(buf, "asking {s} what it is…", .{name}) catch null;
+    if (std.mem.eql(u8, state, device.state_unchecked)) return if (candidate.route == .command)
+        std.fmt.bufPrint(buf, "{s} is reached through a ProxyCommand — it is asked what it is when you launch it", .{name}) catch null
+    else
+        std.fmt.bufPrint(buf, "{s} has not answered yet — it is asked when you launch it", .{name}) catch null;
+    if (candidate.detail.len > 0 and candidate.address.len > 0)
+        return std.fmt.bufPrint(buf, "{s} · {s}", .{ candidate.detail, candidate.address }) catch candidate.detail;
+    if (candidate.detail.len > 0) return candidate.detail;
+    if (candidate.address.len > 0) return candidate.address;
+    return null;
+}
+
+fn deviceFooter(canvas: *tui.Canvas, any_unusable: bool, explanation: ?[]const u8, content_w: usize) !void {
     var legend: std.Io.Writer = .fixed(&canvas.scratch);
     try legend.print("{s}{s}", .{ theme.margin_pad, theme.faint });
     try writeKey(&legend, "↑/↓", "move");
@@ -309,19 +445,24 @@ fn deviceFooter(canvas: *tui.Canvas, any_unusable: bool, content_w: usize) !void
     try writeKey(&legend, "q", "cancel");
     try legend.writeAll(theme.reset);
     const budget = theme.margin + content_w;
-    if (!any_unusable) {
+    if (explanation == null and !any_unusable) {
         return canvas.writeRaw(tui.cell.truncate(legend.buffered(), budget));
     }
     try canvas.row(tui.cell.truncate(legend.buffered(), budget));
-    // Unusable rows stay on screen rather than being filtered out, so
-    // the phone on the desk is visible with its reason attached. Say
-    // what the dash means, or it reads as a rendering glitch.
     var note: std.Io.Writer = .fixed(&canvas.scratch);
-    try note.print("{s}{s}dimmed rows cannot be selected — see STATE{s}", .{
-        theme.margin_pad,
-        theme.faint,
-        theme.reset,
-    });
+    if (explanation) |text| {
+        var safe: [256]u8 = undefined;
+        try note.print("{s}{s}{s}{s}", .{ theme.margin_pad, theme.sub, tui.sanitize.into(&safe, text), theme.reset });
+    } else {
+        // Unusable rows stay on screen rather than being filtered out, so
+        // the phone on the desk is visible with its reason attached. Say
+        // what the dash means, or it reads as a rendering glitch.
+        try note.print("{s}{s}dimmed rows cannot be selected — see STATE{s}", .{
+            theme.margin_pad,
+            theme.faint,
+            theme.reset,
+        });
+    }
     try canvas.writeRaw(tui.cell.truncate(note.buffered(), budget));
 }
 
@@ -335,7 +476,7 @@ fn compareIntro(canvas: *tui.Canvas, candidates: []const device.Candidate, width
     try canvas.rowPrint("{s}{s}{s}{s}", .{ theme.margin_pad, theme.sub, tui.cell.truncate(text, width), theme.reset });
 }
 
-fn compareFooter(canvas: *tui.Canvas, count: usize, width: usize) !void {
+fn compareFooter(canvas: *tui.Canvas, count: usize, explanation: ?[]const u8, width: usize) !void {
     const budget = theme.margin + width;
     var status: std.Io.Writer = .fixed(&canvas.scratch);
     const hint = if (count < 2) "choose at least 2" else if (count == 5) "maximum reached" else "ready for side-by-side view";
@@ -356,7 +497,12 @@ fn compareFooter(canvas: *tui.Canvas, count: usize, width: usize) !void {
         try legend.print("{s}[enter]open split view · needs 2 devices", .{theme.faint});
     }
     try legend.writeAll(theme.reset);
-    try canvas.writeRaw(tui.cell.truncate(legend.buffered(), budget));
+    const text = explanation orelse return canvas.writeRaw(tui.cell.truncate(legend.buffered(), budget));
+    try canvas.row(tui.cell.truncate(legend.buffered(), budget));
+    var note: std.Io.Writer = .fixed(&canvas.scratch);
+    var safe: [256]u8 = undefined;
+    try note.print("{s}{s}{s}{s}", .{ theme.margin_pad, theme.sub, tui.sanitize.into(&safe, text), theme.reset });
+    try canvas.writeRaw(tui.cell.truncate(note.buffered(), budget));
 }
 
 const DeviceColumns = struct {
@@ -421,10 +567,16 @@ fn deviceRow(
         if (picked) "◉" else "○",
     });
     try lw.writeAll(name_color);
-    try deviceCell(&lw, candidate.name, columns.name);
+    // A member of the SSH config group sits under its header.
+    var name_buf: [160]u8 = undefined;
+    const name = if (candidate.source == .ssh_config)
+        std.fmt.bufPrint(&name_buf, "  {s}", .{candidate.name}) catch candidate.name
+    else
+        candidate.name;
+    try deviceCell(&lw, name, columns.name);
     try lw.writeAll(rest_color);
     try deviceCell(&lw, candidate.soc, columns.soc);
-    try deviceCell(&lw, candidate.platform.label(), columns.platform);
+    try deviceCell(&lw, candidate.platformName(), columns.platform);
     try deviceCell(&lw, candidate.transport, columns.transport);
     try deviceCell(&lw, candidate.transport_state, columns.state);
     try lw.writeAll(theme.faint);

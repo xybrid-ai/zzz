@@ -1,0 +1,103 @@
+//! Stable diagnostic output. A repaired failure stays a failure.
+const std = @import("std");
+const transport = @import("ssh_transport.zig");
+
+pub const Status = enum { pass, fail, skipped, inconclusive };
+pub const Case = struct {
+    id: []const u8,
+    status: Status,
+    elapsed_ms: u64 = 0,
+    deadline_ms: u32 = 0,
+    detail: []const u8 = "",
+    cleanup_verified: bool = false,
+    local_cleanup_verified: bool = false,
+    remote_cleanup_verified: bool = false,
+    local_cleanup_ms: u64 = 0,
+    remote_cleanup_ms: u64 = 0,
+    processes_before: []const u8 = "",
+    processes_at_assertion: []const u8 = "",
+};
+
+pub const limits = [_][]const u8{
+    "Heartbeats establish supervisor liveness, not main-thread progress.",
+    "A hard probe crash protects direct children, not arbitrary forked descendants.",
+    "Android parent-death protection is outside this Linux SSH check.",
+    "SIGSTOP does not certify real network loss or laptop sleep/wake.",
+    "Fixture results do not establish inference correctness or performance.",
+    "Remote PID/start-time checks and signals are not atomic; PID reuse between them remains possible.",
+};
+
+pub const Report = struct {
+    schema_version: u32 = 1,
+    host: []const u8,
+    client_path: []const u8 = "",
+    client_version: []const u8 = "",
+    probe_sha256: []const u8 = "",
+    remote_identity: []const u8 = "",
+    directory: []const u8 = "",
+    run_token: []const u8 = "",
+    remote_setup_attempted: bool = false,
+    capabilities: u8 = 0,
+    heartbeat_idle_ms: u32 = transport.heartbeat_idle_ms,
+    heartbeat_interval_ms: u32 = @intCast(@divTrunc((transport.Timing{}).heartbeat_interval_ns, std.time.ns_per_ms)),
+    silence_ms: u32 = @intCast(@divTrunc(transport.silence_ns, std.time.ns_per_ms)),
+    prerequisite_error: []const u8 = "",
+    cleanup_verified: bool = false,
+    interrupted: bool = false,
+    cases: []const Case = &.{},
+    limitations: []const []const u8 = &limits,
+
+    pub fn exitCode(self: Report) u8 {
+        if (self.interrupted) return 130;
+        if (self.prerequisite_error.len > 0 or !self.cleanup_verified or self.cases.len == 0) return 2;
+        var failed = false;
+        for (self.cases) |case| {
+            if (!case.cleanup_verified) return 2;
+            switch (case.status) {
+                .fail => failed = true,
+                .inconclusive, .skipped => return 2,
+                .pass => {},
+            }
+        }
+        return if (failed) 1 else 0;
+    }
+
+    pub fn write(self: Report, writer: *std.Io.Writer, json: bool) !void {
+        if (json) {
+            var stringify: std.json.Stringify = .{ .writer = writer, .options = .{ .whitespace = .indent_2 } };
+            try stringify.write(self);
+            return writer.writeByte('\n');
+        }
+        try writer.print("SSH lifecycle check: {s}\n", .{self.host});
+        if (self.prerequisite_error.len > 0) try writer.print("ERROR {s}\n", .{self.prerequisite_error});
+        for (self.cases) |case| try writer.print("{s}: {s} ({d} ms) {s}\n", .{ @tagName(case.status), case.id, case.elapsed_ms, case.detail });
+        try writer.print("Cleanup: {s}\n", .{if (self.cleanup_verified) "verified" else "unverified"});
+        if (!self.cleanup_verified and self.directory.len > 0) try writer.print("Retained check directory: {s}\n", .{self.directory});
+        if (!self.cleanup_verified) try writer.print("Recovery ownership token: {s}\n", .{self.run_token});
+        for (self.limitations) |limit| try writer.print("Limit: {s}\n", .{limit});
+    }
+};
+
+test "incomplete and unverified checks cannot report success" {
+    var report: Report = .{ .host = "pi", .cleanup_verified = true };
+    try std.testing.expectEqual(@as(u8, 2), report.exitCode());
+    report.cases = &.{.{ .id = "close", .status = .pass, .cleanup_verified = true }};
+    try std.testing.expectEqual(@as(u8, 0), report.exitCode());
+    report.cases = &.{.{ .id = "close", .status = .fail, .cleanup_verified = true }};
+    try std.testing.expectEqual(@as(u8, 1), report.exitCode());
+    report.cases = &.{.{ .id = "old-probe", .status = .skipped }};
+    try std.testing.expectEqual(@as(u8, 2), report.exitCode());
+    report.interrupted = true;
+    try std.testing.expectEqual(@as(u8, 130), report.exitCode());
+}
+
+test "JSON reports round trip hostile host and diagnostic strings" {
+    var out: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer out.deinit();
+    const report: Report = .{ .host = "pi\"\\host", .prerequisite_error = "bad\nreply" };
+    try report.write(&out.writer, true);
+    const parsed = try std.json.parseFromSlice(Report, std.testing.allocator, out.written(), .{});
+    defer parsed.deinit();
+    try std.testing.expectEqualStrings(report.host, parsed.value.host);
+    try std.testing.expectEqualStrings(report.prerequisite_error, parsed.value.prerequisite_error);
+}

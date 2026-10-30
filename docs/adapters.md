@@ -28,7 +28,7 @@ zig build zzzbench -Doptimize=ReleaseFast -- engines
 zig build zzzbench -Doptimize=ReleaseFast -- engines --json --engine-dir /absolute/path/to/adapters
 ```
 
-The `host` and `android` fields in the listing mean a binary path was declared.
+The `host`, `android`, and `linux` fields in the listing mean a binary path was declared.
 They do not certify that the executable exists, is compatible, or has been tested.
 
 ## A JSON-Output Adapter
@@ -90,17 +90,18 @@ arbitrary TOML tables or every TOML feature.
 | `id` | Required ID: `[a-z0-9][a-z0-9_-]*`, at most 32 bytes |
 | `label` | Required display label, 1–64 bytes |
 | `parser`, `fidelity` | Required pair from the table below |
-| `bin.host`, `bin.android` | At least one required; path on the execution host or Android device |
+| `bin.host`, `bin.android`, `bin.linux` | At least one required; path on the execution host, Android device, or SSH host |
 | `argv` | Required argument array; its first entry must be exactly `"{bin}"` |
 | `argv_prompt` | Appended when explicit prompt text is requested |
 | `argv_kernel` | Appended when a non-`auto` kernel selection is requested |
-| `env.host`, `env.android` | Optional maps, such as `{ LD_LIBRARY_PATH = "/device/lib" }` |
+| `env.host`, `env.android`, `env.linux` | Optional maps, such as `{ LD_LIBRARY_PATH = "/device/lib" }` |
 | `metrics.prefill`, `metrics.decode` | Required top-level field names for `json-object` |
 
 Argument and environment templates accept `{bin}`, `{model}`, `{threads}`,
 `{n_prompt}`, `{n_generate}`, `{prompt}`, `{kernel}`, and `{workspace}`.
 Binary paths accept only the `{workspace}` placeholder. Host binary paths also
-expand a leading `~/`; Android paths do not. Prefer absolute executable paths.
+expand a leading `~/`; Android and Linux paths do not. On an SSH host, `{workspace}`
+is the staged directory, `DIR` in `ssh:HOST:DIR`. Prefer absolute executable paths.
 Each argument stays one argument, including spaces: there is no shell expansion
 of pipes, redirection, `$VARIABLE`, or wildcards. Only use adapters whose commands
 you intend to execute; a manifest is configuration, not a sandbox.

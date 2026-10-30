@@ -39,7 +39,10 @@ pub const Fidelity = enum {
     }
 };
 
-pub const Platform = enum { host, android };
+/// Where an engine runs, which picks its `bin.*` and `env.*` keys. `linux`
+/// is a device reached over SSH (a Raspberry Pi): a remote filesystem like
+/// Android's, but with its own layout.
+pub const Platform = enum { host, android, linux };
 
 pub const EnvironmentEntry = struct {
     key: []const u8,
@@ -49,11 +52,13 @@ pub const EnvironmentEntry = struct {
 pub const PlatformPaths = struct {
     host: ?[]const u8 = null,
     android: ?[]const u8 = null,
+    linux: ?[]const u8 = null,
 
     pub fn get(self: PlatformPaths, platform: Platform) ?[]const u8 {
         return switch (platform) {
             .host => self.host,
             .android => self.android,
+            .linux => self.linux,
         };
     }
 };
@@ -61,11 +66,13 @@ pub const PlatformPaths = struct {
 pub const PlatformEnvironment = struct {
     host: []const EnvironmentEntry = &.{},
     android: []const EnvironmentEntry = &.{},
+    linux: []const EnvironmentEntry = &.{},
 
     pub fn get(self: PlatformEnvironment, platform: Platform) []const EnvironmentEntry {
         return switch (platform) {
             .host => self.host,
             .android => self.android,
+            .linux => self.linux,
         };
     }
 };
@@ -138,8 +145,10 @@ const Seen = struct {
     fidelity: bool = false,
     bin_host: bool = false,
     bin_android: bool = false,
+    bin_linux: bool = false,
     env_host: bool = false,
     env_android: bool = false,
+    env_linux: bool = false,
     argv: bool = false,
     argv_prompt: bool = false,
     argv_kernel: bool = false,
@@ -394,12 +403,18 @@ fn parseField(scanner: *Scanner, builder: *Builder, field: []const u8) !void {
     } else if (std.mem.eql(u8, field, "bin.android")) {
         try first(scanner, &builder.seen.bin_android, field);
         builder.bin.android = try scanner.parseString(field);
+    } else if (std.mem.eql(u8, field, "bin.linux")) {
+        try first(scanner, &builder.seen.bin_linux, field);
+        builder.bin.linux = try scanner.parseString(field);
     } else if (std.mem.eql(u8, field, "env.host")) {
         try first(scanner, &builder.seen.env_host, field);
         builder.environment.host = try scanner.parseEnvironment(field);
     } else if (std.mem.eql(u8, field, "env.android")) {
         try first(scanner, &builder.seen.env_android, field);
         builder.environment.android = try scanner.parseEnvironment(field);
+    } else if (std.mem.eql(u8, field, "env.linux")) {
+        try first(scanner, &builder.seen.env_linux, field);
+        builder.environment.linux = try scanner.parseEnvironment(field);
     } else if (std.mem.eql(u8, field, "argv")) {
         try first(scanner, &builder.seen.argv, field);
         builder.argv = try scanner.parseStringArray(field);
@@ -434,11 +449,12 @@ fn finish(scanner: *Scanner, builder: Builder) !Manifest {
     if (label.len == 0 or label.len > 64) return scanner.fail(.invalid_value, "label");
     const parser = builder.parser orelse return scanner.fail(.missing_field, "parser");
     const fidelity = builder.fidelity orelse return scanner.fail(.missing_field, "fidelity");
-    if (builder.bin.host == null and builder.bin.android == null) {
-        return scanner.fail(.missing_field, "bin.host|bin.android");
+    if (builder.bin.host == null and builder.bin.android == null and builder.bin.linux == null) {
+        return scanner.fail(.missing_field, "bin.host|bin.android|bin.linux");
     }
     if (builder.bin.host) |path| try validateBinTemplate(scanner, "bin.host", path);
     if (builder.bin.android) |path| try validateBinTemplate(scanner, "bin.android", path);
+    if (builder.bin.linux) |path| try validateBinTemplate(scanner, "bin.linux", path);
     const argv = builder.argv orelse return scanner.fail(.missing_field, "argv");
     if (argv.len == 0) return scanner.fail(.invalid_value, "argv");
     if (!std.mem.eql(u8, argv[0], "{bin}")) {
@@ -463,6 +479,7 @@ fn finish(scanner: *Scanner, builder: Builder) !Manifest {
     try validateTemplates(scanner, "argv_kernel", builder.argv_kernel);
     try validateEnvironment(scanner, "env.host", builder.environment.host);
     try validateEnvironment(scanner, "env.android", builder.environment.android);
+    try validateEnvironment(scanner, "env.linux", builder.environment.linux);
     return .{
         .source = scanner.source,
         .id = id,

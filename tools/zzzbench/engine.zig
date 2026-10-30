@@ -5,6 +5,7 @@
 const std = @import("std");
 const contract = @import("engine_contract");
 const proto = @import("proto");
+const bundle = @import("bundle.zig");
 
 pub const Engine = struct {
     name: []const u8,
@@ -221,7 +222,7 @@ pub const Runner = struct {
 
     pub fn start(self: *Runner, bin: []const u8, model: []const u8, options: RunOptions) !void {
         if (self.child != null) self.stop();
-        try contract.check(self.allocator, self.io, bin);
+        if (try hostMismatch(self.allocator, self.io, bin) != null) return error.EngineTierMismatch;
         var command: contract.Command = undefined;
         try command.init(bin, model, .{
             .threads = options.threads,
@@ -320,6 +321,52 @@ pub const Runner = struct {
         }
     }
 };
+
+/// An engine's tier and this Mac's, when they differ. Neither direction
+/// runs: the engine's own feature guard refuses a build missing a feature
+/// the CPU has, and a build using one the CPU lacks stops on an illegal
+/// instruction.
+pub const TierMismatch = struct {
+    built: bundle.Tier,
+    host: bundle.Tier,
+
+    pub fn reason(self: TierMismatch) []const u8 {
+        return if (@intFromEnum(self.built) < @intFromEnum(self.host))
+            "its feature guard would refuse every run"
+        else
+            "it would stop on an illegal instruction";
+    }
+};
+
+/// The identity check `contract.check` makes, plus the engine's tier against
+/// this Mac's. Null when they match, or when the engine or this machine does
+/// not say.
+pub fn hostMismatch(allocator: std.mem.Allocator, io: std.Io, bin: []const u8) !?TierMismatch {
+    try std.Io.Dir.cwd().access(io, bin, .{ .execute = true });
+    const info = try contract.queryInfo(allocator, io, &.{ bin, "bench-info" });
+    defer allocator.free(info);
+    try contract.validateInfo(allocator, info, .native);
+    return mismatch(try bundle.engineTier(allocator, info), bundle.hostTier());
+}
+
+fn mismatch(built: ?bundle.Tier, host: ?bundle.Tier) ?TierMismatch {
+    const engine = built orelse return null;
+    const cpu = host orelse return null;
+    return if (engine == cpu) null else .{ .built = engine, .host = cpu };
+}
+
+test "an engine runs on this Mac only at its exact tier" {
+    // The packaged `apple_m1` engine on an M3 or later.
+    const refused = mismatch(.dotprod, .i8mm).?;
+    try std.testing.expectEqual(bundle.Tier.dotprod, refused.built);
+    try std.testing.expectEqualStrings("its feature guard would refuse every run", refused.reason());
+    // The i8mm engine on an M1 or M2.
+    try std.testing.expectEqualStrings("it would stop on an illegal instruction", mismatch(.i8mm, .dotprod).?.reason());
+    try std.testing.expectEqual(@as(?TierMismatch, null), mismatch(.i8mm, .i8mm));
+    // An engine or a machine that does not say is not refused.
+    try std.testing.expectEqual(@as(?TierMismatch, null), mismatch(null, .i8mm));
+    try std.testing.expectEqual(@as(?TierMismatch, null), mismatch(.dotprod, null));
+}
 
 /// Shown when no engine was found. Relaunching cannot fix that: the tools
 /// never build an engine, so the recovery is to name one.

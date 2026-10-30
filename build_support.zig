@@ -119,10 +119,27 @@ pub fn add(b: *std.Build, core: Config) void {
             .{ .name = "tuiz", .module = tuiz },
         };
 
+        // The application builds wherever its tests run: the SSH lifecycle
+        // tests start the executable itself as their worker.
+        const zzzbench = b.addExecutable(.{
+            .name = "zzzbench",
+            .root_module = b.createModule(.{
+                .root_source_file = main_source,
+                .target = target,
+                .optimize = optimize,
+                .strip = core.strip,
+                .link_libc = true,
+                .imports = bench_imports,
+            }),
+        });
+        check_step.dependOn(&zzzbench.step);
+        ci_step.dependOn(&zzzbench.step);
+        const zzzbench_exe = zzzbench.getEmittedBin();
+
         // `ci` always runs the exhaustive rendering sweeps; `test` samples
         // them unless -Dexhaustive is given.
-        const bench_tests = benchTests(b, tests_source, target, optimize, bench_imports, test_filters, exhaustive);
-        const ci_bench_tests = if (exhaustive) bench_tests else benchTests(b, tests_source, target, optimize, bench_imports, test_filters, true);
+        const bench_tests = benchTests(b, tests_source, target, optimize, bench_imports, test_filters, exhaustive, zzzbench_exe);
+        const ci_bench_tests = if (exhaustive) bench_tests else benchTests(b, tests_source, target, optimize, bench_imports, test_filters, true, zzzbench_exe);
         check_step.dependOn(&bench_tests.step);
         test_step.dependOn(&b.addRunArtifact(bench_tests).step);
         ci_step.dependOn(&b.addRunArtifact(ci_bench_tests).step);
@@ -146,32 +163,17 @@ pub fn add(b: *std.Build, core: Config) void {
         );
         golden_step.dependOn(&write_golden.step);
 
-        // The interactive application runs on macOS; its tests also run on
-        // Linux. Runtime binaries are resolved by the application, never built here.
-        if (core.is_macos) {
-            const zzzbench = b.addExecutable(.{
-                .name = "zzzbench",
-                .root_module = b.createModule(.{
-                    .root_source_file = main_source,
-                    .target = target,
-                    .optimize = optimize,
-                    .strip = core.strip,
-                    .imports = bench_imports,
-                }),
-            });
-            const install = b.addInstallArtifact(zzzbench, .{});
-            b.getInstallStep().dependOn(&install.step);
-            check_step.dependOn(&zzzbench.step);
-            ci_step.dependOn(&zzzbench.step);
-            // Run the installed executable so package-relative discovery also works
-            // for custom prefixes and after moving the distribution directory.
-            const run_zzzbench = b.addSystemCommand(&.{b.getInstallPath(.bin, "zzzbench")});
-            run_zzzbench.step.dependOn(&install.step);
-            if (b.args) |raw_args| run_zzzbench.addArgs(raw_args);
-            zzzbench_step.dependOn(&run_zzzbench.step);
-        } else {
-            zzzbench_step.dependOn(&b.addFail("the zzzbench application currently builds on macOS only").step);
-        }
+        // The interactive application targets macOS; Linux builds it for its
+        // tests and SSH checks. Runtime binaries are resolved by the
+        // application, never built here.
+        const install = b.addInstallArtifact(zzzbench, .{});
+        b.getInstallStep().dependOn(&install.step);
+        // Run the installed executable so package-relative discovery also works
+        // for custom prefixes and after moving the distribution directory.
+        const run_zzzbench = b.addSystemCommand(&.{b.getInstallPath(.bin, "zzzbench")});
+        run_zzzbench.step.dependOn(&install.step);
+        if (b.args) |raw_args| run_zzzbench.addArgs(raw_args);
+        zzzbench_step.dependOn(&run_zzzbench.step);
     } else {
         const reason = "zzzbench needs the tuiz package: build for macOS or Linux without -Dtui=false";
         zzzbench_step.dependOn(&b.addFail(reason).step);
@@ -215,9 +217,11 @@ fn benchTests(
     imports: []const std.Build.Module.Import,
     filters: []const []const u8,
     exhaustive: bool,
+    zzzbench_exe: std.Build.LazyPath,
 ) *std.Build.Step.Compile {
     const test_options = b.addOptions();
     test_options.addOption(bool, "exhaustive", exhaustive);
+    test_options.addOptionPath("zzzbench_exe", zzzbench_exe);
     const module = b.createModule(.{
         .root_source_file = root,
         .target = target,

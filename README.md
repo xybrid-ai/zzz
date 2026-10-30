@@ -89,12 +89,12 @@ keyboard controls, engine comparisons, and saved results.
 
 | Device | CPU | Engine build |
 |--------|-----|--------------|
-| Mac | Apple Silicon | Native arm64 |
+| Mac | Apple Silicon M1 or M2 | Native arm64 |
+| Mac | Apple Silicon M3 or later | Native arm64 with `i8mm`, selected automatically |
 | Android phone | arm64 with `i8mm` and dot product | Optimized, selected automatically |
+| Android phone | arm64 with dot product | Dot product, selected automatically |
 | Android phone | arm64 without dot product | Baseline |
-
-Phones with dot product but without `i8mm` are not supported yet: the baseline
-engine refuses to run on a CPU with features it was not built for.
+| Linux over SSH | aarch64, such as a Raspberry Pi 5 | Same builds as Android, selected automatically |
 
 zzzbench itself runs on macOS. Other device architectures are reported as
 unsupported.
@@ -103,10 +103,10 @@ unsupported.
 
 ## Why zzz?
 
-- **Built for tiny devices** — arm64 phones and Apple Silicon Macs, not servers.
-- **Tuned per CPU** — an optimized build picked automatically when the phone
-  supports `i8mm` and dot product instructions, and a baseline build for phones
-  without dot product.
+- **Built for tiny devices** — arm64 phones, single-board computers, and Apple
+  Silicon Macs, not servers.
+- **Tuned per CPU** — builds for dot product and `i8mm` CPUs, picked
+  automatically, and a baseline build for CPUs without dot product.
 - **Private / offline** — models run on the device. No cloud, no API keys.
 - **Measured where it runs** — zzzbench runs the engine natively on the device
   and refuses builds for the wrong architecture, including x86 builds under
@@ -117,10 +117,12 @@ unsupported.
 ### zzzbench
 
 - **Live device telemetry** — CPU load and clocks per core cluster, temperatures,
-  and memory on Android phones while the engine runs.
+  and memory on Android phones and Linux hosts, and CPU load, memory, and thermal
+  state on your Mac, while the engine runs.
 - **One-key runs** — pick a device and a model, press `r`.
-- **Automatic Android setup** — finds your phone over adb, picks the right engine
-  build for its CPU, and uploads binaries and models with checksum verification.
+- **Automatic device setup** — finds your phone over adb and your Linux boards
+  over SSH, picks the right engine build for each CPU, and uploads binaries and
+  models with checksum verification.
 - **Engine comparisons** — run zzz against llama.cpp, or any engine described by
   an [adapter manifest](docs/adapters.md).
 

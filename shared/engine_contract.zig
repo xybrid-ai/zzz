@@ -15,6 +15,9 @@ pub const Platform = struct {
     pub const native: Platform = .{ .arch = @tagName(builtin.cpu.arch), .os = @tagName(builtin.os.tag) };
     /// What Android bootstrap stages onto the phone.
     pub const android: Platform = .{ .arch = "aarch64", .os = "linux" };
+    /// What SSH bootstrap stages onto an aarch64 Linux host. The same static
+    /// binaries as Android's, so the same arch and OS.
+    pub const linux_aarch64: Platform = .{ .arch = "aarch64", .os = "linux" };
 };
 
 /// The `target` string a native engine reports, in `bench-info`'s format.

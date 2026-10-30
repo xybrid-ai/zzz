@@ -6,6 +6,8 @@ const std = @import("std");
 const gguf_api = @import("gguf_metadata");
 const proto = @import("proto");
 
+const config_file = @import("config_file.zig");
+
 pub const Source = enum {
     workspace,
     huggingface,
@@ -136,7 +138,8 @@ fn contains(paths: []const [:0]u8, path: []const u8) bool {
     return false;
 }
 
-fn inspect(
+/// One GGUF, described from its path and header.
+pub fn inspect(
     gpa: std.mem.Allocator,
     arena: std.mem.Allocator,
     path: []const u8,
@@ -168,74 +171,24 @@ fn readConfiguredDirs(
     io: std.Io,
     options: ScanOptions,
 ) ![][]const u8 {
-    const base = options.config_home orelse options.home orelse return &.{};
-    const path = if (options.config_home != null)
-        try std.fs.path.join(gpa, &.{ base, "zzzbench", "config.toml" })
-    else
-        try std.fs.path.join(gpa, &.{ base, ".config", "zzzbench", "config.toml" });
-    defer gpa.free(path);
-    const text = std.Io.Dir.cwd().readFileAlloc(io, path, gpa, .limited(1024 * 1024)) catch |err| switch (err) {
-        error.FileNotFound, error.AccessDenied => return &.{},
-        else => return err,
-    };
+    const text = try config_file.read(gpa, io, options.home, options.config_home) orelse return &.{};
     defer gpa.free(text);
     return parseModelDirs(arena, text, options.home);
 }
 
 pub fn parseModelDirs(arena: std.mem.Allocator, text: []const u8, home: ?[]const u8) ![][]const u8 {
-    const key_at = findKey(text, "model_dirs") orelse return &.{};
-    const after_key = text[key_at + "model_dirs".len ..];
-    const eq_at = std.mem.indexOfScalar(u8, after_key, '=') orelse return error.InvalidConfig;
-    const after_eq = after_key[eq_at + 1 ..];
-    const open_at = std.mem.indexOfScalar(u8, after_eq, '[') orelse return error.InvalidConfig;
-    const close_at = std.mem.indexOfScalar(u8, after_eq[open_at + 1 ..], ']') orelse return error.InvalidConfig;
-    const body = after_eq[open_at + 1 ..][0..close_at];
-
-    var paths: std.ArrayListUnmanaged([]const u8) = .empty;
-    defer paths.deinit(arena);
-    var cursor: usize = 0;
-    while (cursor < body.len) {
-        while (cursor < body.len and (std.ascii.isWhitespace(body[cursor]) or body[cursor] == ',')) cursor += 1;
-        if (cursor == body.len) break;
-        // A comment between entries is legal TOML. Only a `#` outside
-        // a string reaches here, since a quoted value is consumed
-        // whole below.
-        if (body[cursor] == '#') {
-            cursor = std.mem.indexOfScalarPos(u8, body, cursor, '\n') orelse break;
-            continue;
-        }
-        if (body[cursor] != '"') return error.InvalidConfig;
-        cursor += 1;
-        const end = std.mem.indexOfScalarPos(u8, body, cursor, '"') orelse return error.InvalidConfig;
-        const raw = body[cursor..end];
-        if (std.mem.indexOfScalar(u8, raw, '\\') != null) return error.InvalidConfig;
-        const expanded = if (std.mem.eql(u8, raw, "~"))
-            home orelse return error.HomeUnavailable
-        else if (std.mem.startsWith(u8, raw, "~/")) blk: {
+    const paths = try config_file.stringArray(arena, text, "model_dirs");
+    for (paths) |*path| {
+        const raw = path.*;
+        if (std.mem.eql(u8, raw, "~")) {
+            path.* = try arena.dupe(u8, home orelse return error.HomeUnavailable);
+        } else if (std.mem.startsWith(u8, raw, "~/")) {
             const root = home orelse return error.HomeUnavailable;
-            break :blk try std.fs.path.join(arena, &.{ root, raw[2..] });
-        } else try arena.dupe(u8, raw);
-        try paths.append(arena, expanded);
-        cursor = end + 1;
+            path.* = try std.fs.path.join(arena, &.{ root, raw[2..] });
+        } else continue;
+        arena.free(raw);
     }
-    return try paths.toOwnedSlice(arena);
-}
-
-/// Offset of `key` where it actually starts an assignment, skipping
-/// commented lines. A config that documents the option above the real
-/// one — `# model_dirs = ["/example"]` — is valid TOML, and a plain
-/// substring search would parse the example instead.
-fn findKey(text: []const u8, key: []const u8) ?usize {
-    var lines = std.mem.splitScalar(u8, text, '\n');
-    var offset: usize = 0;
-    while (lines.next()) |line| {
-        defer offset += line.len + 1;
-        const trimmed = std.mem.trimStart(u8, line, " \t");
-        if (trimmed.len == 0 or trimmed[0] == '#') continue;
-        if (!std.mem.startsWith(u8, trimmed, key)) continue;
-        return offset + (line.len - trimmed.len);
-    }
-    return null;
+    return paths;
 }
 
 /// Pick the model `wanted` names: an exact path, else an exact

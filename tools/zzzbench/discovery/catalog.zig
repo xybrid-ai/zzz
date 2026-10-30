@@ -6,15 +6,24 @@ const std = @import("std");
 const android = @import("android.zig");
 const device = @import("device.zig");
 const ios = @import("ios.zig");
+const ssh = @import("ssh.zig");
+const ssh_config = @import("ssh_config.zig");
 const wire = @import("../wire.zig");
 
-pub const Filter = enum { all, android, ios, host };
+pub const Filter = enum { all, android, ios, host, linux };
 
+/// `ssh_hosts` are the configured Linux hosts (`ssh.configuredHosts`).
+/// They are listed but never contacted beyond one identity query.
+/// `config_hosts` are the aliases of this Mac's SSH config
+/// (`ssh_config.hosts`), listed last and not contacted at all: a picker
+/// checks them once its SSH group is opened (`ssh_checks`).
 pub fn scan(
     gpa: std.mem.Allocator,
     arena: std.mem.Allocator,
     io: std.Io,
     filter: Filter,
+    ssh_hosts: []const []const u8,
+    config_hosts: []const ssh_config.Host,
 ) ![]device.Candidate {
     var candidates: std.ArrayListUnmanaged(device.Candidate) = .empty;
     defer candidates.deinit(gpa);
@@ -36,6 +45,9 @@ pub fn scan(
             try candidates.appendSlice(gpa, slice);
         }
     }
+    if ((filter == .all or filter == .linux) and ssh_hosts.len > 0) {
+        try candidates.appendSlice(gpa, try ssh.scan(gpa, arena, io, ssh_hosts));
+    }
     if (filter == .all or filter == .host) {
         var host: device.Candidate = .{
             .platform = .host,
@@ -47,7 +59,19 @@ pub fn scan(
         host.probe_state = endpointProbeState(host.endpoint);
         try candidates.append(gpa, host);
     }
+    if (filter == .all or filter == .linux) {
+        for (config_hosts) |host| try candidates.append(gpa, try ssh.configRow(arena, host));
+    }
     return try arena.dupe(device.Candidate, candidates.items);
+}
+
+/// The SSH config rows among `candidates`, by index.
+pub fn configRows(arena: std.mem.Allocator, candidates: []const device.Candidate) ![]usize {
+    var rows: std.ArrayListUnmanaged(usize) = .empty;
+    for (candidates, 0..) |candidate, index| {
+        if (candidate.source == .ssh_config) try rows.append(arena, index);
+    }
+    return rows.items;
 }
 
 fn handleScannerFailure(filter: Filter, scanner: Filter, err: anyerror) !void {
@@ -59,18 +83,26 @@ fn endpointProbeState(endpoint: []const u8) device.ProbeState {
 }
 
 pub fn writeTable(writer: *std.Io.Writer, candidates: []const device.Candidate) !void {
-    try writer.writeAll("ID                       PLATFORM  TRANSPORT   STATE         PROBE     NAME                   SOC\n");
+    try writer.writeAll("ID                       PLATFORM  TRANSPORT   STATE         PROBE     NAME                   SOC              SOURCE\n");
     for (candidates) |candidate| {
-        try writer.print("{s: <24} {s: <9} {s: <11} {s: <13} {s: <9} {s: <22} {s}\n", .{
+        try writer.print("{s: <24} {s: <9} {s: <11} {s: <13} {s: <9} {s: <22} {s: <16} {s}\n", .{
             candidate.id,
-            candidate.platform.label(),
+            candidate.platformName(),
             candidate.transport,
             candidate.transport_state,
             candidate.probe_state.label(),
             candidate.name,
             candidate.soc,
+            sourceLabel(candidate.source),
         });
     }
+}
+
+fn sourceLabel(source: device.Source) []const u8 {
+    return switch (source) {
+        .discovered => "discovered",
+        .ssh_config => "ssh-config",
+    };
 }
 
 pub fn writeJson(writer: *std.Io.Writer, candidates: []const device.Candidate) !void {
@@ -94,6 +126,10 @@ pub fn writeJson(writer: *std.Io.Writer, candidates: []const device.Candidate) !
         try json.write(candidate.selectable);
         try json.objectField("probe_state");
         try json.write(candidate.probe_state.label());
+        try json.objectField("source");
+        try json.write(sourceLabel(candidate.source));
+        try json.objectField("address");
+        try json.write(candidate.address);
         try json.endObject();
     }
     try json.endArray();
@@ -112,7 +148,7 @@ test "device JSON is stable and scriptable" {
     var writer: std.Io.Writer = .fixed(&buf);
     try writeJson(&writer, &candidates);
     try std.testing.expectEqualStrings(
-        "[{\"id\":\"pixel\",\"platform\":\"android\",\"name\":\"Pixel 8\",\"soc\":\"\",\"transport\":\"adb-usb\",\"transport_state\":\"ready\",\"selectable\":true,\"probe_state\":\"live\"}]\n",
+        "[{\"id\":\"pixel\",\"platform\":\"android\",\"name\":\"Pixel 8\",\"soc\":\"\",\"transport\":\"adb-usb\",\"transport_state\":\"ready\",\"selectable\":true,\"probe_state\":\"live\",\"source\":\"discovered\",\"address\":\"\"}]\n",
         writer.buffered(),
     );
 }

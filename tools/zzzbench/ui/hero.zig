@@ -77,6 +77,9 @@ pub const View = struct {
     tok_lane: *const Series,
     /// Bottom lane: prime-core utilisation, same clock.
     prime_lane: *const Series,
+    /// What the bottom lane plots: the prime core, or on a Mac its
+    /// performance cores' average.
+    prime_label: []const u8 = "prime",
     telemetry_available: bool = true,
     engine: engine_mod.Engine,
     compare: ?engine_mod.Engine,
@@ -564,7 +567,7 @@ fn writePrimeLane(lw: anytype, m: Metrics, lane: Lane, view: View, r: usize) !vo
             "— of 100"
         else
             std.fmt.bufPrint(&scale_buf, "{d:.0}% of 100", .{util}) catch "";
-        return writeLaneCaption(lw, m.chart_w, if (view.telemetry_available) "prime" else "device telemetry unavailable", theme.label, if (view.telemetry_available) scale else "");
+        return writeLaneCaption(lw, m.chart_w, if (view.telemetry_available) view.prime_label else "device telemetry unavailable", theme.label, if (view.telemetry_available) scale else "");
     }
     if (r == lane.axis_row) return writeLaneAxis(lw, m.chart_w);
     if (view.telemetry_available) try writeLaneBody(lw, lane, view.prime_lane, theme.idle_ramp, prime_denom, r, m.chart_w);

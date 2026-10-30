@@ -32,6 +32,10 @@ pub const Context = struct {
     /// frequencies, so those rows are replaced rather than rendered as
     /// sampled zeros.
     ios_probe: bool,
+    /// A Mac sampling itself: CPU slots 0 and 1 are its performance and
+    /// efficiency clusters, its thermal state stands in for temperatures,
+    /// and the engine, this bench's own child, is not the probe's to see.
+    mac_probe: bool = false,
     /// No run in flight: readings dim and the verdict changes voice.
     idle: bool,
 };
@@ -134,6 +138,14 @@ pub fn writeCpuCell(lw: anytype, row: usize, ctx: Context) !void {
         }
         return;
     }
+    if (ctx.mac_probe) {
+        switch (row) {
+            1 => try writeCoreRow(lw, "P-core", frame.cpu_util_pct[0], 0, ctx.idle),
+            2 => try writeCoreRow(lw, "E-core", frame.cpu_util_pct[1], 0, ctx.idle),
+            else => try lw.print(" {s}cluster averages · no clocks{s}", .{ theme.faint, theme.reset }),
+        }
+        return;
+    }
     switch (row) {
         1 => try writeCoreRow(lw, "prime", frame.cpu_util_pct[0], frame.cpu_freq_mhz[0], ctx.idle),
         2 => try writeCoreRow(lw, "big-0", frame.cpu_util_pct[1], frame.cpu_freq_mhz[1], ctx.idle),
@@ -192,7 +204,7 @@ pub fn writeThermalCell(lw: anytype, row: usize, ctx: Context) !void {
         return;
     }
     const frame = ctx.frame;
-    if (ctx.ios_probe) {
+    if (ctx.ios_probe or ctx.mac_probe) {
         switch (row) {
             1 => try lw.print(" {s}state  {s}{s}{s}", .{
                 theme.mid,
@@ -243,7 +255,7 @@ fn writeThrottleVerdict(lw: anytype, ctx: Context) !void {
         try lw.print(" {s}▲ thermal throttling{s}", .{ theme.red, theme.reset });
         return;
     }
-    if (ctx.ios_probe) {
+    if (ctx.ios_probe or ctx.mac_probe) {
         if (frame.ios_thermal_state == @intFromEnum(proto.IosThermalState.serious) or
             frame.ios_thermal_state == @intFromEnum(proto.IosThermalState.critical))
         {
@@ -297,6 +309,10 @@ fn writeFootprintRow(lw: anytype, ctx: Context) !void {
         if (frame.ios_battery_pct != proto.ios_battery_pct_unavailable) {
             try lw.print(" {s}· batt {s}{d}%{s}", .{ theme.label, theme.sub, frame.ios_battery_pct, theme.reset });
         }
+        return;
+    }
+    if (ctx.mac_probe) {
+        try lw.print(" {s}engine {s}—{s}", .{ theme.label, theme.faint, theme.reset });
         return;
     }
     if (ctx.idle and frame.proc_rss_mb == 0) {
@@ -364,6 +380,46 @@ test "writeCpuCell keeps an unknown machine id out of the chip name" {
     try std.testing.expect(std.mem.indexOf(u8, out, "chip") != null);
     try std.testing.expect(std.mem.indexOf(u8, out, "iPhone99,9") == null);
     try std.testing.expect(std.mem.indexOf(u8, out, "—") != null);
+}
+
+test "a sampled Mac shows its clusters and thermal state, and no engine it cannot see" {
+    var frame = proto.sentinelFrame(0);
+    frame.cpu_util_pct[0] = 62;
+    frame.cpu_util_pct[1] = 18;
+    frame.sys_used_mb = 64 * 1024;
+    frame.sys_total_mb = 128 * 1024;
+    frame.ios_thermal_state = @intFromEnum(proto.IosThermalState.fair);
+    const hello = proto.Hello{};
+    var mac: Context = .{ .frame = &frame, .hello = &hello, .hardware_info = null, .ios_probe = false, .mac_probe = true, .idle = false };
+
+    var buf: [4 * tui.scratch_len]u8 = undefined;
+    var writer: std.Io.Writer = .fixed(&buf);
+    for (1..cell_rows) |row| {
+        try writeCpuCell(&writer, row, mac);
+        try writeThermalCell(&writer, row, mac);
+        try writeMemCell(&writer, row, mac);
+    }
+    const out = writer.buffered();
+    for ([_][]const u8{ "P-core", " 62%", "E-core", " 18%", "— GHz", "no clocks", "state", "fair", "running warm", "64.00", "engine", "—" }) |want| {
+        if (std.mem.indexOf(u8, out, want) == null) {
+            std.debug.print("missing \"{s}\" in: {s}\n", .{ want, out });
+            return error.TestExpectedEqual;
+        }
+    }
+    // Neither a phone's cores, a temperature, nor an engine size it guessed.
+    for ([_][]const u8{ "prime", "big-0", "little", "skin", "soc", "°C", "model unloaded", " MB" }) |unwanted| {
+        try std.testing.expect(std.mem.indexOf(u8, out, unwanted) == null);
+    }
+    // Serious pressure throttles, as the frame's flag says.
+    frame.throttling = 1;
+    writer = .fixed(&buf);
+    try writeThermalCell(&writer, 3, mac);
+    try std.testing.expect(std.mem.indexOf(u8, writer.buffered(), "thermal throttling") != null);
+    // The same frame from any other probe keeps the phone rows.
+    mac.mac_probe = false;
+    writer = .fixed(&buf);
+    try writeCpuCell(&writer, 1, mac);
+    try std.testing.expect(std.mem.indexOf(u8, writer.buffered(), "prime") != null);
 }
 
 test "rowCount matches what render actually emits at each tier" {

@@ -34,6 +34,7 @@ pub const default_endpoint = "tcp:7779";
 
 pub const Options = struct {
     command: Command = .dashboard,
+    ssh_host: []const u8 = "",
     endpoint: []const u8 = default_endpoint,
     /// The user named an endpoint; it remains primary when combined
     /// with discovered devices.
@@ -104,7 +105,7 @@ pub const Options = struct {
     peer_count: usize = 0,
 };
 
-pub const Command = enum { dashboard, devices, models, engines, compare, help };
+pub const Command = enum { dashboard, devices, models, engines, compare, ssh_check, help };
 
 /// Printed by `zzzbench --help`. Lists the documented options; a test
 /// checks that every option named here is one `parse` accepts.
@@ -117,9 +118,10 @@ pub const usage =
     \\  zzzbench engines [--json]         List engine adapters
     \\  zzzbench compare ENDPOINT --model PATH --vs ID [OPTIONS]
     \\                                    Benchmark zzz against other engines
+    \\  zzzbench ssh check HOST [--json]  Check an SSH host's process cleanup and liveness
     \\
     \\Devices:
-    \\  --platform all|android|host       Limit discovery
+    \\  --platform all|android|host|linux Limit discovery; linux means SSH hosts
     \\  --devices ID[,ID...]              Select devices without the picker
     \\  --all                             Select every available device, up to five
     \\  --replace-probe                   Stop another workspace's probe on an Android phone
@@ -143,7 +145,8 @@ pub const usage =
     \\Guide: https://github.com/xybrid-ai/zzz/blob/main/docs/usage.md
     \\
 ;
-pub const PlatformFilter = enum { all, android, ios, host };
+/// `linux` is the hosts listed in `ssh_hosts`.
+pub const PlatformFilter = enum { all, android, ios, host, linux };
 
 pub const LogoAt = enum { right, left, top };
 
@@ -158,6 +161,7 @@ pub const Multi = enum { bands, race };
 /// touches stderr.
 pub const Diagnostic = union(enum) {
     none,
+    bad_ssh_check,
     bad_engine_spec: []const u8,
     bad_compare_spec: []const u8,
     bad_probe_spec: []const u8,
@@ -181,13 +185,14 @@ pub const Diagnostic = union(enum) {
     pub fn report(self: Diagnostic) void {
         switch (self) {
             .none => {},
+            .bad_ssh_check => std.debug.print("usage: zzzbench ssh check HOST [--json]\nHOST is an SSH alias or [user@]hostname; configure ports/IPv6 in ~/.ssh/config\n", .{}),
             .bad_engine_spec => |s| std.debug.print("zzzbench: bad --engine spec '{s}', expected NAME:TOK_S\n", .{s}),
             .bad_compare_spec => |s| std.debug.print("zzzbench: bad --compare spec '{s}', expected NAME:TOK_S\n", .{s}),
             .bad_probe_spec => |s| std.debug.print("zzzbench: bad --probe spec '{s}', expected LABEL:ENDPOINT\n", .{s}),
             .too_many_probes => |n| std.debug.print("zzzbench: too many --probe entries (max {d})\n", .{n}),
             .missing_value => |flag| std.debug.print("zzzbench: {s} requires a value\n", .{flag}),
             .unknown_option => |flag| std.debug.print("zzzbench: unknown option '{s}'\n", .{flag}),
-            .bad_platform => |s| std.debug.print("zzzbench: bad --platform '{s}', expected all, android, ios, or host\n", .{s}),
+            .bad_platform => |s| std.debug.print("zzzbench: bad --platform '{s}', expected all, android, ios, host, or linux\n", .{s}),
             .bad_logo => |s| {
                 if (logos.catalog.len == 0) {
                     std.debug.print("zzzbench: artwork is not included in this build; omit --logo '{s}'.\n", .{s});
@@ -252,6 +257,7 @@ pub const Diagnostic = union(enum) {
 /// with any `--probe` entries. On failure returns null and sets
 /// `diag`; the caller decides whether and how to report it.
 pub fn parse(args: []const []const u8, peer_buf: []Peer, diag: *Diagnostic) ?Options {
+    if (args.len > 1 and std.mem.eql(u8, args[1], "ssh")) return parseSshCheck(args, diag);
     var opts = Options{};
 
     var i: usize = 1;
@@ -445,6 +451,31 @@ pub fn parse(args: []const []const u8, peer_buf: []Peer, diag: *Diagnostic) ?Opt
     return opts;
 }
 
+fn parseSshCheck(args: []const []const u8, diag: *Diagnostic) ?Options {
+    if (args.len < 4 or args.len > 5 or !std.mem.eql(u8, args[2], "check")) return reject(diag, .bad_ssh_check);
+    if (!@import("ssh_transport.zig").validHost(args[3])) return reject(diag, .bad_ssh_check);
+    if (args.len == 5 and !std.mem.eql(u8, args[4], "--json")) return reject(diag, .bad_ssh_check);
+    return .{ .command = .ssh_check, .ssh_host = args[3], .json = args.len == 5 };
+}
+
+test "SSH check parses before endpoints and refuses unrelated flags" {
+    var peers: [max_peers]Peer = undefined;
+    var diag: Diagnostic = .none;
+    const opts = parse(&.{ "zzzbench", "ssh", "check", "pi@host", "--json" }, &peers, &diag).?;
+    try std.testing.expectEqual(Command.ssh_check, opts.command);
+    try std.testing.expectEqualStrings("pi@host", opts.ssh_host);
+    try std.testing.expect(opts.json and !opts.auto and !opts.explicit_endpoint);
+    const bad = [_][]const []const u8{
+        &.{ "zzzbench", "ssh" },                                &.{ "zzzbench", "ssh", "check" },
+        &.{ "zzzbench", "ssh", "check", "-oProxyCommand=bad" }, &.{ "zzzbench", "ssh", "check", "pi", "other" },
+        &.{ "zzzbench", "ssh", "check", "pi", "--auto" },       &.{ "zzzbench", "ssh", "check", "pi:2222" },
+    };
+    for (bad) |argv_| {
+        try std.testing.expect(parse(argv_, &peers, &diag) == null);
+        try std.testing.expectEqual(Diagnostic.bad_ssh_check, diag);
+    }
+}
+
 fn isFlag(arg: []const u8, flag: []const u8) bool {
     return std.mem.eql(u8, arg, flag);
 }
@@ -609,6 +640,15 @@ test "auto flags select platform-filtered discovery" {
     const ios = parseForTest(&.{ "zzzbench", "--auto-ios" }, &peers).?;
     try std.testing.expect(ios.auto);
     try std.testing.expectEqual(PlatformFilter.ios, ios.platform);
+}
+
+test "--platform linux selects the configured SSH hosts" {
+    var peers: [max_peers]Peer = undefined;
+    const opts = parseForTest(&.{ "zzzbench", "--platform", "linux" }, &peers).?;
+    try std.testing.expect(opts.auto);
+    try std.testing.expectEqual(PlatformFilter.linux, opts.platform);
+    const devices = parseForTest(&.{ "zzzbench", "devices", "--platform=linux" }, &peers).?;
+    try std.testing.expectEqual(PlatformFilter.linux, devices.platform);
 }
 
 test "devices subcommand and selectors parse without becoming endpoints" {

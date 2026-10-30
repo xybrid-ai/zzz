@@ -19,6 +19,7 @@ pub fn write(out: *std.Io.Writer, result: comparison.Result) !void {
         result.policy.n_prompt,
         result.policy.n_generate,
     });
+    try conditions(out, result);
     try out.writeAll("Commands, environment and available file digests: [plan.json](plan.json). " ++
         "All repetitions, failures and observed device conditions: [result.json](result.json). " ++
         "Raw process output is retained in each engine directory.\n\n" ++
@@ -41,6 +42,26 @@ pub fn write(out: *std.Io.Writer, result: comparison.Result) !void {
     try chart(out, result, false);
     try out.writeAll("Next: repeat inconclusive measurements under comparable device conditions. " ++
         "This report is a run receipt; it does not certify a publication benchmark.\n");
+}
+
+/// Which device conditions voided repetitions, and what could not be
+/// judged. Silent for devices that are not judged.
+fn conditions(out: *std.Io.Writer, result: comparison.Result) !void {
+    if (result.conditions != .linux) return;
+    var firmware = false;
+    var swap = false;
+    for (result.arms) |arm| {
+        for (arm.repetitions) |rep| {
+            if (rep.telemetry.firmware_samples > 0 or rep.telemetry.firmware_unreadable or rep.telemetry.firmware_read_failed) firmware = true;
+            if (rep.telemetry.swap_samples > 0) swap = true;
+        }
+    }
+    try out.writeAll("Device conditions: a repetition is void if ");
+    if (firmware) try out.writeAll("the firmware reports throttling, under-voltage or a frequency cap at any point in it, or if ");
+    try out.writeAll("pages are swapped out while it runs. ");
+    if (!firmware) try out.writeAll("This device reported no firmware throttle state, so throttling was not judged. ");
+    if (!swap) try out.writeAll("Swap traffic was not sampled. ");
+    try out.writeAll("\n\n");
 }
 
 fn diagnostics(out: *std.Io.Writer, result: comparison.Result) !void {
@@ -169,6 +190,27 @@ fn markdown(out: *std.Io.Writer, text: []const u8) !void {
         },
         else => try out.writeByte(byte),
     };
+}
+
+test "a Linux run's report says what voids a repetition and what it could not judge" {
+    var reps = [_]comparison.Repetition{.{
+        .round = 1,
+        .measured = true,
+        .failure = .conditions,
+        .reason = "pages swapped out",
+        .telemetry = .{ .swap_samples = 4, .swapped_out = true },
+    }};
+    var arms = [_]comparison.ArmResult{.{ .id = "zzz", .label = "zzz", .fidelity = .summary, .repetitions = &reps }};
+    var out = std.Io.Writer.Allocating.init(std.testing.allocator);
+    defer out.deinit();
+    try write(&out.writer, .{ .run_id = 1, .device = "pi", .model_path = "m", .model_sha256 = "", .policy = .{}, .conditions = .linux, .arms = &arms });
+    try std.testing.expect(std.mem.indexOf(u8, out.written(), "no firmware throttle state") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out.written(), "round 1: conditions; reason pages swapped out") != null);
+
+    var android = std.Io.Writer.Allocating.init(std.testing.allocator);
+    defer android.deinit();
+    try write(&android.writer, .{ .run_id = 1, .device = "phone", .model_path = "m", .model_sha256 = "", .policy = .{}, .arms = &arms });
+    try std.testing.expect(std.mem.indexOf(u8, android.written(), "Device conditions") == null);
 }
 
 test "report escapes metadata and preserves failed results without invented rates" {

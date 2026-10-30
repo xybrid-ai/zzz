@@ -167,7 +167,9 @@ pub const Parser = struct {
     fn consumeFrame(self: *Parser, frame: []const u8) void {
         if (std.mem.readInt(u32, frame[0..4], .little) != proto.engine_report_magic) return;
         if (frame.len != @sizeOf(proto.EngineReport)) return;
-        const report: *const proto.EngineReport = @ptrCast(@alignCast(frame.ptr));
+        // Copied, not cast in place: the frame sits wherever the caller's
+        // buffer put it, and a run's arena gives no alignment.
+        const report = std.mem.bytesToValue(proto.EngineReport, frame[0..@sizeOf(proto.EngineReport)]);
         self.latest = .{
             .phase = report.phase,
             .token_index = report.token_index,
@@ -325,6 +327,19 @@ test "zzz-binary reports progress and takes its result from the final report" {
     parser.push(final[3..]);
     const sample = try parser.finish(0, arena.allocator());
     try testing.expectEqual(@as(?f64, 236.75), sample.prefill_tps);
+    try testing.expectEqual(@as(?f64, 48.5), sample.decode_tps);
+}
+
+test "zzz-binary reads frames from a buffer at any alignment" {
+    // A run's arena hands out byte-aligned buffers: one odd-sized string
+    // allocated before it, and every frame in it sits off its alignment.
+    var storage: [proto.max_frame_bytes + 1]u8 align(8) = undefined;
+    var parser = testParser(.zzz_binary, storage[1..]);
+    const final = reportBytes(2, 236.75, 48.5);
+    parser.push(&final);
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const sample = try parser.finish(0, arena.allocator());
     try testing.expectEqual(@as(?f64, 48.5), sample.decode_tps);
 }
 

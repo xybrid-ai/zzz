@@ -169,16 +169,17 @@ pub fn writeTable(writer: *std.Io.Writer, manifests: []const Manifest) !void {
     // Columns sized for the longest built-in id and label, so a table
     // with every adapter loaded still lines up.
     try writer.writeAll(
-        "ID              LABEL             PARSER              MODE       HOST  ANDROID  SOURCE\n",
+        "ID              LABEL             PARSER              MODE       HOST  ANDROID  LINUX  SOURCE\n",
     );
     for (manifests) |manifest| {
-        try writer.print("{s: <15} {s: <17} {s: <19} {s: <10} {s: <5} {s: <8} {s}\n", .{
+        try writer.print("{s: <15} {s: <17} {s: <19} {s: <10} {s: <5} {s: <8} {s: <6} {s}\n", .{
             manifest.id,
             manifest.label,
             manifest.parser.label(),
             @tagName(manifest.fidelity),
             yesNo(manifest.available(.host)),
             yesNo(manifest.available(.android)),
+            yesNo(manifest.available(.linux)),
             manifest.source,
         });
     }
@@ -192,6 +193,7 @@ pub fn writeJson(writer: *std.Io.Writer, manifests: []const Manifest) !void {
         fidelity: []const u8,
         host: bool,
         android: bool,
+        linux: bool,
         source: []const u8,
     };
     var json: std.json.Stringify = .{ .writer = writer, .options = .{} };
@@ -204,6 +206,7 @@ pub fn writeJson(writer: *std.Io.Writer, manifests: []const Manifest) !void {
             .fidelity = @tagName(manifest.fidelity),
             .host = manifest.available(.host),
             .android = manifest.available(.android),
+            .linux = manifest.available(.linux),
             .source = manifest.source,
         });
     }
