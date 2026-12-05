@@ -635,3 +635,16 @@ test "unknown placeholders fail during manifest validation" {
     try std.testing.expectEqual(Kind.invalid_placeholder, diagnostic.kind);
     try std.testing.expectEqualStrings("bin.host", diagnostic.field);
 }
+
+test "engine manifest parser fuzzes arbitrary TOML bytes" {
+    try std.testing.fuzz({}, fuzzManifestParse, .{});
+}
+
+fn fuzzManifestParse(_: void, smith: *std.testing.Smith) !void {
+    var buffer: [4096]u8 = undefined;
+    const len: usize = smith.slice(&buffer);
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    var diagnostic: Diagnostic = .{};
+    if (parse(arena_state.allocator(), "fuzz.toml", buffer[0..len], &diagnostic)) |_| {} else |_| {}
+}

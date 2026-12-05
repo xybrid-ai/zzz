@@ -1429,3 +1429,28 @@ test "model names preserve unrecognized filename suffixes" {
     try std.testing.expectEqualStrings("Sample-Q4_0-custom", deriveModelName(path));
     try std.testing.expectEqual(@as(?[]const u8, null), quantFromPath(path));
 }
+
+test "frame parsers fuzz arbitrary byte strings" {
+    try std.testing.fuzz({}, fuzzFrameParsers, .{});
+}
+
+fn fuzzFrameParsers(_: void, smith: *std.testing.Smith) !void {
+    var buffer: [4096]u8 = undefined;
+    const len: usize = smith.slice(&buffer);
+    const frame = buffer[0..len];
+
+    _ = frameSpan(frame);
+    if (frame.len >= 6) std.mem.writeInt(u16, frame[4..6], 1, .little);
+
+    if (frame.len >= 4) {
+        std.mem.writeInt(u32, frame[0..4], run_spec_magic, .little);
+        if (RunSpec.decode(frame)) |_| {} else |_| {}
+
+        std.mem.writeInt(u32, frame[0..4], exec_request_magic, .little);
+        var decoded: ExecRequest.Decoded = undefined;
+        if (ExecRequest.decode(frame, &decoded)) |_| {} else |_| {}
+
+        std.mem.writeInt(u32, frame[0..4], raw_output_magic, .little);
+        if (RawOutput.decode(frame)) |_| {} else |_| {}
+    }
+}
