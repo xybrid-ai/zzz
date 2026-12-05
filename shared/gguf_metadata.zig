@@ -169,3 +169,18 @@ test "catalogue bounds malicious array lengths and recursive nesting" {
     cursor = .{ .data = &bytes };
     try std.testing.expectError(error.TruncatedMetadata, cursor.string());
 }
+
+test "GGUF parser fuzzes arbitrary byte strings" {
+    try std.testing.fuzz({}, fuzzGgufParse, .{});
+}
+
+fn fuzzGgufParse(_: void, smith: *std.testing.Smith) !void {
+    var buffer: [4096]u8 = undefined;
+    const len: usize = smith.slice(&buffer);
+    const data = buffer[0..len];
+    if (data.len >= 8) {
+        std.mem.writeInt(u32, data[0..4], 0x46554747, .little);
+        std.mem.writeInt(u32, data[4..8], 3, .little);
+    }
+    if (parse(data)) |_| {} else |_| {}
+}
