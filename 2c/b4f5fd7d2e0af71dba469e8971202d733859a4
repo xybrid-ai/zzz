@@ -1,0 +1,19 @@
+tools/zzzbench/exec_client.zig
+  s_4fabb59153a53e::t_57c100c84558a2 201-202,225,240-244,1151-1204
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.6.15",
+  "base_commit_sha": "2cb4f5fd7d2e0af71dba469e8971202d733859a4",
+  "prompts": {},
+  "sessions": {
+    "s_4fabb59153a53e": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a28f8a-1329-7552-9cf8-5cc9ad8ce9cb",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "Glenn Sonna <3216616+theGlenn@users.noreply.github.com>"
+    }
+  }
+}
