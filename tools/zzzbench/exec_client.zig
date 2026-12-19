@@ -196,6 +196,8 @@ pub const Connection = struct {
     fd: net.fd_t,
     buf: [proto.max_frame_bytes]u8 align(8) = undefined,
     used: usize = 0,
+    /// Survives the handoff from awaitAccepted to the terminal read.
+    accepted_run_id: ?u64 = null,
 
     fn consume(self: *Connection, span: usize) void {
         const remaining = self.used - span;
@@ -206,7 +208,7 @@ pub const Connection = struct {
 
 /// Run one command to its terminal event. Blocks for the whole run.
 pub fn run(conn: *Connection, options: Options, sink: Sink) Error!Outcome {
-    try sendRequest(conn.fd, options);
+    try sendRequest(conn, options);
     return receive(conn, options, sink, .terminal);
 }
 
@@ -217,7 +219,7 @@ pub fn awaitAccepted(conn: *Connection, options: Options) Error!Outcome {
 }
 
 /// Start an exec while allowing the caller to keep servicing session controls.
-pub fn sendRequest(fd: net.fd_t, options: Options) Error!void {
+pub fn sendRequest(conn: *Connection, options: Options) Error!void {
     var request_buf: [proto.max_frame_bytes]u8 align(8) = undefined;
     const request = proto.ExecRequest.encode(&request_buf, .{
         .run_id = options.run_id,
@@ -226,20 +228,16 @@ pub fn sendRequest(fd: net.fd_t, options: Options) Error!void {
         .env = options.environment,
         .metrics = options.metrics,
     }) catch return error.RequestTooLarge;
-    try writeAll(fd, request);
+    try writeAll(conn.fd, request);
+    // A busy retry reuses the ID but needs its own acceptance.
+    conn.accepted_run_id = null;
 }
 
 fn receive(conn: *Connection, options: Options, sink: Sink, until: enum { accepted, terminal }) Error!Outcome {
     var outcome: Outcome = .{ .kind = .accepted, .reason = .none };
     var next_seq: u32 = 0;
-    // Telemetry only counts once the probe says the child exists. The
-    // socket carries a 10 Hz tick the whole time this bench has been
-    // connected — through manifest resolution, model hashing, and the
-    // gap between repetitions — and folding those queued frames into a
-    // run would describe the device before it, not during it.
-    var accepted = false;
-    // The newest of those frames; the probe sends one just before it
-    // spawns the child, and that one is the run's starting state.
+    // The 10 Hz tick continues between runs. Only the newest frame
+    // before acceptance matters, as the child's starting state.
     var last_before: ?proto.TelemetryFrame = null;
 
     const deadline_ns = time_compat.nanoTimestamp() +
@@ -258,6 +256,7 @@ fn receive(conn: *Connection, options: Options, sink: Sink, until: enum { accept
             const frame = conn.buf[0..span];
             defer conn.consume(span);
 
+            const accepted = conn.accepted_run_id == options.run_id;
             switch (std.mem.readInt(u32, frame[0..4], .little)) {
                 proto.exec_metrics_magic => {
                     const metrics: *const proto.ExecMetrics = @ptrCast(@alignCast(frame.ptr));
@@ -266,7 +265,7 @@ fn receive(conn: *Connection, options: Options, sink: Sink, until: enum { accept
                 },
                 proto.raw_output_magic => {
                     const chunk = proto.RawOutput.decode(frame) catch return error.Desync;
-                    if (chunk.run_id == options.run_id) {
+                    if (chunk.run_id == options.run_id and accepted) {
                         if (chunk.seq != next_seq) outcome.out_of_order += 1;
                         next_seq = chunk.seq +% 1;
                         switch (chunk.stream) {
@@ -284,11 +283,12 @@ fn receive(conn: *Connection, options: Options, sink: Sink, until: enum { accept
                             // saying the child exists, which is what
                             // separates "refused" from "slow".
                             .accepted => {
-                                accepted = true;
+                                conn.accepted_run_id = event.run_id;
                                 if (last_before) |*first| outcome.telemetry.start(first);
                                 if (until == .accepted) return outcome;
                             },
                             .rejected, .exited, .cancelled => {
+                                conn.accepted_run_id = null;
                                 outcome.kind = event.kind;
                                 outcome.reason = event.reason;
                                 outcome.exit_code = event.exit_code;
@@ -678,7 +678,7 @@ test "exec handoff after acceptance keeps same-ID connections isolated" {
     const accepted: proto.ExecEvent = .{ .kind = .accepted, .run_id = options.run_id };
     const cut = @offsetOf(proto.ExecEvent, "exit_code");
     for (probes, 1..) |probe, elapsed| {
-        try sendRequest(probe.client.fd, options);
+        try sendRequest(&probe.client, options);
         var request: proto.ExecRequest.Decoded = undefined;
         try probe.readRequest(&request);
         const exit: proto.ExecEvent = .{ .kind = .exited, .run_id = request.run_id, .elapsed_ns = elapsed };
@@ -693,6 +693,109 @@ test "exec handoff after acceptance keeps same-ID connections isolated" {
         try testing.expect(result.succeeded());
         try testing.expectEqual(elapsed, result.elapsed_ns);
     }
+}
+
+fn checkRetryOutput(populated: bool) !void {
+    const comparison = @import("comparison.zig");
+    const Receipt = @import("comparison_receipt.zig").Receipt;
+    const Transport = struct {
+        fn execute(context: *anyopaque, invocation: comparison.Invocation, sink: Sink) !Outcome {
+            const conn: *Connection = @ptrCast(@alignCast(context));
+            return runWhenFree(conn, .{
+                .run_id = 7,
+                .argv = invocation.argv,
+                .timeout_ms = invocation.timeout_ms,
+                .client_deadline_ms = 2000,
+            }, sink, .{ .retry_ms = 1, .limit_ms = 1 });
+        }
+    };
+
+    var probe = try FakeProbe.init();
+    defer probe.deinit();
+    // Both attempts use ID 7. An acceptance for another run cannot start it.
+    try probe.sendEvent(.{ .kind = .accepted, .run_id = 8 });
+    try probe.sendOutput(7, 0, .stdout, "{\"decode\":999}");
+    try probe.sendOutput(7, 1, .stderr, "stale");
+    try probe.sendEvent(.{ .kind = .rejected, .reason = .busy, .run_id = 7 });
+    try probe.sendEvent(.{ .kind = .accepted, .run_id = 7 });
+    try probe.sendOutput(8, 0, .stdout, "unrelated");
+    try probe.sendOutput(8, 1, .stderr, "unrelated");
+    const stdout = if (populated) "{\"decode\":123}" else "";
+    const stderr = if (populated) "fresh" else "";
+    if (populated) {
+        try probe.sendOutput(7, 0, .stdout, stdout);
+        try probe.sendOutput(7, 1, .stderr, stderr);
+    }
+    try probe.sendEvent(.{ .kind = .exited, .run_id = 7 });
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    const root = try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+    var receipt = try Receipt.create(alloc, testing.io, root, "retry", 7, &.{"fixture"});
+    defer receipt.deinit();
+    const result = try comparison.execute(alloc, .{
+        .run_id = 7,
+        .device = "test",
+        .model_path = "/model",
+        .policy = .{ .warmup = false, .reps = 1 },
+        .arms = &.{.{
+            .id = "fixture",
+            .label = "fixture",
+            .parser = .json_object,
+            .metrics = .{ .prefill = "prefill", .decode = "decode" },
+            .fidelity = .summary,
+            .argv = &.{"/bin/test"},
+        }},
+    }, .{ .context = &probe.client, .execute = Transport.execute }, receipt.recorder());
+
+    const rep = result.baseline().repetitions[0];
+    try testing.expectEqual(stdout.len, rep.stdout_bytes);
+    try testing.expectEqual(stderr.len, rep.stderr_bytes);
+    try testing.expectEqual(if (populated) @as(?f64, 123) else null, rep.sample.decode_tps);
+    try testing.expectEqual(populated, rep.sample.any());
+    try testing.expectEqual(if (populated) comparison.Failure.none else .malformed, rep.failure);
+    try testing.expectEqual(populated, result.baseline().complete);
+    try testing.expect(!receipt.failed);
+    inline for (.{ "stdout", "stderr" }, .{ stdout, stderr }) |stream, expected| {
+        const path = try std.fmt.allocPrint(alloc, "{s}/fixture/round1." ++ stream, .{receipt.root});
+        try testing.expectEqualStrings(expected, try std.Io.Dir.cwd().readFileAlloc(testing.io, path, alloc, .limited(1024)));
+    }
+}
+
+test "pre-accept output cannot score an empty busy retry" {
+    try checkRetryOutput(false);
+}
+
+test "pre-accept output stays out of a populated busy retry and its receipt" {
+    try checkRetryOutput(true);
+}
+
+test "pre-accept output leaves counters untouched and accepted output survives awaitAccepted" {
+    var probe = try FakeProbe.init();
+    defer probe.deinit();
+    const options: Options = .{ .run_id = 1, .timeout_ms = 1000, .argv = &.{"/bin/test"}, .client_deadline_ms = 2000 };
+    try sendRequest(&probe.client, options);
+    try probe.sendOutput(1, 9, .stdout, "early");
+    try probe.sendOutput(1, 10, .stderr, "early");
+    try probe.sendEvent(.{ .kind = .accepted, .run_id = 1 });
+    try probe.sendOutput(1, 0, .stdout, "ok");
+    try probe.sendEvent(.{ .kind = .exited, .run_id = 1 });
+
+    const start = try awaitAccepted(&probe.client, options);
+    try testing.expectEqual(.accepted, start.kind);
+    try testing.expectEqual(0, start.stdout_bytes);
+    try testing.expectEqual(0, start.stderr_bytes);
+    try testing.expectEqual(0, start.out_of_order);
+    var capture: Capture = .{};
+    defer capture.deinit();
+    const end = try receive(&probe.client, options, capture.sink(), .terminal);
+    try testing.expect(end.succeeded());
+    try testing.expectEqual(2, end.stdout_bytes);
+    try testing.expectEqual(0, end.out_of_order);
+    try testing.expectEqualStrings("ok", capture.stdout.items);
 }
 
 test "a run's output reaches the sink and its exit reaches the caller" {
@@ -844,6 +947,8 @@ test "a refused run is reported, not retried or mistaken for a result" {
         fn serve(fake: *FakeProbe) void {
             var request: proto.ExecRequest.Decoded = undefined;
             fake.readRequest(&request) catch return;
+            fake.sendOutput(request.run_id, 9, .stdout, "early") catch return;
+            fake.sendOutput(request.run_id, 10, .stderr, "early") catch return;
             fake.sendEvent(.{
                 .kind = .rejected,
                 .reason = .disabled,
@@ -863,6 +968,11 @@ test "a refused run is reported, not retried or mistaken for a result" {
     try testing.expect(!outcome.succeeded());
     try testing.expectEqual(proto.ExecEvent.Kind.rejected, outcome.kind);
     try testing.expectEqual(proto.ExecEvent.Reason.disabled, outcome.reason);
+    try testing.expectEqual(0, outcome.stdout_bytes);
+    try testing.expectEqual(0, outcome.stderr_bytes);
+    try testing.expectEqual(0, outcome.out_of_order);
+    try testing.expectEqualStrings("", capture.stdout.items);
+    try testing.expectEqualStrings("", capture.stderr.items);
 }
 
 const WaitCounter = struct {

@@ -209,7 +209,7 @@ fn start(gpa: std.mem.Allocator, fd: net.fd_t, dir: []const u8, mode: Mode) !voi
         if (result.succeeded()) return error.InvalidExecutableAccepted;
         return;
     }
-    try exec.sendRequest(fd, opts);
+    try exec.sendRequest(&connection, opts);
     const outcome = try exec.awaitAccepted(&connection, opts);
     if (outcome.kind == .accepted) return;
     return if (outcome.reason == .busy) error.DeviceBusy else error.ExecNotAccepted;
