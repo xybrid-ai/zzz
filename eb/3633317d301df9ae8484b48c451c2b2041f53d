@@ -1,0 +1,43 @@
+docs/usage.md
+  s_1f075aa6996116::t_69be87713930b6 92,239
+tools/zzzbench/bundle.zig
+  s_1f075aa6996116::t_8814b4426d5a8f 243
+tools/zzzbench/config_file.zig
+  s_1f075aa6996116::t_3c3f2570683677 114,120,140
+tools/zzzbench/discovery/host_probe.zig
+  s_1f075aa6996116::t_55711ebfb7e3ee 299,409,412,416,424,435,437,441,444,451,465,468,471,487-489,501,507
+tools/zzzbench/discovery/ssh.zig
+  s_1f075aa6996116::t_de71f611449391 313,318,325,330,334,336,347,349,353,368,371,376,388
+tools/zzzbench/discovery/ssh_checks.zig
+  s_1f075aa6996116::t_9838578d70a5c3 145,150,169,175,181
+tools/zzzbench/discovery/ssh_config.zig
+  s_1f075aa6996116::t_ca2d6303d01721 422,459,468,485,488,499-500,515,517
+tools/zzzbench/main.zig
+  s_1f075aa6996116::t_089d9b314aba97 525-526,528,3201-3202,3238,3254-3255
+tools/zzzbench/remote_digest.zig
+  s_1f075aa6996116::t_193c2f744c2de5 117
+tools/zzzbench/ssh_askpass.zig
+  s_1f075aa6996116::t_e70515d7c52b6f 125-126,130
+tools/zzzbench/ssh_login.zig
+  s_1f075aa6996116::t_2ebda12c3fc7c3 531-533
+tools/zzzbench/ssh_store.zig
+  s_1f075aa6996116::t_dbe5dd9ab49ea7 284-285,291,310,312,314,316,318-319,330
+tools/zzzbench/ssh_transport.zig
+  s_1f075aa6996116::t_e134eab553460e 920-921,949,968,989-990,998
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.6.15",
+  "base_commit_sha": "eb3633317d301df9ae8484b48c451c2b2041f53d",
+  "prompts": {},
+  "sessions": {
+    "s_1f075aa6996116": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "01a28f70-067c-7f50-b24f-a6b510d02fde",
+        "model": "unknown"
+      },
+      "human_author": "Glenn Sonna <3216616+theGlenn@users.noreply.github.com>"
+    }
+  }
+}
