@@ -2169,9 +2169,14 @@ fn pumpPeer(p: *Peer, revents: i16) bool {
 /// events. Keep the result out of progress, flashes and race history until
 /// all three agree. Read at most one burst per poll turn.
 fn pumpEngine(session: *Session, revents: i16) bool {
+    if (!session.runner.isRunning()) return false;
+    return pumpEngineAt(session, revents, time_compat.nanoTimestamp());
+}
+
+fn pumpEngineAt(session: *Session, revents: i16, now: i128) bool {
     const runner = &session.runner;
-    if (!runner.isRunning()) return false;
-    const now = time_compat.nanoTimestamp();
+    if (now >= runner.deadline_ns) return failEngine(session, "timed out");
+    const was_finishing = runner.term != null or runner.terminal != null;
     runner.drainStderr();
     const term = runner.pollExit();
 
@@ -2194,8 +2199,10 @@ fn pumpEngine(session: *Session, revents: i16) bool {
             }
         }
     }
-    if (term != null or runner.terminal != null) {
-        runner.deadline_ns = @min(runner.deadline_ns, now + engine_mod.Runner.finish_ns);
+    // The first completion event replaces the idle deadline. Neither
+    // buffered output nor the other event starts a second window.
+    if (!was_finishing and (term != null or runner.terminal != null)) {
+        runner.deadline_ns = now + engine_mod.Runner.finish_ns;
     }
     if (term) |result| {
         switch (result) {
@@ -2210,7 +2217,6 @@ fn pumpEngine(session: *Session, revents: i16) bool {
             return true;
         }
     }
-    if (now >= runner.deadline_ns) return failEngine(session, "timed out");
     return dirty;
 }
 
@@ -2492,6 +2498,82 @@ test "host dashboard checks the exact exit before accepting buffered stdout" {
         defer fixture.deinit();
         try RunTest.observe(&session.runner, .exited, code);
         try RunTest.finish(&session, if (code == 0) .complete else .failed);
+    }
+}
+
+test "host dashboard grants a late terminal report one full finish window" {
+    if (@import("builtin").os.tag != .macos) return error.SkipZigTest;
+    var environ: std.process.Environ.Map = .init(std.testing.allocator);
+    defer environ.deinit();
+    var session = Session.init(.{}, &.{}, RunTest.targets[0..1], std.testing.allocator, std.testing.allocator, std.testing.io, "/workspace", "/cache", &environ);
+    defer session.deinit();
+    var fixture = try RunTest.startHost(&session, RunTest.done ++ "kill -STOP $$; exit 0");
+    defer fixture.deinit();
+    const runner = &session.runner;
+    try RunTest.observe(runner, .stopped, @intFromEnum(std.posix.SIG.STOP));
+
+    // The child has written the whole report. Simulate 299.9 s of silence
+    // before reading it, then let the original idle deadline pass.
+    const first = runner.deadline_ns - 100 * std.time.ns_per_ms;
+    const end = first + engine_mod.Runner.finish_ns;
+    _ = pumpEngineAt(&session, std.posix.POLL.IN, first);
+    try std.testing.expect(runner.terminal != null and runner.term == null);
+    try std.testing.expectEqual(end, runner.deadline_ns);
+    _ = pumpEngineAt(&session, 0, first + std.time.ns_per_s);
+    try std.testing.expectEqual(end, runner.deadline_ns);
+    try std.testing.expect(session.engine.progress.isRunning());
+
+    try std.posix.kill(runner.child.?.id.?, .CONT);
+    try RunTest.observe(runner, .exited, 0);
+    _ = pumpEngineAt(&session, 0, end - 2);
+    try std.testing.expectEqual(end, runner.deadline_ns);
+    _ = pumpEngineAt(&session, std.posix.POLL.HUP, end - 1);
+    try std.testing.expectEqual(engine_mod.State.complete, session.engine.progress.state());
+    try std.testing.expectEqual(32, session.engine.tok_s);
+}
+
+test "host dashboard grants exit one full finish window despite buffered stdout" {
+    if (@import("builtin").os.tag != .macos) return error.SkipZigTest;
+    var environ: std.process.Environ.Map = .init(std.testing.allocator);
+    defer environ.deinit();
+    var session = Session.init(.{}, &.{}, RunTest.targets[0..1], std.testing.allocator, std.testing.allocator, std.testing.io, "/workspace", "/cache", &environ);
+    defer session.deinit();
+    var fixture = try RunTest.startHost(&session, RunTest.done ++ "exit 0");
+    defer fixture.deinit();
+    const runner = &session.runner;
+    try RunTest.observe(runner, .exited, 0);
+    const first = runner.deadline_ns - 100 * std.time.ns_per_ms;
+    const end = first + engine_mod.Runner.finish_ns;
+    _ = pumpEngineAt(&session, 0, first);
+    try std.testing.expect(runner.term != null and runner.terminal == null);
+    try std.testing.expectEqual(end, runner.deadline_ns);
+    _ = pumpEngineAt(&session, std.posix.POLL.IN, first + std.time.ns_per_s);
+    try std.testing.expect(runner.terminal != null);
+    try std.testing.expectEqual(end, runner.deadline_ns);
+    _ = pumpEngineAt(&session, std.posix.POLL.HUP, end - 1);
+    try std.testing.expectEqual(engine_mod.State.complete, session.engine.progress.state());
+    try std.testing.expectEqual(32, session.engine.tok_s);
+}
+
+test "host dashboard expires idle and finishing runs at their deadlines" {
+    if (@import("builtin").os.tag != .macos) return error.SkipZigTest;
+    var environ: std.process.Environ.Map = .init(std.testing.allocator);
+    defer environ.deinit();
+    var session = Session.init(.{}, &.{}, RunTest.targets[0..1], std.testing.allocator, std.testing.allocator, std.testing.io, "/workspace", "/cache", &environ);
+    defer session.deinit();
+    for ([_]bool{ false, true }) |finishing| {
+        const stop = "kill -STOP $$; exit 0";
+        var fixture = try RunTest.startHost(&session, if (finishing) RunTest.done ++ stop else stop);
+        defer fixture.deinit();
+        const runner = &session.runner;
+        try RunTest.observe(runner, .stopped, @intFromEnum(std.posix.SIG.STOP));
+        if (finishing) _ = pumpEngineAt(&session, std.posix.POLL.IN, runner.deadline_ns - engine_mod.Runner.idle_ns);
+        const end = runner.deadline_ns;
+        _ = pumpEngineAt(&session, 0, end - 1);
+        try std.testing.expect(session.engine.progress.isRunning());
+        _ = pumpEngineAt(&session, 0, end);
+        try std.testing.expectEqual(engine_mod.State.failed, session.engine.progress.state());
+        try std.testing.expect(!runner.isRunning());
     }
 }
 
