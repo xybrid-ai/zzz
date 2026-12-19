@@ -1,0 +1,25 @@
+tools/zzzbench/compare_command.zig
+  s_1f075aa6996116::t_0d1b256bb759c6 40,99,194,235,317,332,357-358,378,426-427,454,534,543,823,846
+tools/zzzbench/exec_client.zig
+  s_1f075aa6996116::t_961466f12997cf 192-205,207-210,214-216,232,252,257-259,323,330-331,336,377,382,442,458,463,577-697,727,778,821,856,904,936,945,981,985,995,1021,1052,1091
+tools/zzzbench/remote_digest.zig
+  s_1f075aa6996116::t_f3a6d0aa5475ca 37,53
+tools/zzzbench/ssh_check_worker.zig
+  s_1f075aa6996116::t_136d67dc098281 203-205,207,213
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.6.15",
+  "base_commit_sha": "24d02838c6eed77ca5085e7105959126aae87d64",
+  "prompts": {},
+  "sessions": {
+    "s_1f075aa6996116": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "01a28f70-067c-7f50-b24f-a6b510d02fde",
+        "model": "unknown"
+      },
+      "human_author": "Glenn Sonna <3216616+theGlenn@users.noreply.github.com>"
+    }
+  }
+}
