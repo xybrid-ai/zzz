@@ -1,0 +1,19 @@
+tools/zzzbench/main.zig
+  s_f3e674b3d78ece::t_7a260b8acb40e6 2172-2176,2178-2179,2202-2205,2504-2579
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.6.15",
+  "base_commit_sha": "12e42cd0a939f6b8fec33c86ee4dbdf8dcb84abd",
+  "prompts": {},
+  "sessions": {
+    "s_f3e674b3d78ece": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "01a28f9f-2912-7591-80fa-66342479a0d3",
+        "model": "unknown"
+      },
+      "human_author": "Glenn Sonna <3216616+theGlenn@users.noreply.github.com>"
+    }
+  }
+}
