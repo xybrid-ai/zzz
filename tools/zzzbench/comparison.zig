@@ -1074,7 +1074,7 @@ test "a streaming adapter's progress reaches the recorder" {
 
     // Arm 0 is the streaming adapter here, so its parser has to be the
     // one that reads frames.
-    var plan = testPlan(.{ .reps = 1, .warmup = false, .stat = .mean });
+    var plan = testPlan(.{ .n_generate = 2, .reps = 1, .warmup = false, .stat = .mean });
     var arms = [_]ArmPlan{ plan.arms[0], plan.arms[1] };
     arms[0].parser = .zzz_binary;
     plan.arms = &arms;
@@ -1102,3 +1102,66 @@ const ProgressWatcher = struct {
         self.last = update;
     }
 };
+
+// Inject output at the public coordinator's transport boundary.
+const BinaryFixture = struct {
+    binary: []const u8,
+    extra: []const u8 = "",
+    code: i32 = 0,
+
+    fn send(ctx: *anyopaque, _: Invocation, sink: exec_client.Sink) anyerror!exec_client.Outcome {
+        const self: *BinaryFixture = @ptrCast(@alignCast(ctx));
+        sink.write(sink.context, .stdout, self.binary);
+        if (self.extra.len != 0) sink.write(sink.context, .stdout, self.extra);
+        return .{ .kind = .exited, .reason = .none, .exit_code = self.code };
+    }
+
+    fn run(self: *BinaryFixture, a: std.mem.Allocator) !Result {
+        var plan = testPlan(.{ .n_prompt = 128, .n_generate = 32, .reps = 1, .warmup = false });
+        var arms = [_]ArmPlan{ plan.arms[0], plan.arms[1] };
+        arms[0].parser = .zzz_binary;
+        plan.arms = arms[0..1];
+        return execute(a, plan, .{ .context = self, .execute = send }, null);
+    }
+
+    const done: proto.EngineReport = .{ .phase = 2, .ts_ns = std.time.ns_per_s, .token_index = 32, .tokens_total = 32, .decode_tok_s = 32, .prefill_tok_s = 128 };
+};
+
+test "binary comparison rejects EOF with an incomplete report after phase 2" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const report: proto.EngineReport = .{ .phase = 2, .ts_ns = 4 * std.time.ns_per_s, .token_index = 32, .tokens_total = 32, .decode_tok_s = 8, .prefill_tok_s = 0 };
+    const bytes = std.mem.asBytes(&report);
+    var fixture: BinaryFixture = .{ .binary = bytes[0..13] };
+    const partial = (try fixture.run(a)).arms[0];
+    try testing.expectEqual(Failure.no_result, partial.repetitions[0].failure);
+    fixture.binary = bytes;
+    fixture.extra = bytes[0..13];
+    const run = try fixture.run(a);
+    const result = run.arms[0];
+    try testing.expect(!result.repetitions[0].valid());
+    var json: std.Io.Writer.Allocating = .init(a);
+    try writeJson(&json.writer, run);
+    try testing.expect(std.mem.indexOf(u8, json.written(), "\"complete\": false") != null);
+    try testing.expect(std.mem.indexOf(u8, json.written(), "\"failure\": \"no_result\"") != null);
+    try testing.expect(!result.complete and result.decode_tps == null and result.prefill_tps == null and result.decode_ratio == null);
+}
+
+test "binary comparison rejects zero of 32 generated tokens" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const report: proto.EngineReport = .{ .phase = 2, .ts_ns = 1, .token_index = 0, .tokens_total = 32, .decode_tok_s = 42, .prefill_tok_s = 128 };
+    var fixture: BinaryFixture = .{ .binary = std.mem.asBytes(&report) };
+    const result = (try fixture.run(arena.allocator())).arms[0];
+    try testing.expect(!result.complete and result.decode_tps == null and result.prefill_tps == null and result.decode_ratio == null);
+}
+
+test "binary comparison rejects terminal then exit 7 (control)" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    var fixture: BinaryFixture = .{ .binary = std.mem.asBytes(&BinaryFixture.done), .code = 7 };
+    const result = (try fixture.run(arena.allocator())).arms[0];
+    try testing.expectEqual(Failure.nonzero_exit, result.repetitions[0].failure);
+    try testing.expect(!result.complete and result.decode_tps == null and result.prefill_tps == null and result.decode_ratio == null);
+}

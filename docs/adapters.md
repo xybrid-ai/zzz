@@ -118,6 +118,12 @@ supports those controls. Manifests are limited to 64 KiB; resolved commands to
 | `llama-bench-json` | `summary` | JSON array of rows using `n_prompt`, `n_gen`, and `avg_ts` |
 | `json-object` | `summary` | One object with manifest-selected metric keys |
 
+For binary comparisons, stdout must contain complete version 1 engine reports
+and optional text frames through EOF. Reports must progress through the phases
+in order and end with one terminal report. A prompt-only terminal can report
+prefill with both counts zero. Generation requires positive progress within the
+requested target. An early stop can still produce a measured rate.
+
 For llama-bench, rows are matched to the requested token counts. A prompt row has
 `n_gen = 0`; a generation row has `n_prompt = 0`. Rows with unrelated workloads
 are ignored. A valid sample may have only one of the two metrics. Process failure,

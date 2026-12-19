@@ -132,7 +132,7 @@ pub const Parser = struct {
         if (self.malformed) return error.Malformed;
         // A run that ended without its final report is a run that died
         // mid-decode; the last running average is not its result.
-        if (!self.saw_final_report) return error.NoResult;
+        if (!self.saw_final_report or self.len != 0) return error.NoResult;
         if (!self.streamed.any()) return error.NoResult;
         return self.streamed;
     }
@@ -165,9 +165,21 @@ pub const Parser = struct {
     }
 
     fn consumeFrame(self: *Parser, frame: []const u8) void {
-        if (std.mem.readInt(u32, frame[0..4], .little) != proto.engine_report_magic) return;
-        if (frame.len != @sizeOf(proto.EngineReport)) return;
-        const report: *const proto.EngineReport = @ptrCast(@alignCast(frame.ptr));
+        // frameSpan also recognizes probe traffic. Engine stdout has a
+        // narrower contract, and its scratch buffer can be byte-aligned.
+        const magic = std.mem.readInt(u32, frame[0..4], .little);
+        const version = std.mem.readInt(u16, frame[4..6], .little);
+        if (version != 1 or (magic != proto.engine_report_magic and magic != proto.token_text_magic)) {
+            self.malformed = true;
+            return;
+        }
+        if (magic == proto.token_text_magic) return;
+
+        const report = std.mem.bytesToValue(proto.EngineReport, frame[0..@sizeOf(proto.EngineReport)]);
+        if (!self.validProgress(report)) {
+            self.malformed = true;
+            return;
+        }
         self.latest = .{
             .phase = report.phase,
             .token_index = report.token_index,
@@ -185,6 +197,24 @@ pub const Parser = struct {
                 self.streamed.decode_tps = report.decode_tok_s;
             }
         }
+    }
+
+    fn validProgress(self: *const Parser, report: proto.EngineReport) bool {
+        if (self.saw_final_report or report.phase > phase_done) return false;
+        if (self.latest) |previous| {
+            if (report.phase < previous.phase or report.token_index < previous.token_index) return false;
+            if (previous.phase == 1 and report.tokens_total != previous.tokens_total) return false;
+        }
+        if (report.phase == 0) return report.token_index == 0 and report.tokens_total == 0;
+        if (report.token_index > report.tokens_total) return false;
+        // A prompt-only terminal can carry a prefill measurement. Never
+        // turn a zero-token decode (even with a rate) into a success.
+        if (report.phase == phase_done and report.token_index == 0) {
+            return report.tokens_total == 0 and !usableRate(report.decode_tok_s) and
+                usableRate(report.prefill_tok_s);
+        }
+        // EOS may stop generation before the target.
+        return report.tokens_total != 0 and report.tokens_total == self.expect.n_generate;
     }
 
     fn finishLlamaBench(self: *Parser, arena: std.mem.Allocator) Error!Sample {
@@ -289,8 +319,8 @@ fn reportBytes(phase: u8, prefill: f32, decode: f32) [@sizeOf(proto.EngineReport
     const report = proto.EngineReport{
         .phase = phase,
         .ts_ns = 1,
-        .token_index = 0,
-        .tokens_total = 32,
+        .token_index = if (phase == 2) 32 else 0,
+        .tokens_total = if (phase == 0) 0 else 32,
         .decode_tok_s = decode,
         .prefill_tok_s = prefill,
     };
@@ -515,4 +545,62 @@ test "a binary report carrying a non-rate is not a result" {
     const sample = try mixed.finish(0, arena.allocator());
     try testing.expectEqual(@as(?f64, null), sample.prefill_tps);
     try testing.expectEqual(@as(?f64, 48.5), sample.decode_tps);
+}
+
+test "zzz-binary accepts prompt alone and split text alongside an early stop" {
+    var storage: [proto.max_frame_bytes + 1]u8 align(8) = undefined;
+    var parser = testParser(.zzz_binary, storage[1..]);
+    var report: proto.EngineReport = .{
+        .phase = 2,
+        .ts_ns = 1,
+        .token_index = 0,
+        .tokens_total = 0,
+        .prefill_tok_s = 100,
+        .decode_tok_s = 0,
+    };
+    parser.push(std.mem.asBytes(&report));
+    const prompt = try parser.finish(0, testing.allocator);
+    try testing.expectEqual(100, prompt.prefill_tps.?);
+    try testing.expect(prompt.decode_tps == null);
+
+    parser = testParser(.zzz_binary, storage[1..]);
+    report.token_index = 7;
+    report.tokens_total = 32;
+    report.decode_tok_s = 21;
+    const text: proto.TokenText = .{ .seq = 0, .byte_len = 1, .flags = proto.TokenText.flag_final };
+    const bytes = std.mem.asBytes(&text).* ++ "a" ++ ([_]u8{0} ** 7) ++ std.mem.asBytes(&report).*;
+    for (0..bytes.len) |i| parser.push(bytes[i..][0..1]);
+    try testing.expectEqual(21, (try parser.finish(0, testing.allocator)).decode_tps.?);
+}
+
+test "zzz-binary rejects foreign frames, bad versions and inconsistent progress" {
+    var buffer: [proto.max_frame_bytes]u8 = undefined;
+    const final = reportBytes(2, 100, 20);
+    const foreign: proto.HardwareInfoRequest = .{};
+    const text: proto.TokenText = .{ .version = 2, .seq = 0, .byte_len = 0 };
+    for ([_][]const u8{ std.mem.asBytes(&foreign), std.mem.asBytes(&text), &final, &reportBytes(1, 0, 5) }) |tail| {
+        var parser = testParser(.zzz_binary, &buffer);
+        parser.push(&final);
+        parser.push(tail);
+        try testing.expectError(error.Malformed, parser.finish(0, testing.allocator));
+    }
+    var progress = std.mem.bytesToValue(proto.EngineReport, &final);
+    progress.phase = 1;
+    progress.token_index = 12;
+    for (0..6) |case| {
+        var invalid = std.mem.bytesToValue(proto.EngineReport, &final);
+        switch (case) {
+            0 => invalid.version = 2,
+            1 => invalid.phase = 3,
+            2 => invalid.token_index = 33,
+            3 => invalid.token_index = 11,
+            4 => invalid.tokens_total = 33,
+            5 => invalid.phase = 0,
+            else => unreachable,
+        }
+        var parser = testParser(.zzz_binary, &buffer);
+        parser.push(std.mem.asBytes(&progress));
+        parser.push(std.mem.asBytes(&invalid));
+        try testing.expectError(error.Malformed, parser.finish(0, testing.allocator));
+    }
 }
