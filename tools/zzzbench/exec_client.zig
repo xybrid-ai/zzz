@@ -198,6 +198,8 @@ pub const Connection = struct {
     used: usize = 0,
     /// Survives the handoff from awaitAccepted to the terminal read.
     accepted_run_id: ?u64 = null,
+    /// Only a new connection can restore framing after a desync.
+    desynced: bool = false,
 
     fn consume(self: *Connection, span: usize) void {
         const remaining = self.used - span;
@@ -220,6 +222,7 @@ pub fn awaitAccepted(conn: *Connection, options: Options) Error!Outcome {
 
 /// Start an exec while allowing the caller to keep servicing session controls.
 pub fn sendRequest(conn: *Connection, options: Options) Error!void {
+    if (conn.desynced) return error.Desync;
     var request_buf: [proto.max_frame_bytes]u8 align(8) = undefined;
     const request = proto.ExecRequest.encode(&request_buf, .{
         .run_id = options.run_id,
@@ -234,6 +237,11 @@ pub fn sendRequest(conn: *Connection, options: Options) Error!void {
 }
 
 fn receive(conn: *Connection, options: Options, sink: Sink, until: enum { accepted, terminal }) Error!Outcome {
+    if (conn.desynced) return error.Desync;
+    errdefer |err| {
+        if (err == error.Desync) conn.desynced = true;
+    }
+
     var outcome: Outcome = .{ .kind = .accepted, .reason = .none };
     var next_seq: u32 = 0;
     // The 10 Hz tick continues between runs. Only the newest frame
@@ -1138,6 +1146,60 @@ test "requested metrics reassemble before exit and never enter process output" {
     try testing.expect(outcome.succeeded());
     try testing.expectEqual(@as(u64, 42), outcome.metrics.?.minor_faults);
     try testing.expectEqual(@as(usize, 0), capture.stdout.items.len);
+}
+
+test "exec desync on unknown magic stops further requests until reconnect" {
+    var probe = try FakeProbe.init();
+    defer probe.deinit();
+    var options: Options = .{ .run_id = 1, .timeout_ms = 1000, .argv = &.{"/bin/test"}, .client_deadline_ms = 2000 };
+    try probe.sendBytes("bad!");
+    try testing.expectError(error.Desync, run(&probe.client, options, discard));
+    try net.setNonBlocking(probe.fd);
+    var request: proto.ExecRequest.Decoded = undefined;
+    try probe.readRequest(&request);
+    try testing.expectEqual(options.run_id, request.run_id);
+
+    // The first request is drained. A second write would be readable
+    // even if the client immediately failed on the same buffered bytes.
+    options.run_id += 1;
+    try testing.expectError(error.Desync, run(&probe.client, options, discard));
+    var peer = [_]std.posix.pollfd{.{ .fd = probe.fd, .events = std.posix.POLL.IN, .revents = 0 }};
+    try testing.expectEqual(0, try std.posix.poll(&peer, 0));
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    try testing.expectError(error.Desync, @import("remote_digest.zig").hash(
+        arena.allocator(),
+        &probe.client,
+        options.run_id,
+        "/bin/sha256sum",
+        &.{"/model"},
+        true,
+        .{},
+    ));
+    try testing.expectError(error.Desync, sendRequest(&probe.client, options));
+    try testing.expectEqual(0, try std.posix.poll(&peer, 0));
+
+    var fresh = try FakeProbe.init();
+    defer fresh.deinit();
+    try fresh.sendEvent(.{ .kind = .accepted, .run_id = options.run_id });
+    try fresh.sendEvent(.{ .kind = .exited, .run_id = options.run_id });
+    try testing.expect((try run(&fresh.client, options, discard)).succeeded());
+    try net.setNonBlocking(fresh.fd);
+    try fresh.readRequest(&request);
+    try testing.expectEqual(options.run_id, request.run_id);
+}
+
+test "exec desync during awaitAccepted persists after consuming the invalid frame" {
+    var probe = try FakeProbe.init();
+    defer probe.deinit();
+    const options: Options = .{ .run_id = 1, .timeout_ms = 1000, .argv = &.{"/bin/test"}, .client_deadline_ms = 2000 };
+    try sendRequest(&probe.client, options);
+    // A complete output frame with an invalid zero run ID is consumed.
+    try probe.sendBytes(std.mem.asBytes(&proto.RawOutput{ .run_id = 0 }));
+    try probe.sendEvent(.{ .kind = .accepted, .run_id = options.run_id });
+    try testing.expectError(error.Desync, awaitAccepted(&probe.client, options));
+    try testing.expectError(error.Desync, awaitAccepted(&probe.client, options));
+    try testing.expectError(error.Desync, sendRequest(&probe.client, options));
 }
 
 test "a probe that stops answering fails the run instead of hanging" {
