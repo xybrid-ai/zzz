@@ -115,7 +115,7 @@ supports those controls. Manifests are limited to 64 KiB; resolved commands to
 | Parser | Fidelity | Output |
 |---|---|---|
 | `zzz-binary` | `streaming` | Binary engine reports, including a terminal report; progress can update the screen |
-| `llama-bench-json` | `summary` | JSON array of rows using `n_prompt`, `n_gen`, and `avg_ts` |
+| `llama-bench-json` | `summary` | JSON array of rows using `n_prompt`, `n_gen`, `avg_ts` and optional `n_depth` |
 | `json-object` | `summary` | One object with manifest-selected metric keys |
 
 For binary comparisons, stdout must contain complete version 1 engine reports
@@ -124,10 +124,13 @@ in order and end with one terminal report. A prompt-only terminal can report
 prefill with both counts zero. Generation requires positive progress within the
 requested target. An early stop can still produce a measured rate.
 
-For llama-bench, rows are matched to the requested token counts. A prompt row has
-`n_gen = 0`; a generation row has `n_prompt = 0`. Rows with unrelated workloads
-are ignored. A valid sample may have only one of the two metrics. Process failure,
-cancellation, and malformed or missing results must not be aggregated as success.
+Both llama-bench counts are required. Prompt rows have `n_gen = 0` and generation
+rows have `n_prompt = 0`. Each phase must match the requested token count.
+Among matching rows, zzzbench prefers the requested starting depth for that
+adapter. For a depth sweep, it looks for prompt processing from empty and
+generation at the prompt length. A single count match without the expected
+depth is kept as a raw rate. Ties leave that phase unavailable. A valid sample
+may have just one metric.
 
 The coordinator owns repetitions and an external warmup round. Configure each
 executable invocation as one sample; avoid adding an independent repetition loop
@@ -142,6 +145,22 @@ boundaries are not interchangeable. The `llamacpp` manifest starts its prompt an
 generation tests from an empty context. `llamacpp-depth` adds the requested input
 length to the starting context, making its generation workload closer to zzz's
 post-prompt generation; its prompt-processing workload also changes.
+
+For a synthetic zzz baseline, compare prompt processing with `llamacpp` and
+generation with `llamacpp-depth`. A ratio requires a matching reported
+`n_depth` and `n_threads`, full work for the phase and consistent measurements
+across repetitions. Reported GPU offload or multiple internal samples in `ts`
+also suppress the ratio. A positive early stop keeps its generation rate but
+cannot stand in for a full generation run.
+
+Custom manifests (including overrides), explicit prompt text and non-default
+kernel selections lack verified matching workload or timing information.
+Their raw rates remain available. The comparison table and `SUMMARY.md` explain
+withheld ratios. The interactive view leaves them blank. In `result.json` and
+`compare --json`, see `prefill_ratio_reason` and `decode_ratio_reason` and the
+per-repetition `prefill_work` and `decode_work` fields for reported evidence.
+Unknown values remain null. A ratio checks the available phase information,
+without certifying identical tokenization or internal warmup behavior.
 
 Document tokenization, context depth, warmup behavior, threads, and what time the
 executable includes in its rate. The shared comparison policy cannot infer those

@@ -16,7 +16,20 @@ const std = @import("std");
 const proto = @import("proto");
 const manifest_mod = @import("engine_manifest.zig");
 
+/// Evidence from a single phase. Unknown fields stay unknown even if the
+/// policy asked for a particular value.
+pub const Work = struct {
+    tokens: ?u32 = null,
+    depth: ?u32 = null,
+    threads: ?u32 = null,
+    gpu_layers: ?i32 = null,
+    samples: ?usize = null,
+    ambiguous: bool = false,
+};
+
 pub const Sample = struct {
+    prefill_work: Work = .{},
+    decode_work: Work = .{},
     prefill_tps: ?f64 = null,
     decode_tps: ?f64 = null,
 
@@ -47,6 +60,7 @@ pub const Error = error{
     NonZeroExit,
     /// Output was well-formed but carried no usable result.
     NoResult,
+    AmbiguousRows,
     /// Output was not the shape this parser consumes.
     Malformed,
     /// More output than the parse buffer holds. Truncating and parsing
@@ -60,6 +74,9 @@ pub const Error = error{
 pub const Expect = struct {
     n_prompt: u32,
     n_generate: u32,
+    /// A single requested llama-bench depth applies to both tests. In
+    /// a sweep, look for the phase that matches the baseline instead.
+    depth: ?u32 = null,
 };
 
 pub const Parser = struct {
@@ -195,6 +212,7 @@ pub const Parser = struct {
             self.saw_final_report = true;
             if (usableRate(report.decode_tok_s)) {
                 self.streamed.decode_tps = report.decode_tok_s;
+                self.streamed.decode_work.tokens = report.token_index;
             }
         }
     }
@@ -222,11 +240,6 @@ pub const Parser = struct {
         // row from an output schema this parser does not understand, and
         // defaulting it to zero would turn an upstream rename into a
         // run of perfectly successful zero-throughput measurements.
-        const Row = struct {
-            n_prompt: u32 = 0,
-            n_gen: u32 = 0,
-            avg_ts: f64,
-        };
         const parsed = std.json.parseFromSliceLeaky(
             []const Row,
             arena,
@@ -234,24 +247,66 @@ pub const Parser = struct {
             .{ .ignore_unknown_fields = true },
         ) catch return error.Malformed;
 
-        var sample: Sample = .{};
+        var prompt: Candidates = .{};
+        var generation: Candidates = .{};
         for (parsed) |row| {
-            // Rows are matched by what they measured, not by position:
-            // llama-bench emits prompt and generation rows in whatever
-            // order its test list had.
             if (!usableRate(row.avg_ts)) return error.Malformed;
-            if (row.n_gen == 0 and row.n_prompt == self.expect.n_prompt) {
-                sample.prefill_tps = row.avg_ts;
-            } else if (row.n_prompt == 0 and row.n_gen == self.expect.n_generate) {
-                sample.decode_tps = row.avg_ts;
+            if (row.n_gen == 0 and row.n_prompt > 0 and row.n_prompt == self.expect.n_prompt) {
+                prompt.add(row, self.expect.depth orelse 0);
+            } else if (row.n_prompt == 0 and row.n_gen > 0 and row.n_gen == self.expect.n_generate) {
+                generation.add(row, self.expect.depth orelse self.expect.n_prompt);
             }
         }
-        // Rows that answer a different question than this run asked are
-        // skipped above; if none of them answered either, there is no
-        // sample here at all.
-        if (!sample.any()) return error.NoResult;
-        return sample;
+        var sample: Sample = .{};
+        sample.prefill_tps = prompt.select(&sample.prefill_work);
+        sample.decode_tps = generation.select(&sample.decode_work);
+        if (sample.any()) return sample;
+        if (sample.prefill_work.ambiguous or sample.decode_work.ambiguous) return error.AmbiguousRows;
+        return error.NoResult;
     }
+
+    const Row = struct {
+        n_prompt: u32,
+        n_gen: u32,
+        avg_ts: f64,
+        n_depth: ?u32 = null,
+        n_threads: ?u32 = null,
+        n_gpu_layers: ?i32 = null,
+        ts: ?[]const f64 = null,
+    };
+
+    /// An exact depth beats a count-only match. A single other row is
+    /// useful as a raw measurement, but a tie has no defensible winner.
+    const Candidates = struct {
+        row: ?Row = null,
+        exact: bool = false,
+        ambiguous: bool = false,
+
+        fn add(self: *Candidates, row: Row, depth: u32) void {
+            const exact = row.n_depth == depth;
+            if (self.row == null or (exact and !self.exact)) {
+                self.* = .{ .row = row, .exact = exact };
+            } else if (self.exact == exact) {
+                self.ambiguous = true;
+            }
+        }
+
+        fn select(self: Candidates, work: *Work) ?f64 {
+            if (self.ambiguous) {
+                work.ambiguous = true;
+                return null;
+            }
+            const row = self.row orelse return null;
+            work.* = .{
+                .tokens = row.n_prompt + row.n_gen,
+                .depth = row.n_depth,
+                .threads = row.n_threads,
+                .gpu_layers = row.n_gpu_layers,
+                .samples = if (row.ts) |ts| ts.len else null,
+            };
+            return row.avg_ts;
+        }
+    };
 
     fn finishJsonObject(self: *Parser, arena: std.mem.Allocator) Error!Sample {
         const parsed = std.json.parseFromSliceLeaky(
@@ -603,4 +658,48 @@ test "zzz-binary rejects foreign frames, bad versions and inconsistent progress"
         parser.push(std.mem.asBytes(&invalid));
         try testing.expectError(error.Malformed, parser.finish(0, testing.allocator));
     }
+}
+
+test "llama-bench comparison selects phases independently and never breaks ties by position" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var buffer: [2048]u8 = undefined;
+    const empty =
+        \\{"n_prompt":0,"n_gen":9,"n_depth":0,"avg_ts":60}
+    ;
+    const deep =
+        \\{"n_prompt":0,"n_gen":9,"n_depth":72,"avg_ts":40}
+    ;
+    const prompt =
+        \\{"n_prompt":72,"n_gen":0,"n_depth":0,"avg_ts":100}
+    ;
+    const other =
+        \\{"n_prompt":72,"n_gen":0,"n_depth":72,"avg_ts":75}
+    ;
+    const request: Expect = .{ .n_prompt = 72, .n_generate = 9 };
+    for ([_][]const u8{
+        "[" ++ empty ++ "," ++ deep ++ "," ++ prompt ++ "," ++ other ++ "]",
+        "[" ++ other ++ "," ++ prompt ++ "," ++ deep ++ "," ++ empty ++ "]",
+    }) |rows| {
+        var parser = Parser.init(.llama_bench_json, .{}, request, &buffer);
+        parser.push(rows);
+        const sample = try parser.finish(0, a);
+        try testing.expectEqual(40, sample.decode_tps.?);
+        try testing.expectEqual(100, sample.prefill_tps.?);
+    }
+    var tied = Parser.init(.llama_bench_json, .{}, request, &buffer);
+    tied.push("[" ++ prompt ++ "," ++ deep ++ "," ++ deep ++ "]");
+    const partial = try tied.finish(0, a);
+    try testing.expectEqual(100, partial.prefill_tps.?);
+    try testing.expect(partial.decode_tps == null and partial.decode_work.ambiguous);
+
+    var duplicate = Parser.init(.llama_bench_json, .{}, request, &buffer);
+    duplicate.push("[" ++ deep ++ "," ++ deep ++ "]");
+    try testing.expectError(error.AmbiguousRows, duplicate.finish(0, a));
+    var missing = Parser.init(.llama_bench_json, .{}, request, &buffer);
+    missing.push(
+        \\[{"n_gen":9,"avg_ts":90}]
+    );
+    try testing.expectError(error.Malformed, missing.finish(0, a));
 }
