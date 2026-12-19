@@ -37,7 +37,7 @@ const ssh_transport = @import("ssh_transport.zig");
 /// differ only in what they draw — a second resolution path is a second
 /// set of numbers waiting to disagree.
 const PreparedComparison = struct {
-    fd: net.fd_t,
+    connection: exec_client.Connection,
     telemetry_available: bool,
     /// Already spent waiting for the device, while hashing on it.
     busy_waited_ms: u64 = 0,
@@ -96,6 +96,7 @@ fn prepareComparison(
     // Handed to the caller, who owns closing it: the socket has to
     // outlive this function for the run itself.
     errdefer net.close(fd);
+    var connection: exec_client.Connection = .{ .fd = fd };
     const hello: *const proto.Hello = @ptrCast(@alignCast(&hello_buf));
 
     if (!exec_client.available(hello)) {
@@ -190,7 +191,7 @@ fn prepareComparison(
             gpa,
             arena,
             io,
-            fd,
+            &connection,
             endpoint,
             run_id << 8,
             if (platform == .android) .android else .linux,
@@ -231,7 +232,7 @@ fn prepareComparison(
     else
         try std.fs.path.join(arena, &.{ workspace_path, "zzzbench-runs" });
     return .{
-        .fd = fd,
+        .connection = connection,
         .plan = plan,
         .telemetry_available = telemetry_available,
         .busy_waited_ms = busy_waited_ms,
@@ -313,7 +314,7 @@ fn deviceDigests(
     gpa: std.mem.Allocator,
     arena: std.mem.Allocator,
     io: std.Io,
-    fd: net.fd_t,
+    connection: *exec_client.Connection,
     endpoint: []const u8,
     run_id: u64,
     platform: remote_digest.Platform,
@@ -328,7 +329,7 @@ fn deviceDigests(
     const hashed = if (ssh_transport.parse(endpoint)) |ep|
         ssh_store.sha256Paths(gpa, arena, io, ep.host, paths)
     else |_|
-        remote_digest.hash(arena, fd, run_id, remote_digest.sha256sumPath(platform), paths, telemetry_available, wait);
+        remote_digest.hash(arena, connection, run_id, remote_digest.sha256sumPath(platform), paths, telemetry_available, wait);
     const digests = hashed catch |err| {
         std.debug.print("zzzbench compare: could not hash files on the device ({s}); the receipt records them as unknown\n", .{@errorName(err)});
         return "";
@@ -353,8 +354,8 @@ pub fn runComparison(
     opts: cli.Options,
     peers: []const Peer,
 ) !void {
-    const prepared = try prepareComparison(gpa, arena, io, environ, workspace_path, opts, peers);
-    defer net.close(prepared.fd);
+    var prepared = try prepareComparison(gpa, arena, io, environ, workspace_path, opts, peers);
+    defer net.close(prepared.connection.fd);
     const plan = prepared.plan;
 
     var receipt = try comparison_receipt.Receipt.create(
@@ -374,7 +375,7 @@ pub fn runComparison(
     };
 
     var transport: ProbeTransport = .{
-        .fd = prepared.fd,
+        .connection = &prepared.connection,
         .run_id = plan.run_id << 8,
         .telemetry_available = prepared.telemetry_available,
         .busy_notice = ProbeTransport.waitingNotice(&plan.device),
@@ -422,8 +423,8 @@ pub fn runComparisonScreen(
     opts: cli.Options,
     peers: []const Peer,
 ) !void {
-    const prepared = try prepareComparison(gpa, arena, io, environ, workspace_path, opts, peers);
-    defer net.close(prepared.fd);
+    var prepared = try prepareComparison(gpa, arena, io, environ, workspace_path, opts, peers);
+    defer net.close(prepared.connection.fd);
 
     var receipt = try comparison_receipt.Receipt.create(
         gpa,
@@ -450,7 +451,7 @@ pub fn runComparisonScreen(
     var worker: ComparisonWorker = .{
         .arena = arena,
         .plan = prepared.plan,
-        .fd = prepared.fd,
+        .connection = &prepared.connection,
         .telemetry_available = prepared.telemetry_available,
         .busy_waited_ms = prepared.busy_waited_ms,
         .live = &live,
@@ -530,7 +531,7 @@ fn waitForKey() void {
 const ComparisonWorker = struct {
     arena: std.mem.Allocator,
     plan: comparison.Plan,
-    fd: net.fd_t,
+    connection: *exec_client.Connection,
     telemetry_available: bool,
     busy_waited_ms: u64 = 0,
     live: *LiveComparison,
@@ -539,7 +540,7 @@ const ComparisonWorker = struct {
 
     fn run(self: *ComparisonWorker) void {
         var transport: ProbeTransport = .{
-            .fd = self.fd,
+            .connection = self.connection,
             .run_id = self.plan.run_id << 8,
             .telemetry_available = self.telemetry_available,
             .busy_waited_ms = self.busy_waited_ms,
@@ -819,7 +820,7 @@ fn findManifest(
 /// so a late frame from a cancelled run can never be attributed to the
 /// one after it.
 const ProbeTransport = struct {
-    fd: net.fd_t,
+    connection: *exec_client.Connection,
     run_id: u64,
     telemetry_available: bool = true,
     /// Says why a run is waiting for the device. The live view leaves it
@@ -842,7 +843,7 @@ const ProbeTransport = struct {
     ) anyerror!exec_client.Outcome {
         const self: *ProbeTransport = @ptrCast(@alignCast(context));
         self.run_id += 1;
-        return exec_client.runWhenFree(self.fd, .{
+        return exec_client.runWhenFree(self.connection, .{
             .run_id = self.run_id,
             .timeout_ms = invocation.timeout_ms,
             .argv = invocation.argv,

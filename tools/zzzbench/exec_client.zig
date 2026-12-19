@@ -189,17 +189,31 @@ pub fn available(hello: *const proto.Hello) bool {
         hello.capabilities & proto.capability_exec != 0;
 }
 
-/// Run one command to its terminal event. Blocks for the whole run.
-pub fn run(fd: net.fd_t, options: Options, sink: Sink) Error!Outcome {
-    try sendRequest(fd, options);
+/// One reader per socket, shared by all exec requests after Hello. A read
+/// can include the beginning of the next frame after a terminal event.
+/// The caller owns the socket and closes it after the final request.
+pub const Connection = struct {
+    fd: net.fd_t,
+    buf: [proto.max_frame_bytes]u8 align(8) = undefined,
+    used: usize = 0,
 
-    return receive(fd, options, sink, .terminal);
+    fn consume(self: *Connection, span: usize) void {
+        const remaining = self.used - span;
+        std.mem.copyForwards(u8, self.buf[0..remaining], self.buf[span..self.used]);
+        self.used = remaining;
+    }
+};
+
+/// Run one command to its terminal event. Blocks for the whole run.
+pub fn run(conn: *Connection, options: Options, sink: Sink) Error!Outcome {
+    try sendRequest(conn.fd, options);
+    return receive(conn, options, sink, .terminal);
 }
 
 /// After `sendRequest`: until the probe says the child exists, or refuses
-/// it. Output that arrives with the acceptance is dropped.
-pub fn awaitAccepted(fd: net.fd_t, options: Options) Error!Outcome {
-    return receive(fd, options, discard, .accepted);
+/// it. Bytes following the event remain in the connection buffer.
+pub fn awaitAccepted(conn: *Connection, options: Options) Error!Outcome {
+    return receive(conn, options, discard, .accepted);
 }
 
 /// Start an exec while allowing the caller to keep servicing session controls.
@@ -215,7 +229,7 @@ pub fn sendRequest(fd: net.fd_t, options: Options) Error!void {
     try writeAll(fd, request);
 }
 
-fn receive(fd: net.fd_t, options: Options, sink: Sink, until: enum { accepted, terminal }) Error!Outcome {
+fn receive(conn: *Connection, options: Options, sink: Sink, until: enum { accepted, terminal }) Error!Outcome {
     var outcome: Outcome = .{ .kind = .accepted, .reason = .none };
     var next_seq: u32 = 0;
     // Telemetry only counts once the probe says the child exists. The
@@ -228,8 +242,6 @@ fn receive(fd: net.fd_t, options: Options, sink: Sink, until: enum { accepted, t
     // spawns the child, and that one is the run's starting state.
     var last_before: ?proto.TelemetryFrame = null;
 
-    var read_buf: [proto.max_frame_bytes]u8 align(8) = undefined;
-    var read_pos: usize = 0;
     const deadline_ns = time_compat.nanoTimestamp() +
         @as(i128, options.client_deadline_ms) * std.time.ns_per_ms;
 
@@ -237,13 +249,14 @@ fn receive(fd: net.fd_t, options: Options, sink: Sink, until: enum { accepted, t
         // Drain everything already buffered before waiting for more:
         // one read can carry several 4 KiB chunks.
         while (true) {
-            const span = switch (proto.frameSpan(read_buf[0..read_pos])) {
+            const span = switch (proto.frameSpan(conn.buf[0..conn.used])) {
                 .need_more => break,
                 .desync => return error.Desync,
                 .total => |total| total,
             };
-            if (read_pos < span) break;
-            const frame = read_buf[0..span];
+            if (conn.used < span) break;
+            const frame = conn.buf[0..span];
+            defer conn.consume(span);
 
             switch (std.mem.readInt(u32, frame[0..4], .little)) {
                 proto.exec_metrics_magic => {
@@ -281,7 +294,6 @@ fn receive(fd: net.fd_t, options: Options, sink: Sink, until: enum { accepted, t
                                 outcome.exit_code = event.exit_code;
                                 outcome.signal = event.signal;
                                 outcome.elapsed_ns = event.elapsed_ns;
-                                consume(&read_buf, &read_pos, span);
                                 return outcome;
                             },
                         }
@@ -299,7 +311,6 @@ fn receive(fd: net.fd_t, options: Options, sink: Sink, until: enum { accepted, t
                 // Engine reports belong to the dashboard's reader.
                 else => {},
             }
-            consume(&read_buf, &read_pos, span);
         }
 
         const remaining_ns = deadline_ns - time_compat.nanoTimestamp();
@@ -309,20 +320,20 @@ fn receive(fd: net.fd_t, options: Options, sink: Sink, until: enum { accepted, t
             std.math.maxInt(i32),
         ));
         var pfd = [_]std.posix.pollfd{.{
-            .fd = fd,
+            .fd = conn.fd,
             .events = std.posix.POLL.IN,
             .revents = 0,
         }};
         const ready = std.posix.poll(&pfd, remaining_ms) catch return error.ProbeGone;
         if (ready == 0) return error.ClientDeadline;
         if (pfd[0].revents & sock_err_mask != 0) return error.ProbeGone;
-        if (read_pos == read_buf.len) return error.Desync;
-        const n = std.posix.read(fd, read_buf[read_pos..]) catch |e| switch (e) {
+        if (conn.used == conn.buf.len) return error.Desync;
+        const n = std.posix.read(conn.fd, conn.buf[conn.used..]) catch |e| switch (e) {
             error.WouldBlock => continue,
             else => return error.ProbeGone,
         };
         if (n == 0) return error.ProbeGone;
-        read_pos += n;
+        conn.used += n;
     }
 }
 
@@ -363,12 +374,12 @@ pub const Wait = struct {
 /// The probe allows one run per device and refuses the rest as `busy`;
 /// waiting for a turn is how two benches share a device. A refused run
 /// never started, so asking again is safe.
-pub fn runWhenFree(fd: net.fd_t, options: Options, sink: Sink, wait: Wait) Error!Outcome {
+pub fn runWhenFree(conn: *Connection, options: Options, sink: Sink, wait: Wait) Error!Outcome {
     var own: u64 = 0;
     const waited = wait.waited_ms orelse &own;
     var announced = false;
     while (true) {
-        const outcome = try run(fd, options, sink);
+        const outcome = try run(conn, options, sink);
         if (outcome.kind != .rejected or outcome.reason != .busy) return outcome;
         if (waited.* >= wait.limit_ms or wait.stopped()) return outcome;
         if (!announced) if (wait.notice) |notice| notice.waiting(notice.context, wait);
@@ -397,12 +408,6 @@ pub fn cancel(fd: net.fd_t, run_id: u64) Error!void {
 }
 
 const sock_err_mask: i16 = std.posix.POLL.ERR | std.posix.POLL.HUP | std.posix.POLL.NVAL;
-
-fn consume(buf: []u8, pos: *usize, span: usize) void {
-    const remaining = pos.* - span;
-    if (remaining > 0) std.mem.copyForwards(u8, buf[0..remaining], buf[span..pos.*]);
-    pos.* = remaining;
-}
 
 /// Unlike the bench's telemetry writes, an exec request can be several
 /// kilobytes, so a full send buffer is a wait rather than a lost peer.
@@ -434,7 +439,7 @@ const testing = std.testing;
 /// back the frames a probe would.
 const FakeProbe = struct {
     fd: net.fd_t,
-    client_fd: net.fd_t,
+    client: Connection,
     buf: [proto.max_frame_bytes]u8 align(8) = undefined,
     pos: usize = 0,
     /// The last request handed out. Its argv aliases `buf`, so it is
@@ -450,12 +455,12 @@ const FakeProbe = struct {
             &fds,
         );
         if (rc != 0) return error.SocketPairFailed;
-        return .{ .fd = fds[0], .client_fd = fds[1] };
+        return .{ .fd = fds[0], .client = .{ .fd = fds[1] } };
     }
 
     fn deinit(self: *FakeProbe) void {
         net.close(self.fd);
-        net.close(self.client_fd);
+        net.close(self.client.fd);
     }
 
     fn readRequest(self: *FakeProbe, decoded: *proto.ExecRequest.Decoded) !void {
@@ -569,6 +574,127 @@ const Capture = struct {
     }
 };
 
+const Handoff = enum { busy, repetition, digest };
+
+/// The suffix cannot arrive before the client has returned from the first
+/// receive and sent another request. No scheduling delay defines the split.
+fn serveHandoff(probe: *FakeProbe, handoff: Handoff, split: usize) !void {
+    errdefer _ = std.c.shutdown(probe.fd, std.posix.SHUT.WR);
+    var request: proto.ExecRequest.Decoded = undefined;
+    try probe.readRequest(&request);
+    const first_id = request.run_id;
+    if (handoff != .busy) {
+        try probe.sendEvent(.{ .kind = .accepted, .run_id = first_id });
+        try probe.sendOutput(first_id, 0, .stdout, if (handoff == .digest) "ab" ** 32 ++ "  /model\n" else "first");
+    }
+
+    const event: proto.ExecEvent = if (handoff == .busy)
+        .{ .kind = .rejected, .reason = .busy, .run_id = first_id }
+    else
+        .{ .kind = .exited, .run_id = first_id };
+    var tick = proto.sentinelFrame(1);
+    tick.linux_flags = proto.linux_flag_firmware_sampled;
+    tick.firmware_throttle = 0x80;
+    const packet = std.mem.asBytes(&event).* ++ std.mem.asBytes(&tick).*;
+    const cut = @sizeOf(proto.ExecEvent) + split;
+    try testing.expectEqual(cut, try net.write(probe.fd, packet[0..cut]));
+
+    try probe.readRequest(&request);
+    const expected_id = if (handoff == .busy) first_id else first_id + 1;
+    try testing.expectEqual(expected_id, request.run_id);
+    try probe.sendBytes(packet[cut..]);
+    try probe.sendEvent(.{ .kind = .accepted, .run_id = request.run_id });
+    try probe.sendOutput(request.run_id, 0, .stdout, "result");
+    try probe.sendEvent(.{ .kind = .exited, .run_id = request.run_id });
+}
+
+fn checkHandoff(handoff: Handoff, split: usize) !void {
+    var probe = try FakeProbe.init();
+    defer probe.deinit();
+    const thread = try std.Thread.spawn(.{}, serveHandoff, .{ &probe, handoff, split });
+    defer thread.join();
+    // Unblock a pending readRequest if the first request fails.
+    defer _ = std.c.shutdown(probe.client.fd, std.posix.SHUT.WR);
+
+    var capture: Capture = .{};
+    defer capture.deinit();
+    var options: Options = .{ .run_id = 1, .timeout_ms = 1000, .argv = &.{"/bin/test"}, .client_deadline_ms = 2000 };
+    switch (handoff) {
+        .busy => {},
+        .repetition => {
+            const first = try run(&probe.client, options, capture.sink());
+            try testing.expect(first.succeeded());
+            try testing.expectEqualStrings("first", capture.stdout.items);
+            capture.stdout.clearRetainingCapacity();
+            options.run_id += 1;
+        },
+        .digest => {
+            var arena = std.heap.ArenaAllocator.init(testing.allocator);
+            defer arena.deinit();
+            const digests = try @import("remote_digest.zig").hash(arena.allocator(), &probe.client, options.run_id, "/bin/sha256sum", &.{"/model"}, true, .{});
+            try testing.expectEqualStrings("ab" ** 32, digests[0]);
+            options.run_id += 1;
+        },
+    }
+    const result = try runWhenFree(&probe.client, options, capture.sink(), .{ .retry_ms = 0 });
+    try testing.expect(result.succeeded());
+    try testing.expectEqualStrings("result", capture.stdout.items);
+    try testing.expectEqual(@as(u64, 6), result.stdout_bytes);
+    try testing.expectEqual(@as(u32, 0), result.telemetry.samples);
+    try testing.expectEqual(@as(?u8, 8), result.telemetry.firmware_since_boot_before);
+}
+
+test "exec handoff keeps fragmented telemetry across a busy retry" {
+    try checkHandoff(.busy, 64);
+}
+
+test "exec handoff keeps fragmented telemetry between repetitions" {
+    try checkHandoff(.repetition, 64);
+}
+
+test "exec handoff keeps fragmented telemetry from digest to first repetition" {
+    try checkHandoff(.digest, 64);
+}
+
+test "exec handoff at the start of a tick" {
+    try checkHandoff(.busy, 0);
+}
+
+test "exec handoff keeps an intact queued tick as the next baseline" {
+    try checkHandoff(.busy, @sizeOf(proto.TelemetryFrame));
+}
+
+test "exec handoff can split inside the magic or just before the last byte" {
+    for ([_]usize{ 1, 3, 4, @sizeOf(proto.TelemetryFrame) - 1 }) |split| try checkHandoff(.repetition, split);
+}
+
+test "exec handoff after acceptance keeps same-ID connections isolated" {
+    var a = try FakeProbe.init();
+    defer a.deinit();
+    var b = try FakeProbe.init();
+    defer b.deinit();
+    const probes = [_]*FakeProbe{ &a, &b };
+    const options: Options = .{ .run_id = 1, .timeout_ms = 1000, .argv = &.{"/bin/test"}, .client_deadline_ms = 2000 };
+    const accepted: proto.ExecEvent = .{ .kind = .accepted, .run_id = options.run_id };
+    const cut = @offsetOf(proto.ExecEvent, "exit_code");
+    for (probes, 1..) |probe, elapsed| {
+        try sendRequest(probe.client.fd, options);
+        var request: proto.ExecRequest.Decoded = undefined;
+        try probe.readRequest(&request);
+        const exit: proto.ExecEvent = .{ .kind = .exited, .run_id = request.run_id, .elapsed_ns = elapsed };
+        const packet = std.mem.asBytes(&accepted).* ++ std.mem.asBytes(&exit).*;
+        try probe.sendBytes(packet[0 .. @sizeOf(proto.ExecEvent) + cut]);
+        try testing.expectEqual(proto.ExecEvent.Kind.accepted, (try awaitAccepted(&probe.client, options)).kind);
+    }
+    // Only the prefixes distinguish these two exits.
+    for (probes, 1..) |probe, elapsed| {
+        try probe.sendBytes(&@as([@sizeOf(proto.ExecEvent) - cut]u8, @splat(0)));
+        const result = try receive(&probe.client, options, discard, .terminal);
+        try testing.expect(result.succeeded());
+        try testing.expectEqual(elapsed, result.elapsed_ns);
+    }
+}
+
 test "a run's output reaches the sink and its exit reaches the caller" {
     var probe = try FakeProbe.init();
     defer probe.deinit();
@@ -598,7 +724,7 @@ test "a run's output reaches the sink and its exit reaches the caller" {
     }.serve, .{&probe});
     defer thread.join();
 
-    const outcome = try run(probe.client_fd, .{
+    const outcome = try run(&probe.client, .{
         .run_id = 7,
         .timeout_ms = 10_000,
         .argv = &.{ "/data/local/tmp/llama-bench", "-o", "json" },
@@ -649,7 +775,7 @@ test "a Pi run keeps the firmware's bits on either side of it, the clock range a
     }.serve, .{&probe});
     defer thread.join();
 
-    const outcome = try run(probe.client_fd, .{
+    const outcome = try run(&probe.client, .{
         .run_id = 9,
         .timeout_ms = 10_000,
         .argv = &.{"/home/pi/.cache/zzzbench/zzz-1/zzz"},
@@ -692,7 +818,7 @@ test "a run is judged on the device's state as it started, from the newest frame
     }.serve, .{&probe});
     defer thread.join();
 
-    const outcome = try run(probe.client_fd, .{
+    const outcome = try run(&probe.client, .{
         .run_id = 9,
         .timeout_ms = 10_000,
         .argv = &.{"/home/pi/zzz"},
@@ -727,7 +853,7 @@ test "a refused run is reported, not retried or mistaken for a result" {
     }.serve, .{&probe});
     defer thread.join();
 
-    const outcome = try run(probe.client_fd, .{
+    const outcome = try run(&probe.client, .{
         .run_id = 9,
         .timeout_ms = 1_000,
         .argv = &.{"/bin/true"},
@@ -775,7 +901,7 @@ test "a device busy with another bench's run is asked again until it is free" {
     defer thread.join();
 
     var counter: WaitCounter = .{};
-    const outcome = try runWhenFree(probe.client_fd, .{
+    const outcome = try runWhenFree(&probe.client, .{
         .run_id = 9,
         .timeout_ms = 1_000,
         .argv = &.{"/bin/true"},
@@ -807,7 +933,7 @@ test "a device that stays busy past the limit is reported busy, and other refusa
     }.serve, .{&probe});
     defer thread.join();
 
-    const busy = try runWhenFree(probe.client_fd, .{
+    const busy = try runWhenFree(&probe.client, .{
         .run_id = 9,
         .timeout_ms = 1_000,
         .argv = &.{"/bin/true"},
@@ -816,7 +942,7 @@ test "a device that stays busy past the limit is reported busy, and other refusa
     try testing.expectEqual(proto.ExecEvent.Kind.rejected, busy.kind);
     try testing.expectEqual(proto.ExecEvent.Reason.busy, busy.reason);
 
-    const disabled = try runWhenFree(probe.client_fd, .{
+    const disabled = try runWhenFree(&probe.client, .{
         .run_id = 10,
         .timeout_ms = 1_000,
         .argv = &.{"/bin/true"},
@@ -852,11 +978,11 @@ test "the busy limit is the comparison's, and a stop ends the wait" {
         .argv = &.{"/bin/true"},
         .client_deadline_ms = 5_000,
     };
-    const first = try runWhenFree(probe.client_fd, options, capture.sink(), .{ .retry_ms = 1, .limit_ms = 3, .waited_ms = &waited });
+    const first = try runWhenFree(&probe.client, options, capture.sink(), .{ .retry_ms = 1, .limit_ms = 3, .waited_ms = &waited });
     try testing.expectEqual(proto.ExecEvent.Reason.busy, first.reason);
     try testing.expectEqual(@as(u64, 3), waited);
     // The comparison's budget is spent: no second ten minutes.
-    const second = try runWhenFree(probe.client_fd, options, capture.sink(), .{ .retry_ms = 1, .limit_ms = 3, .waited_ms = &waited });
+    const second = try runWhenFree(&probe.client, options, capture.sink(), .{ .retry_ms = 1, .limit_ms = 3, .waited_ms = &waited });
     try testing.expectEqual(proto.ExecEvent.Reason.busy, second.reason);
     try testing.expectEqual(@as(u64, 3), waited);
 
@@ -866,7 +992,7 @@ test "the busy limit is the comparison's, and a stop ends the wait" {
         }
     };
     var unused: u8 = 0;
-    const stopped = try runWhenFree(probe.client_fd, options, capture.sink(), .{
+    const stopped = try runWhenFree(&probe.client, options, capture.sink(), .{
         .retry_ms = 1,
         .stop = .{ .context = &unused, .requested = Stopper.requested },
     });
@@ -892,7 +1018,7 @@ test "requested metrics reassemble before exit and never enter process output" {
         }
     }.serve, .{&probe});
     defer thread.join();
-    const outcome = try run(probe.client_fd, .{
+    const outcome = try run(&probe.client, .{
         .run_id = 41,
         .timeout_ms = 1000,
         .argv = &.{"/bin/true"},
@@ -923,7 +1049,7 @@ test "a probe that stops answering fails the run instead of hanging" {
     }.serve, .{&probe});
     defer thread.join();
 
-    try testing.expectError(error.ClientDeadline, run(probe.client_fd, .{
+    try testing.expectError(error.ClientDeadline, run(&probe.client, .{
         .run_id = 11,
         .timeout_ms = 60_000,
         .argv = &.{"/bin/sleep"},
@@ -962,7 +1088,7 @@ test "a probe with no readable sensors reports absent, not zero" {
     }.serve, .{&probe});
     defer thread.join();
 
-    const outcome = try run(probe.client_fd, .{
+    const outcome = try run(&probe.client, .{
         .run_id = 13,
         .timeout_ms = 1_000,
         .argv = &.{"/bin/true"},

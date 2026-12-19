@@ -13,7 +13,6 @@
 //! any Linux probe reached another way.
 
 const std = @import("std");
-const net = @import("net_compat");
 const proto = @import("proto");
 
 const exec_client = @import("exec_client.zig");
@@ -35,7 +34,7 @@ const timeout_ms: u32 = 10 * 60 * 1000;
 /// Lowercase hex per path, in order; "" where the device gave none.
 pub fn hash(
     arena: std.mem.Allocator,
-    fd: net.fd_t,
+    connection: *exec_client.Connection,
     run_id: u64,
     sha256sum: []const u8,
     paths: []const []const u8,
@@ -51,7 +50,7 @@ pub fn hash(
     }
     if (argv.items.len == 2) return digestsFor(arena, "", paths);
     var collected: Collected = .{};
-    const outcome = try exec_client.runWhenFree(fd, .{
+    const outcome = try exec_client.runWhenFree(connection, .{
         .run_id = run_id,
         .timeout_ms = timeout_ms,
         .argv = argv.items,

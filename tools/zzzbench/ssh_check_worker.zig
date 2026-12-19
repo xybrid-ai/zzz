@@ -200,14 +200,17 @@ fn start(gpa: std.mem.Allocator, fd: net.fd_t, dir: []const u8, mode: Mode) !voi
         .timeout_ms = if (mode == .deadline) exec_deadline_ms else 60_000,
         .client_deadline_ms = request_deadline_ms,
     };
+    // This is the session's only framed exec read. After acceptance
+    // serve() drains and discards the byte stream until disconnect.
+    var connection: exec.Connection = .{ .fd = fd };
     if (mode.rejected()) {
-        const result = try exec.run(fd, opts, exec.discard);
+        const result = try exec.run(&connection, opts, exec.discard);
         if (result.reason == .busy) return error.DeviceBusy;
         if (result.succeeded()) return error.InvalidExecutableAccepted;
         return;
     }
     try exec.sendRequest(fd, opts);
-    const outcome = try exec.awaitAccepted(fd, opts);
+    const outcome = try exec.awaitAccepted(&connection, opts);
     if (outcome.kind == .accepted) return;
     return if (outcome.reason == .busy) error.DeviceBusy else error.ExecNotAccepted;
 }
