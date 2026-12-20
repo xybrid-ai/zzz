@@ -16,7 +16,20 @@ const std = @import("std");
 const proto = @import("proto");
 const manifest_mod = @import("engine_manifest.zig");
 
+/// Evidence from a single phase. Unknown fields stay unknown even if the
+/// policy asked for a particular value.
+pub const Work = struct {
+    tokens: ?u32 = null,
+    depth: ?u32 = null,
+    threads: ?u32 = null,
+    gpu_layers: ?i32 = null,
+    samples: ?usize = null,
+    ambiguous: bool = false,
+};
+
 pub const Sample = struct {
+    prefill_work: Work = .{},
+    decode_work: Work = .{},
     prefill_tps: ?f64 = null,
     decode_tps: ?f64 = null,
 
@@ -47,6 +60,7 @@ pub const Error = error{
     NonZeroExit,
     /// Output was well-formed but carried no usable result.
     NoResult,
+    AmbiguousRows,
     /// Output was not the shape this parser consumes.
     Malformed,
     /// More output than the parse buffer holds. Truncating and parsing
@@ -60,6 +74,9 @@ pub const Error = error{
 pub const Expect = struct {
     n_prompt: u32,
     n_generate: u32,
+    /// A single requested llama-bench depth applies to both tests. In
+    /// a sweep, look for the phase that matches the baseline instead.
+    depth: ?u32 = null,
 };
 
 pub const Parser = struct {
@@ -132,7 +149,7 @@ pub const Parser = struct {
         if (self.malformed) return error.Malformed;
         // A run that ended without its final report is a run that died
         // mid-decode; the last running average is not its result.
-        if (!self.saw_final_report) return error.NoResult;
+        if (!self.saw_final_report or self.len != 0) return error.NoResult;
         if (!self.streamed.any()) return error.NoResult;
         return self.streamed;
     }
@@ -165,9 +182,21 @@ pub const Parser = struct {
     }
 
     fn consumeFrame(self: *Parser, frame: []const u8) void {
-        if (std.mem.readInt(u32, frame[0..4], .little) != proto.engine_report_magic) return;
-        if (frame.len != @sizeOf(proto.EngineReport)) return;
-        const report: *const proto.EngineReport = @ptrCast(@alignCast(frame.ptr));
+        // frameSpan also recognizes probe traffic. Engine stdout has a
+        // narrower contract, and its scratch buffer can be byte-aligned.
+        const magic = std.mem.readInt(u32, frame[0..4], .little);
+        const version = std.mem.readInt(u16, frame[4..6], .little);
+        if (version != 1 or (magic != proto.engine_report_magic and magic != proto.token_text_magic)) {
+            self.malformed = true;
+            return;
+        }
+        if (magic == proto.token_text_magic) return;
+
+        const report = std.mem.bytesToValue(proto.EngineReport, frame[0..@sizeOf(proto.EngineReport)]);
+        if (!self.validProgress(report)) {
+            self.malformed = true;
+            return;
+        }
         self.latest = .{
             .phase = report.phase,
             .token_index = report.token_index,
@@ -183,8 +212,27 @@ pub const Parser = struct {
             self.saw_final_report = true;
             if (usableRate(report.decode_tok_s)) {
                 self.streamed.decode_tps = report.decode_tok_s;
+                self.streamed.decode_work.tokens = report.token_index;
             }
         }
+    }
+
+    fn validProgress(self: *const Parser, report: proto.EngineReport) bool {
+        if (self.saw_final_report or report.phase > phase_done) return false;
+        if (self.latest) |previous| {
+            if (report.phase < previous.phase or report.token_index < previous.token_index) return false;
+            if (previous.phase == 1 and report.tokens_total != previous.tokens_total) return false;
+        }
+        if (report.phase == 0) return report.token_index == 0 and report.tokens_total == 0;
+        if (report.token_index > report.tokens_total) return false;
+        // A prompt-only terminal can carry a prefill measurement. Never
+        // turn a zero-token decode (even with a rate) into a success.
+        if (report.phase == phase_done and report.token_index == 0) {
+            return report.tokens_total == 0 and !usableRate(report.decode_tok_s) and
+                usableRate(report.prefill_tok_s);
+        }
+        // EOS may stop generation before the target.
+        return report.tokens_total != 0 and report.tokens_total == self.expect.n_generate;
     }
 
     fn finishLlamaBench(self: *Parser, arena: std.mem.Allocator) Error!Sample {
@@ -192,11 +240,6 @@ pub const Parser = struct {
         // row from an output schema this parser does not understand, and
         // defaulting it to zero would turn an upstream rename into a
         // run of perfectly successful zero-throughput measurements.
-        const Row = struct {
-            n_prompt: u32 = 0,
-            n_gen: u32 = 0,
-            avg_ts: f64,
-        };
         const parsed = std.json.parseFromSliceLeaky(
             []const Row,
             arena,
@@ -204,24 +247,66 @@ pub const Parser = struct {
             .{ .ignore_unknown_fields = true },
         ) catch return error.Malformed;
 
-        var sample: Sample = .{};
+        var prompt: Candidates = .{};
+        var generation: Candidates = .{};
         for (parsed) |row| {
-            // Rows are matched by what they measured, not by position:
-            // llama-bench emits prompt and generation rows in whatever
-            // order its test list had.
             if (!usableRate(row.avg_ts)) return error.Malformed;
-            if (row.n_gen == 0 and row.n_prompt == self.expect.n_prompt) {
-                sample.prefill_tps = row.avg_ts;
-            } else if (row.n_prompt == 0 and row.n_gen == self.expect.n_generate) {
-                sample.decode_tps = row.avg_ts;
+            if (row.n_gen == 0 and row.n_prompt > 0 and row.n_prompt == self.expect.n_prompt) {
+                prompt.add(row, self.expect.depth orelse 0);
+            } else if (row.n_prompt == 0 and row.n_gen > 0 and row.n_gen == self.expect.n_generate) {
+                generation.add(row, self.expect.depth orelse self.expect.n_prompt);
             }
         }
-        // Rows that answer a different question than this run asked are
-        // skipped above; if none of them answered either, there is no
-        // sample here at all.
-        if (!sample.any()) return error.NoResult;
-        return sample;
+        var sample: Sample = .{};
+        sample.prefill_tps = prompt.select(&sample.prefill_work);
+        sample.decode_tps = generation.select(&sample.decode_work);
+        if (sample.any()) return sample;
+        if (sample.prefill_work.ambiguous or sample.decode_work.ambiguous) return error.AmbiguousRows;
+        return error.NoResult;
     }
+
+    const Row = struct {
+        n_prompt: u32,
+        n_gen: u32,
+        avg_ts: f64,
+        n_depth: ?u32 = null,
+        n_threads: ?u32 = null,
+        n_gpu_layers: ?i32 = null,
+        ts: ?[]const f64 = null,
+    };
+
+    /// An exact depth beats a count-only match. A single other row is
+    /// useful as a raw measurement, but a tie has no defensible winner.
+    const Candidates = struct {
+        row: ?Row = null,
+        exact: bool = false,
+        ambiguous: bool = false,
+
+        fn add(self: *Candidates, row: Row, depth: u32) void {
+            const exact = row.n_depth == depth;
+            if (self.row == null or (exact and !self.exact)) {
+                self.* = .{ .row = row, .exact = exact };
+            } else if (self.exact == exact) {
+                self.ambiguous = true;
+            }
+        }
+
+        fn select(self: Candidates, work: *Work) ?f64 {
+            if (self.ambiguous) {
+                work.ambiguous = true;
+                return null;
+            }
+            const row = self.row orelse return null;
+            work.* = .{
+                .tokens = row.n_prompt + row.n_gen,
+                .depth = row.n_depth,
+                .threads = row.n_threads,
+                .gpu_layers = row.n_gpu_layers,
+                .samples = if (row.ts) |ts| ts.len else null,
+            };
+            return row.avg_ts;
+        }
+    };
 
     fn finishJsonObject(self: *Parser, arena: std.mem.Allocator) Error!Sample {
         const parsed = std.json.parseFromSliceLeaky(
@@ -289,8 +374,8 @@ fn reportBytes(phase: u8, prefill: f32, decode: f32) [@sizeOf(proto.EngineReport
     const report = proto.EngineReport{
         .phase = phase,
         .ts_ns = 1,
-        .token_index = 0,
-        .tokens_total = 32,
+        .token_index = if (phase == 2) 32 else 0,
+        .tokens_total = if (phase == 0) 0 else 32,
         .decode_tok_s = decode,
         .prefill_tok_s = prefill,
     };
@@ -515,4 +600,106 @@ test "a binary report carrying a non-rate is not a result" {
     const sample = try mixed.finish(0, arena.allocator());
     try testing.expectEqual(@as(?f64, null), sample.prefill_tps);
     try testing.expectEqual(@as(?f64, 48.5), sample.decode_tps);
+}
+
+test "zzz-binary accepts prompt alone and split text alongside an early stop" {
+    var storage: [proto.max_frame_bytes + 1]u8 align(8) = undefined;
+    var parser = testParser(.zzz_binary, storage[1..]);
+    var report: proto.EngineReport = .{
+        .phase = 2,
+        .ts_ns = 1,
+        .token_index = 0,
+        .tokens_total = 0,
+        .prefill_tok_s = 100,
+        .decode_tok_s = 0,
+    };
+    parser.push(std.mem.asBytes(&report));
+    const prompt = try parser.finish(0, testing.allocator);
+    try testing.expectEqual(100, prompt.prefill_tps.?);
+    try testing.expect(prompt.decode_tps == null);
+
+    parser = testParser(.zzz_binary, storage[1..]);
+    report.token_index = 7;
+    report.tokens_total = 32;
+    report.decode_tok_s = 21;
+    const text: proto.TokenText = .{ .seq = 0, .byte_len = 1, .flags = proto.TokenText.flag_final };
+    const bytes = std.mem.asBytes(&text).* ++ "a" ++ ([_]u8{0} ** 7) ++ std.mem.asBytes(&report).*;
+    for (0..bytes.len) |i| parser.push(bytes[i..][0..1]);
+    try testing.expectEqual(21, (try parser.finish(0, testing.allocator)).decode_tps.?);
+}
+
+test "zzz-binary rejects foreign frames, bad versions and inconsistent progress" {
+    var buffer: [proto.max_frame_bytes]u8 = undefined;
+    const final = reportBytes(2, 100, 20);
+    const foreign: proto.HardwareInfoRequest = .{};
+    const text: proto.TokenText = .{ .version = 2, .seq = 0, .byte_len = 0 };
+    for ([_][]const u8{ std.mem.asBytes(&foreign), std.mem.asBytes(&text), &final, &reportBytes(1, 0, 5) }) |tail| {
+        var parser = testParser(.zzz_binary, &buffer);
+        parser.push(&final);
+        parser.push(tail);
+        try testing.expectError(error.Malformed, parser.finish(0, testing.allocator));
+    }
+    var progress = std.mem.bytesToValue(proto.EngineReport, &final);
+    progress.phase = 1;
+    progress.token_index = 12;
+    for (0..6) |case| {
+        var invalid = std.mem.bytesToValue(proto.EngineReport, &final);
+        switch (case) {
+            0 => invalid.version = 2,
+            1 => invalid.phase = 3,
+            2 => invalid.token_index = 33,
+            3 => invalid.token_index = 11,
+            4 => invalid.tokens_total = 33,
+            5 => invalid.phase = 0,
+            else => unreachable,
+        }
+        var parser = testParser(.zzz_binary, &buffer);
+        parser.push(std.mem.asBytes(&progress));
+        parser.push(std.mem.asBytes(&invalid));
+        try testing.expectError(error.Malformed, parser.finish(0, testing.allocator));
+    }
+}
+
+test "llama-bench comparison selects phases independently and never breaks ties by position" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var buffer: [2048]u8 = undefined;
+    const empty =
+        \\{"n_prompt":0,"n_gen":9,"n_depth":0,"avg_ts":60}
+    ;
+    const deep =
+        \\{"n_prompt":0,"n_gen":9,"n_depth":72,"avg_ts":40}
+    ;
+    const prompt =
+        \\{"n_prompt":72,"n_gen":0,"n_depth":0,"avg_ts":100}
+    ;
+    const other =
+        \\{"n_prompt":72,"n_gen":0,"n_depth":72,"avg_ts":75}
+    ;
+    const request: Expect = .{ .n_prompt = 72, .n_generate = 9 };
+    for ([_][]const u8{
+        "[" ++ empty ++ "," ++ deep ++ "," ++ prompt ++ "," ++ other ++ "]",
+        "[" ++ other ++ "," ++ prompt ++ "," ++ deep ++ "," ++ empty ++ "]",
+    }) |rows| {
+        var parser = Parser.init(.llama_bench_json, .{}, request, &buffer);
+        parser.push(rows);
+        const sample = try parser.finish(0, a);
+        try testing.expectEqual(40, sample.decode_tps.?);
+        try testing.expectEqual(100, sample.prefill_tps.?);
+    }
+    var tied = Parser.init(.llama_bench_json, .{}, request, &buffer);
+    tied.push("[" ++ prompt ++ "," ++ deep ++ "," ++ deep ++ "]");
+    const partial = try tied.finish(0, a);
+    try testing.expectEqual(100, partial.prefill_tps.?);
+    try testing.expect(partial.decode_tps == null and partial.decode_work.ambiguous);
+
+    var duplicate = Parser.init(.llama_bench_json, .{}, request, &buffer);
+    duplicate.push("[" ++ deep ++ "," ++ deep ++ "]");
+    try testing.expectError(error.AmbiguousRows, duplicate.finish(0, a));
+    var missing = Parser.init(.llama_bench_json, .{}, request, &buffer);
+    missing.push(
+        \\[{"n_gen":9,"avg_ts":90}]
+    );
+    try testing.expectError(error.Malformed, missing.finish(0, a));
 }

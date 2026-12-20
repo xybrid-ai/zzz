@@ -57,7 +57,12 @@ pub const Policy = struct {
     timeout_ms: u32 = 300_000,
 };
 
+/// Only the built-in synthetic invocations have known phase boundaries
+/// and execution settings. Overrides can reuse an id or output format.
+pub const Profile = enum { unverified, zzz, llama_empty, llama_depth };
+
 pub const ArmPlan = struct {
+    profile: Profile = .unverified,
     id: []const u8,
     label: []const u8,
     parser: manifest_mod.Parser,
@@ -135,6 +140,8 @@ pub const ArmResult = struct {
     decode_tps: ?f64 = null,
     prefill_ratio: ?f64 = null,
     decode_ratio: ?f64 = null,
+    prefill_ratio_reason: ?[]const u8 = null,
+    decode_ratio_reason: ?[]const u8 = null,
     prefill_stats: ?measurement_stats.Summary = null,
     decode_stats: ?measurement_stats.Summary = null,
     /// Every measured repetition produced a sample. A metric is
@@ -281,7 +288,7 @@ pub fn execute(
         }
     }
 
-    for (arms) |*arm| aggregate(arm, plan.policy);
+    for (arms, plan.arms) |*arm, adapter| aggregate(arm, plan.policy, adapter.profile);
     applyRatios(arms);
     return .{
         .run_id = plan.run_id,
@@ -305,6 +312,7 @@ fn runOnce(
     var parser: parser_mod.Parser = .init(arm.parser, arm.metrics, .{
         .n_prompt = plan.policy.n_prompt,
         .n_generate = plan.policy.n_generate,
+        .depth = requestedDepth(arm, plan.policy),
     }, buffer);
 
     var feed: ParserSink = .{
@@ -352,6 +360,10 @@ fn runOnce(
         repetition.failure = switch (e) {
             error.NonZeroExit => .nonzero_exit,
             error.NoResult => .no_result,
+            error.AmbiguousRows => blk: {
+                repetition.reason = "ambiguous rows";
+                break :blk .no_result;
+            },
             error.Malformed => .malformed,
             error.OutputTooLarge => .output_too_large,
         };
@@ -392,11 +404,30 @@ const ParserSink = struct {
     }
 };
 
-fn aggregate(arm: *ArmResult, policy: Policy) void {
+fn requestedDepth(arm: ArmPlan, policy: Policy) ?u32 {
+    switch (arm.profile) {
+        .llama_empty => return 0,
+        .llama_depth => return policy.n_prompt,
+        else => {},
+    }
+    if (arm.parser != .llama_bench_json) return null;
+    // A custom invocation can still identify the intended raw row.
+    var depth: ?u32 = null;
+    for (arm.argv, 0..) |arg, i| {
+        if (!std.mem.eql(u8, arg, "-d") and !std.mem.eql(u8, arg, "--depth")) continue;
+        if (depth != null or i + 1 == arm.argv.len) return null;
+        depth = std.fmt.parseInt(u32, arm.argv[i + 1], 10) catch return null;
+    }
+    return depth;
+}
+
+fn aggregate(arm: *ArmResult, policy: Policy, profile: Profile) void {
     var prefill: [reps_max]f64 = undefined;
     var decode: [reps_max]f64 = undefined;
     var prefill_count: usize = 0;
     var decode_count: usize = 0;
+    var prefill_work: ?parser_mod.Work = null;
+    var decode_work: ?parser_mod.Work = null;
     var valid: usize = 0;
     var measured: usize = 0;
     for (arm.repetitions) |repetition| {
@@ -404,11 +435,20 @@ fn aggregate(arm: *ArmResult, policy: Policy) void {
         measured += 1;
         if (!repetition.valid()) continue;
         valid += 1;
-        if (repetition.sample.prefill_tps) |value| {
+        const sample = repetition.sample;
+        if (sample.prefill_work.ambiguous) arm.prefill_ratio_reason = "ambiguous rows";
+        if (sample.decode_work.ambiguous) arm.decode_ratio_reason = "ambiguous rows";
+        if (sample.prefill_tps) |value| {
+            if (prefill_work != null and !std.meta.eql(prefill_work.?, sample.prefill_work))
+                arm.prefill_ratio_reason = "work changed between repetitions";
+            prefill_work = sample.prefill_work;
             prefill[prefill_count] = value;
             prefill_count += 1;
         }
-        if (repetition.sample.decode_tps) |value| {
+        if (sample.decode_tps) |value| {
+            if (decode_work != null and !std.meta.eql(decode_work.?, sample.decode_work))
+                arm.decode_ratio_reason = "work changed between repetitions";
+            decode_work = sample.decode_work;
             decode[decode_count] = value;
             decode_count += 1;
         }
@@ -419,13 +459,15 @@ fn aggregate(arm: *ArmResult, policy: Policy) void {
     // Per metric, for the same reason: a mean over the repetitions that
     // happened to report prefill is a different measurement than the one
     // the policy asked for.
-    if (prefill_count == valid) {
+    if (prefill_count == valid and arm.prefill_ratio_reason == null) {
         arm.prefill_tps = combine(prefill[0..valid], policy.stat);
         arm.prefill_stats = measurement_stats.summarize(prefill[0..valid]);
+        arm.prefill_ratio_reason = unverified(profile, policy, prefill_work.?, .prefill);
     }
-    if (decode_count == valid) {
+    if (decode_count == valid and arm.decode_ratio_reason == null) {
         arm.decode_tps = combine(decode[0..valid], policy.stat);
         arm.decode_stats = measurement_stats.summarize(decode[0..valid]);
+        arm.decode_ratio_reason = unverified(profile, policy, decode_work.?, .decode);
     }
 }
 
@@ -444,19 +486,45 @@ fn combine(values: []const f64, stat: Stat) f64 {
     }
 }
 
+/// Compare each phase to the same reference workload. Equal rates,
+/// matching adapter names or a shared output schema prove nothing about
+/// how much work was timed.
+fn unverified(profile: Profile, policy: Policy, work: parser_mod.Work, phase: enum { prefill, decode }) ?[]const u8 {
+    const depth = if (phase == .prefill) 0 else policy.n_prompt;
+    switch (profile) {
+        .unverified => return "unverified workload or timing",
+        .zzz => {
+            // The synthetic prompt length is fixed by the command.
+            if (phase == .decode and work.tokens != policy.n_generate) return "early stop";
+        },
+        .llama_empty, .llama_depth => {
+            const requested = if (profile == .llama_empty) 0 else policy.n_prompt;
+            if (work.depth == null) return "missing starting depth";
+            if (work.depth != requested or work.depth != depth) return "different starting depth";
+            if (work.threads != policy.threads) return "different or missing thread count";
+            if (work.gpu_layers) |layers| if (layers != 0) return "GPU offload requested";
+            if (work.samples) |count| if (count != 1) return "different internal repetition count";
+        },
+    }
+    return null;
+}
+
 fn applyRatios(arms: []ArmResult) void {
     const base = arms[0];
     for (arms) |*arm| {
-        arm.prefill_ratio = ratio(arm.prefill_tps, base.prefill_tps);
-        arm.decode_ratio = ratio(arm.decode_tps, base.decode_tps);
+        arm.prefill_ratio = ratio(arm.prefill_tps, base.prefill_tps, &arm.prefill_ratio_reason, base.prefill_ratio_reason);
+        arm.decode_ratio = ratio(arm.decode_tps, base.decode_tps, &arm.decode_ratio_reason, base.decode_ratio_reason);
     }
 }
 
-fn ratio(value: ?f64, base: ?f64) ?f64 {
+fn ratio(value: ?f64, base: ?f64, reason: *?[]const u8, baseline_reason: ?[]const u8) ?f64 {
     const numerator = value orelse return null;
-    const denominator = base orelse return null;
-    if (denominator == 0) return null;
-    return numerator / denominator;
+    if (reason.* != null) return null;
+    if (baseline_reason != null or base == null) {
+        reason.* = baseline_reason orelse "missing baseline";
+        return null;
+    }
+    return numerator / base.?;
 }
 
 /// The `result.json` schema, shared by the receipt on disk and by
@@ -515,6 +583,10 @@ pub fn writeJson(writer: *std.Io.Writer, result: Result) !void {
         try json.write(arm.prefill_ratio);
         try json.objectField("decode_ratio");
         try json.write(arm.decode_ratio);
+        try json.objectField("prefill_ratio_reason");
+        try json.write(arm.prefill_ratio_reason);
+        try json.objectField("decode_ratio_reason");
+        try json.write(arm.decode_ratio_reason);
         try json.objectField("prefill_stats");
         try json.write(arm.prefill_stats);
         try json.objectField("decode_stats");
@@ -531,6 +603,10 @@ pub fn writeJson(writer: *std.Io.Writer, result: Result) !void {
             try json.write(repetition.sample.prefill_tps);
             try json.objectField("decode_tps");
             try json.write(repetition.sample.decode_tps);
+            try json.objectField("prefill_work");
+            try json.write(repetition.sample.prefill_work);
+            try json.objectField("decode_work");
+            try json.write(repetition.sample.decode_work);
             try json.objectField("failure");
             try json.write(repetition.failure.label());
             try json.objectField("reason");
@@ -670,6 +746,8 @@ pub fn writeTable(writer: *std.Io.Writer, result: Result) !void {
             try writer.writeAll("—      dec");
         }
         try writer.writeByte('\n');
+        if (arm.prefill_ratio_reason) |why| try writer.print("  prefill ratio withheld ({s})\n", .{why});
+        if (arm.decode_ratio_reason) |why| try writer.print("  decode ratio withheld ({s})\n", .{why});
         if (arm.prefill_stats) |stats| try writeSpread(writer, "prefill", stats);
         if (arm.decode_stats) |stats| try writeSpread(writer, "decode", stats);
     }
@@ -729,13 +807,13 @@ test "variability excludes warm-up and disappears with an incomplete metric" {
         .{ .round = 2, .measured = true, .sample = .{ .decode_tps = 110 } },
     };
     var arm: ArmResult = .{ .id = "zzz", .label = "zzz", .fidelity = .streaming, .repetitions = &reps };
-    aggregate(&arm, .{ .reps = 2, .stat = .best });
+    aggregate(&arm, .{ .reps = 2, .stat = .best }, .unverified);
     try testing.expectEqual(@as(?f64, 110), arm.decode_tps);
     try testing.expectEqual(@as(?f64, 20), arm.decode_stats.?.spread_pct);
     try testing.expect(arm.prefill_stats == null);
     reps[2].failure = .timeout;
     arm = .{ .id = "zzz", .label = "zzz", .fidelity = .streaming, .repetitions = &reps };
-    aggregate(&arm, .{ .reps = 2 });
+    aggregate(&arm, .{ .reps = 2 }, .unverified);
     try testing.expect(arm.decode_stats == null);
 }
 
@@ -896,10 +974,10 @@ test "the warm-up runs, is recorded, and is never aggregated" {
     try testing.expectEqual(@as(?f64, 50), result.arms[1].prefill_tps);
     try testing.expectEqual(@as(?f64, 5), result.arms[1].decode_tps);
 
-    // Ratios are against the baseline arm, both directions of the pair.
-    try testing.expectEqual(@as(?f64, 1), result.arms[0].decode_ratio);
-    try testing.expectEqual(@as(?f64, 0.5), result.arms[1].decode_ratio);
-    try testing.expectEqual(@as(?f64, 0.5), result.arms[1].prefill_ratio);
+    // Generic mapped fields carry no evidence of comparable work.
+    try testing.expectEqual(@as(?f64, null), result.arms[0].decode_ratio);
+    try testing.expectEqual(@as(?f64, null), result.arms[1].decode_ratio);
+    try testing.expectEqual(@as(?f64, null), result.arms[1].prefill_ratio);
 
     // The warm-up is in the receipt, marked as not measured.
     try testing.expectEqual(@as(u8, 0), result.arms[0].repetitions[0].round);
@@ -978,12 +1056,12 @@ test "result json names the statistic and keeps every repetition" {
 
     try testing.expect(std.mem.indexOf(u8, text, "\"stat\": \"mean\"") != null);
     try testing.expect(std.mem.indexOf(u8, text, "\"baseline\": \"zzz\"") != null);
-    try testing.expect(std.mem.indexOf(u8, text, "\"decode_ratio\": 0.5") != null);
+    try testing.expect(std.mem.indexOf(u8, text, "\"decode_ratio_reason\": \"unverified workload or timing\"") != null);
     // The warm-up is present and labelled, not silently dropped.
     try testing.expect(std.mem.indexOf(u8, text, "\"measured\": false") != null);
 }
 
-test "an engine that reports only decode still gets a decode ratio" {
+test "a decode-only JSON measurement survives without a verified workload" {
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
     // Arm 0 reports decode only and leaves prefill at zero.
@@ -1004,11 +1082,10 @@ test "an engine that reports only decode still gets a decode ratio" {
     try testing.expect(result.arms[0].complete);
     try testing.expectEqual(@as(?f64, null), result.arms[0].prefill_tps);
     try testing.expectEqual(@as(?f64, 10), result.arms[0].decode_tps);
-    // The comparator reported both; only the metric the baseline shares
-    // gets a ratio.
+    // Both raw metrics remain available.
     try testing.expectEqual(@as(?f64, 50), result.arms[1].prefill_tps);
     try testing.expectEqual(@as(?f64, null), result.arms[1].prefill_ratio);
-    try testing.expectEqual(@as(?f64, 0.5), result.arms[1].decode_ratio);
+    try testing.expectEqual(@as(?f64, null), result.arms[1].decode_ratio);
 }
 
 test "a stopped run leaves holes, not a shorter sample" {
@@ -1074,7 +1151,7 @@ test "a streaming adapter's progress reaches the recorder" {
 
     // Arm 0 is the streaming adapter here, so its parser has to be the
     // one that reads frames.
-    var plan = testPlan(.{ .reps = 1, .warmup = false, .stat = .mean });
+    var plan = testPlan(.{ .n_generate = 2, .reps = 1, .warmup = false, .stat = .mean });
     var arms = [_]ArmPlan{ plan.arms[0], plan.arms[1] };
     arms[0].parser = .zzz_binary;
     plan.arms = &arms;
@@ -1102,3 +1179,130 @@ const ProgressWatcher = struct {
         self.last = update;
     }
 };
+
+// Inject output at the public coordinator's transport boundary.
+const BinaryFixture = struct {
+    binary: []const u8,
+    extra: []const u8 = "",
+    code: i32 = 0,
+    rows: ?[]const u8 = null,
+
+    fn send(ctx: *anyopaque, inv: Invocation, sink: exec_client.Sink) anyerror!exec_client.Outcome {
+        const self: *BinaryFixture = @ptrCast(@alignCast(ctx));
+        if (inv.arm == 0) {
+            sink.write(sink.context, .stdout, self.binary);
+            if (self.extra.len != 0) sink.write(sink.context, .stdout, self.extra);
+        } else sink.write(sink.context, .stdout, self.rows.?);
+        return .{ .kind = .exited, .reason = .none, .exit_code = self.code };
+    }
+
+    fn run(self: *BinaryFixture, a: std.mem.Allocator) !Result {
+        var plan = testPlan(.{ .n_prompt = 128, .n_generate = 32, .reps = 1, .warmup = false });
+        var arms = [_]ArmPlan{ plan.arms[0], plan.arms[1] };
+        arms[0].parser = .zzz_binary;
+        plan.arms = arms[0..1];
+        return execute(a, plan, .{ .context = self, .execute = send }, null);
+    }
+
+    const done: proto.EngineReport = .{ .phase = 2, .ts_ns = std.time.ns_per_s, .token_index = 32, .tokens_total = 32, .decode_tok_s = 32, .prefill_tok_s = 128 };
+};
+
+test "binary comparison rejects EOF with an incomplete report after phase 2" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const report: proto.EngineReport = .{ .phase = 2, .ts_ns = 4 * std.time.ns_per_s, .token_index = 32, .tokens_total = 32, .decode_tok_s = 8, .prefill_tok_s = 0 };
+    const bytes = std.mem.asBytes(&report);
+    var fixture: BinaryFixture = .{ .binary = bytes[0..13] };
+    const partial = (try fixture.run(a)).arms[0];
+    try testing.expectEqual(Failure.no_result, partial.repetitions[0].failure);
+    fixture.binary = bytes;
+    fixture.extra = bytes[0..13];
+    const run = try fixture.run(a);
+    const result = run.arms[0];
+    try testing.expect(!result.repetitions[0].valid());
+    var json: std.Io.Writer.Allocating = .init(a);
+    try writeJson(&json.writer, run);
+    try testing.expect(std.mem.indexOf(u8, json.written(), "\"complete\": false") != null);
+    try testing.expect(std.mem.indexOf(u8, json.written(), "\"failure\": \"no_result\"") != null);
+    try testing.expect(!result.complete and result.decode_tps == null and result.prefill_tps == null and result.decode_ratio == null);
+}
+
+test "binary comparison rejects zero of 32 generated tokens" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const report: proto.EngineReport = .{ .phase = 2, .ts_ns = 1, .token_index = 0, .tokens_total = 32, .decode_tok_s = 42, .prefill_tok_s = 128 };
+    var fixture: BinaryFixture = .{ .binary = std.mem.asBytes(&report) };
+    const result = (try fixture.run(arena.allocator())).arms[0];
+    try testing.expect(!result.complete and result.decode_tps == null and result.prefill_tps == null and result.decode_ratio == null);
+}
+
+test "binary comparison rejects terminal then exit 7 (control)" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    var fixture: BinaryFixture = .{ .binary = std.mem.asBytes(&BinaryFixture.done), .code = 7 };
+    const result = (try fixture.run(arena.allocator())).arms[0];
+    try testing.expectEqual(Failure.nonzero_exit, result.repetitions[0].failure);
+    try testing.expect(!result.complete and result.decode_tps == null and result.prefill_tps == null and result.decode_ratio == null);
+}
+
+test "comparison retains unverified raw phases without a ratio" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var plan = testPlan(.{ .reps = 1, .warmup = false, .n_prompt = 128, .n_generate = 32, .threads = 6 });
+    var arms = [_]ArmPlan{ plan.arms[0], plan.arms[1] };
+    arms[0].parser = .zzz_binary;
+    arms[0].profile = .zzz;
+    arms[1].parser = .llama_bench_json;
+    arms[1].profile = .llama_depth;
+    plan.arms = &arms;
+    const start =
+        \\[{"n_gen":32,"n_prompt":0,"avg_ts":40,
+    ;
+    const matched = start ++ "\"n_depth\":128,\"n_threads\":6}]";
+    var report = BinaryFixture.done;
+    var fixture: BinaryFixture = .{ .binary = std.mem.asBytes(&report) };
+    const transport: Transport = .{ .context = &fixture, .execute = BinaryFixture.send };
+    for ([_][]const u8{
+        start ++ "\"n_threads\":6}]",
+        start ++ "\"n_depth\":0,\"n_threads\":6}]",
+        start ++ "\"n_depth\":128,\"n_threads\":4}]",
+        start ++ "\"n_depth\":128}]",
+        start ++ "\"n_depth\":128,\"n_threads\":6,\"ts\":[39,41]}]",
+        start ++ "\"n_depth\":128,\"n_threads\":6,\"n_gpu_layers\":1}]",
+    }) |rows| {
+        fixture.rows = rows;
+        const arm = (try execute(arena.allocator(), plan, transport, null)).arms[1];
+        try testing.expectEqual(40, arm.decode_tps.?);
+        try testing.expect(arm.decode_ratio == null and arm.decode_ratio_reason != null);
+    }
+
+    fixture.rows = matched;
+    report.token_index = 7;
+    const early = try execute(arena.allocator(), plan, transport, null);
+    try testing.expectEqual(32, early.arms[0].decode_tps.?);
+    try testing.expect(early.arms[1].decode_ratio == null);
+    try testing.expectEqualStrings("early stop", early.arms[1].decode_ratio_reason.?);
+
+    report.token_index = 32;
+    arms[1].profile = .unverified;
+    arms[1].argv = &.{ "custom", "-d", "12" };
+    fixture.rows =
+        \\[{"n_gen":32,"n_prompt":0,"n_depth":12,"n_threads":6,"avg_ts":50},
+        \\ {"n_gen":32,"n_prompt":0,"n_depth":128,"n_threads":6,"avg_ts":40}]
+    ;
+    const custom = (try execute(arena.allocator(), plan, transport, null)).arms[1];
+    try testing.expectEqual(50, custom.decode_tps.?);
+    try testing.expect(custom.decode_ratio == null);
+}
+
+test "comparison excludes a changing workload from the affected phase only" {
+    var reps = [_]Repetition{
+        .{ .round = 1, .measured = true, .sample = .{ .prefill_tps = 100, .decode_tps = 32, .decode_work = .{ .depth = 64 } } },
+        .{ .round = 2, .measured = true, .sample = .{ .prefill_tps = 120, .decode_tps = 40, .decode_work = .{ .depth = 0 } } },
+    };
+    var arm: ArmResult = .{ .id = "test", .label = "test", .fidelity = .summary, .repetitions = &reps };
+    aggregate(&arm, .{ .reps = 2 }, .unverified);
+    try testing.expectEqual(110, arm.prefill_tps.?);
+    try testing.expect(arm.decode_tps == null and arm.decode_stats == null and arm.decode_ratio_reason != null);
+}
