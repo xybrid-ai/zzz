@@ -1,0 +1,33 @@
+.agents/skills/xybrid-zig/SKILL.md
+  s_8888306e6ed2e1::t_5596153d0de56c 1-102
+.agents/skills/xybrid-zig/agents/openai.yaml
+  s_8888306e6ed2e1::t_fb2206b95eca08 1-4
+.claude/skills/xybrid-zig
+  s_8888306e6ed2e1::t_a533b2ea6155b3 1
+AGENTS.md
+  s_dfe59fdbd44cd3::t_fd1ea36b29dc20 8-11
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.6.15",
+  "base_commit_sha": "f05d0665ee4a7e439edd1fc8ba6ee35a34d1db5b",
+  "prompts": {},
+  "sessions": {
+    "s_8888306e6ed2e1": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a294f5-c40a-7ee0-a86d-4bfebccb5b6e",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "Glenn Sonna <3216616+theGlenn@users.noreply.github.com>"
+    },
+    "s_dfe59fdbd44cd3": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "01a294f5-c40a-7ee0-a86d-4bfebccb5b6e",
+        "model": "unknown"
+      },
+      "human_author": "Glenn Sonna <3216616+theGlenn@users.noreply.github.com>"
+    }
+  }
+}
