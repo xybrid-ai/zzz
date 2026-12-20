@@ -97,6 +97,16 @@ zig build zzzbench -Doptimize=ReleaseFast -- --model example-model --prompt "Exp
 
 Real text changes the prefill workload, so compare runs with the same prompt.
 
+When the dashboard runs an engine directly on the Mac, the final report stays
+provisional until stdout ends on a frame boundary and the engine exits with
+status zero. A missing or invalid measurement, a broken stream, cancellation
+or a failed exit leaves the run without a result. The dashboard keeps the
+first 1 KiB of stderr for diagnostics and drains the rest as the run proceeds.
+
+The dashboard stops a local run after five minutes without stdout. Once it
+receives the final report or observes the process exit, it allows up to five
+seconds for the run to finish.
+
 ## Dashboard Keys
 
 | Key | Action |

@@ -786,18 +786,6 @@ const Session = struct {
         if (rep.phase == engine_mod.phase_done) self.noteRunFinished(rep.decode_tok_s);
     }
 
-    /// Frames the host-local engine can emit besides reports. The
-    /// telemetry and hardware frames are a probe's to send, so they are
-    /// ignored here rather than folded in — a device's own numbers
-    /// arriving down its engine's stdout pipe would be a lie about
-    /// where they came from.
-    fn applyLocalEngineFrame(self: *Session, frame: wire.Frame) bool {
-        return switch (frame) {
-            .token_text => |chunk| self.output.push(chunk),
-            else => false,
-        };
-    }
-
     /// Settle engine state after a host-local run ends without a
     /// phase=2 report — the user pressed `r` again, or the child died.
     ///
@@ -2004,9 +1992,7 @@ fn run(session: *Session) !void {
             pfds[npfd] = pollIn(fd);
             npfd += 1;
         }
-        var engine_err_idx: ?usize = null;
         if (session.runner.stderr_fd) |fd| {
-            engine_err_idx = npfd;
             pfds[npfd] = pollIn(fd);
             npfd += 1;
         }
@@ -2041,12 +2027,8 @@ fn run(session: *Session) !void {
 
         // Drain stderr first, so error context the child wrote before
         // exiting is captured before we tear it down.
-        if (engine_err_idx) |idx| {
-            if (pfds[idx].revents & std.posix.POLL.IN != 0) session.runner.drainStderr();
-        }
-        if (engine_idx) |idx| {
-            if (pumpEngine(session, pfds[idx].revents)) dirty = true;
-        }
+        // Keep pumping on poll timeouts after stdout EOF to collect exit.
+        if (pumpEngine(session, if (engine_idx) |idx| pfds[idx].revents else 0)) dirty = true;
         // After the engine pump, not before: a successful run makes the
         // banner and the final report readable in the same iteration,
         // and `noteRunFinished` flashes `engine done`. Warning first
@@ -2183,39 +2165,67 @@ fn pumpPeer(p: *Peer, revents: i16) bool {
     }
 }
 
-/// Service the host-local engine's stdout. Returns true when a redraw
-/// is warranted.
+/// A terminal report, stdout EOF and a successful exit are independent
+/// events. Keep the result out of progress, flashes and race history until
+/// all three agree. Read at most one burst per poll turn.
 fn pumpEngine(session: *Session, revents: i16) bool {
-    // POLL.IN can arrive alongside HUP if the kernel buffered the final
-    // report before close, so check IN first and let the read drain
-    // whatever is left.
-    if (revents & std.posix.POLL.IN != 0) {
-        const n = std.posix.read(session.runner.stdout_fd.?, session.report_buf[session.report_pos..]) catch 0;
-        if (n > 0) {
-            session.report_pos += n;
-            return drainReports(session);
-        }
-        // n == 0 → orderly EOF, or the catch swallowed a read error
-        // (EBADF, EIO). Either way the fd is no longer useful; fall
-        // through to the unclean-exit path so the user sees stderr
-        // context and we don't spin on a fd poll keeps reporting ready.
-    } else if (revents & (std.posix.POLL.HUP | std.posix.POLL.ERR | std.posix.POLL.NVAL) == 0) {
-        // No event of interest at all — shouldn't happen since we
-        // asked for POLL.IN, but defensive.
-        return false;
-    }
+    if (!session.runner.isRunning()) return false;
+    return pumpEngineAt(session, revents, time_compat.nanoTimestamp());
+}
 
-    // The engine exited without a clean phase=2; surface the first
-    // captured stderr line so the user sees why (model not found,
-    // unsupported quant, and so on).
-    const reason = session.runner.firstStderrLine();
-    if (reason.len > 0) {
-        session.ui.flashFmt("engine: {s}", .{reason});
-    } else {
-        session.ui.flash("engine exited (no stderr captured)");
+fn pumpEngineAt(session: *Session, revents: i16, now: i128) bool {
+    const runner = &session.runner;
+    if (now >= runner.deadline_ns) return failEngine(session, "timed out");
+    const was_finishing = runner.term != null or runner.terminal != null;
+    runner.drainStderr();
+    const term = runner.pollExit();
+
+    var dirty = false;
+    const poll = std.posix.POLL;
+    if (runner.stdout_fd) |fd| {
+        if (revents & (poll.ERR | poll.NVAL) != 0) return failEngine(session, "stdout error");
+        // HUP may still have buffered data, including a partial last frame.
+        if (revents & (poll.IN | poll.HUP) != 0) {
+            const n = std.posix.read(fd, session.report_buf[session.report_pos..]) catch
+                return failEngine(session, "stdout read failed");
+            if (n == 0) {
+                runner.closeStdout();
+                if (session.report_pos != 0) return failEngine(session, "truncated stdout frame");
+                if (runner.terminal == null) return failEngine(session, "missing final report");
+            } else {
+                session.report_pos += n;
+                dirty = drainReports(session) catch return failEngine(session, "invalid stdout report");
+                if (term == null and runner.terminal == null) runner.deadline_ns = now + engine_mod.Runner.idle_ns;
+            }
+        }
     }
+    // The first completion event replaces the idle deadline. Neither
+    // buffered output nor the other event starts a second window.
+    if (!was_finishing and (term != null or runner.terminal != null)) {
+        runner.deadline_ns = now + engine_mod.Runner.finish_ns;
+    }
+    if (term) |result| {
+        switch (result) {
+            .exited => |code| if (code != 0) return failEngine(session, "nonzero exit"),
+            .signal => return failEngine(session, "terminated by signal"),
+            else => return failEngine(session, "could not verify exit"),
+        }
+        if (runner.stdout_fd == null) {
+            const report = runner.terminal.?;
+            runner.stop();
+            session.applyEngineReport(report);
+            return true;
+        }
+    }
+    return dirty;
+}
+
+fn failEngine(session: *Session, message: []const u8) bool {
     session.runner.stop();
+    session.report_pos = 0;
     session.noteLocalRunStopped();
+    const reason = session.runner.firstStderrLine();
+    session.ui.flashFmt("engine: {s}", .{if (reason.len > 0) reason else message});
     return true;
 }
 
@@ -2229,34 +2239,28 @@ fn pumpEngine(session: *Session, revents: i16) bool {
 /// engine started emitting text — and a fixed stride over a stream
 /// with a variable-length frame in it doesn't misread one frame, it
 /// loses the phase of every frame after.
-fn drainReports(session: *Session) bool {
+fn drainReports(session: *Session) error{InvalidReport}!bool {
     var dirty = false;
     while (true) {
         const frame = wire.extractFrame(&session.report_buf, &session.report_pos);
         switch (frame) {
             .none => return dirty,
-            .desync => {
-                // The engine wrote something that isn't a protocol frame.
-                // Nothing later in the stream can be trusted to be on a
-                // frame boundary.
-                session.ui.flash("engine: unrecognised frame on stdout");
-                session.runner.stop();
-                session.noteLocalRunStopped();
-                session.report_pos = 0;
-                return true;
-            },
+            .desync => return error.InvalidReport,
             .engine_report => |rep| {
-                session.applyEngineReport(rep);
-                dirty = true;
+                if (rep.version != 1 or rep.phase > engine_mod.phase_done or session.runner.terminal != null)
+                    return error.InvalidReport;
                 if (rep.phase == engine_mod.phase_done) {
-                    // A clean exit: `stop()` nulls stdout_fd, so don't
-                    // fall through to the unclean-exit path.
-                    session.runner.stop();
-                    session.report_pos = 0;
-                    return true;
+                    if (rep.token_index == 0 or rep.token_index > rep.tokens_total or rep.ts_ns == 0 or
+                        !std.math.isFinite(rep.decode_tok_s) or rep.decode_tok_s <= 0) return error.InvalidReport;
+                    session.runner.terminal = rep;
+                } else {
+                    session.applyEngineReport(rep);
+                    dirty = true;
                 }
             },
-            else => dirty = session.applyLocalEngineFrame(frame) or dirty,
+            .token_text => |chunk| dirty = session.output.push(chunk) or dirty,
+            // Only the probe can send telemetry, hello and hardware frames.
+            else => return error.InvalidReport,
         }
     }
 }
@@ -2342,6 +2346,10 @@ const RunTest = struct {
     };
 
     fn engineFixture() !EngineFixture {
+        return scriptedEngine("exit 0");
+    }
+
+    fn scriptedEngine(body: []const u8) !EngineFixture {
         var directory = std.testing.tmpDir(.{});
         errdefer directory.cleanup();
         const file = try directory.dir.createFile(std.testing.io, "engine", .{ .permissions = .fromMode(0o755) });
@@ -2349,9 +2357,81 @@ const RunTest = struct {
         const contract = @import("engine_contract");
         const script = try std.mem.replaceOwned(u8, std.testing.allocator, @embedFile("testdata/engine-v1.sh"), "@TARGET@", contract.native_target);
         defer std.testing.allocator.free(script);
-        try file.writeStreamingAll(std.testing.io, script);
+        const commands = try std.mem.replaceOwned(u8, std.testing.allocator, script, "exit 0", body);
+        defer std.testing.allocator.free(commands);
+        try file.writeStreamingAll(std.testing.io, commands);
         const path = try directory.dir.realPathFileAlloc(std.testing.io, "engine", std.testing.allocator);
         return .{ .directory = directory, .path = path };
+    }
+
+    // Encode the public report as a shell printf argument so bench-run
+    // itself owns the pipes and exit status. No subprocess or model.
+    const final_report: proto.EngineReport = .{
+        .phase = engine_mod.phase_done,
+        .ts_ns = std.time.ns_per_s,
+        .token_index = 32,
+        .tokens_total = 32,
+        .decode_tok_s = 32,
+        .prefill_tok_s = 128,
+    };
+
+    const done = emit(final_report);
+
+    fn emit(comptime report: proto.EngineReport) []const u8 {
+        comptime {
+            @setEvalBranchQuota(50000);
+            var command: []const u8 = "printf '";
+            for (std.mem.asBytes(&report)) |byte| command = command ++ std.fmt.comptimePrint("\\{o:0>3}", .{byte});
+            return command ++ "'; ";
+        }
+    }
+
+    fn startHost(session: *Session, body: []const u8) !EngineFixture {
+        var fixture = try scriptedEngine(body);
+        errdefer fixture.deinit();
+        session.engine_bin = fixture.path;
+        session.engine_model = model.path;
+        session.startRun();
+        try std.testing.expect(session.runner.isRunning());
+        return fixture;
+    }
+
+    // Observe this exact child without reaping it or reading its output.
+    fn observe(runner: *engine_mod.Runner, expected: enum { exited, stopped }, status: c_int) !void {
+        const wait = @cImport({
+            @cInclude("sys/wait.h");
+        });
+        const pid = runner.child.?.id.?;
+        const deadline = time_compat.nanoTimestamp() + 3 * std.time.ns_per_s;
+        while (time_compat.nanoTimestamp() < deadline) {
+            var info = std.mem.zeroes(wait.siginfo_t);
+            try std.testing.expectEqual(0, wait.waitid(wait.P_PID, @intCast(pid), &info, wait.WEXITED | wait.WSTOPPED | wait.WNOWAIT | wait.WNOHANG));
+            if (info.si_pid == pid) {
+                try std.testing.expectEqual(if (expected == .exited) @as(c_int, wait.CLD_EXITED) else wait.CLD_STOPPED, info.si_code);
+                try std.testing.expectEqual(status, info.si_status);
+                return;
+            }
+            try std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake);
+        }
+        return error.ChildTimeout;
+    }
+
+    fn tick(session: *Session) !void {
+        const runner = &session.runner;
+        var fds = [_]std.posix.pollfd{ pollIn(runner.stdout_fd orelse -1), pollIn(runner.stderr_fd orelse -1) };
+        _ = try std.posix.poll(&fds, 10);
+        _ = pumpEngine(session, fds[0].revents);
+    }
+
+    fn finish(session: *Session, expected: engine_mod.State) !void {
+        const deadline = time_compat.nanoTimestamp() + 5 * std.time.ns_per_s;
+        while (session.runner.isRunning()) {
+            if (time_compat.nanoTimestamp() >= deadline) return error.ChildTimeout;
+            try tick(session);
+        }
+        try std.testing.expectEqual(expected, session.engine.progress.state());
+        try std.testing.expectEqual(@as(f32, if (expected == .complete) 32 else 0), session.engine.tok_s);
+        try std.testing.expect(session.runner.stdout_fd == null and session.runner.stderr_fd == null);
     }
 
     const model: model_catalog.Model = .{
@@ -2405,6 +2485,194 @@ const RunTest = struct {
         try std.testing.expectEqual(@as(usize, 0), try std.posix.poll(&pfd, 0));
     }
 };
+
+test "host dashboard checks the exact exit before accepting buffered stdout" {
+    if (@import("builtin").os.tag != .macos) return error.SkipZigTest;
+    var environ: std.process.Environ.Map = .init(std.testing.allocator);
+    defer environ.deinit();
+    // With no discovery targets and no connected probe, use local fallback.
+    var session = Session.init(.{}, &.{}, &.{}, std.testing.allocator, std.testing.allocator, std.testing.io, "/workspace", "/cache", &environ);
+    defer session.deinit();
+    inline for (.{ 7, 0 }) |code| {
+        var fixture = try RunTest.startHost(&session, RunTest.done ++ std.fmt.comptimePrint("exit {d}", .{code}));
+        defer fixture.deinit();
+        try RunTest.observe(&session.runner, .exited, code);
+        try RunTest.finish(&session, if (code == 0) .complete else .failed);
+    }
+}
+
+test "host dashboard grants a late terminal report one full finish window" {
+    if (@import("builtin").os.tag != .macos) return error.SkipZigTest;
+    var environ: std.process.Environ.Map = .init(std.testing.allocator);
+    defer environ.deinit();
+    var session = Session.init(.{}, &.{}, RunTest.targets[0..1], std.testing.allocator, std.testing.allocator, std.testing.io, "/workspace", "/cache", &environ);
+    defer session.deinit();
+    var fixture = try RunTest.startHost(&session, RunTest.done ++ "kill -STOP $$; exit 0");
+    defer fixture.deinit();
+    const runner = &session.runner;
+    try RunTest.observe(runner, .stopped, @intFromEnum(std.posix.SIG.STOP));
+
+    // The child has written the whole report. Simulate 299.9 s of silence
+    // before reading it, then let the original idle deadline pass.
+    const first = runner.deadline_ns - 100 * std.time.ns_per_ms;
+    const end = first + engine_mod.Runner.finish_ns;
+    _ = pumpEngineAt(&session, std.posix.POLL.IN, first);
+    try std.testing.expect(runner.terminal != null and runner.term == null);
+    try std.testing.expectEqual(end, runner.deadline_ns);
+    _ = pumpEngineAt(&session, 0, first + std.time.ns_per_s);
+    try std.testing.expectEqual(end, runner.deadline_ns);
+    try std.testing.expect(session.engine.progress.isRunning());
+
+    try std.posix.kill(runner.child.?.id.?, .CONT);
+    try RunTest.observe(runner, .exited, 0);
+    _ = pumpEngineAt(&session, 0, end - 2);
+    try std.testing.expectEqual(end, runner.deadline_ns);
+    _ = pumpEngineAt(&session, std.posix.POLL.HUP, end - 1);
+    try std.testing.expectEqual(engine_mod.State.complete, session.engine.progress.state());
+    try std.testing.expectEqual(32, session.engine.tok_s);
+}
+
+test "host dashboard grants exit one full finish window despite buffered stdout" {
+    if (@import("builtin").os.tag != .macos) return error.SkipZigTest;
+    var environ: std.process.Environ.Map = .init(std.testing.allocator);
+    defer environ.deinit();
+    var session = Session.init(.{}, &.{}, RunTest.targets[0..1], std.testing.allocator, std.testing.allocator, std.testing.io, "/workspace", "/cache", &environ);
+    defer session.deinit();
+    var fixture = try RunTest.startHost(&session, RunTest.done ++ "exit 0");
+    defer fixture.deinit();
+    const runner = &session.runner;
+    try RunTest.observe(runner, .exited, 0);
+    const first = runner.deadline_ns - 100 * std.time.ns_per_ms;
+    const end = first + engine_mod.Runner.finish_ns;
+    _ = pumpEngineAt(&session, 0, first);
+    try std.testing.expect(runner.term != null and runner.terminal == null);
+    try std.testing.expectEqual(end, runner.deadline_ns);
+    _ = pumpEngineAt(&session, std.posix.POLL.IN, first + std.time.ns_per_s);
+    try std.testing.expect(runner.terminal != null);
+    try std.testing.expectEqual(end, runner.deadline_ns);
+    _ = pumpEngineAt(&session, std.posix.POLL.HUP, end - 1);
+    try std.testing.expectEqual(engine_mod.State.complete, session.engine.progress.state());
+    try std.testing.expectEqual(32, session.engine.tok_s);
+}
+
+test "host dashboard expires idle and finishing runs at their deadlines" {
+    if (@import("builtin").os.tag != .macos) return error.SkipZigTest;
+    var environ: std.process.Environ.Map = .init(std.testing.allocator);
+    defer environ.deinit();
+    var session = Session.init(.{}, &.{}, RunTest.targets[0..1], std.testing.allocator, std.testing.allocator, std.testing.io, "/workspace", "/cache", &environ);
+    defer session.deinit();
+    for ([_]bool{ false, true }) |finishing| {
+        const stop = "kill -STOP $$; exit 0";
+        var fixture = try RunTest.startHost(&session, if (finishing) RunTest.done ++ stop else stop);
+        defer fixture.deinit();
+        const runner = &session.runner;
+        try RunTest.observe(runner, .stopped, @intFromEnum(std.posix.SIG.STOP));
+        if (finishing) _ = pumpEngineAt(&session, std.posix.POLL.IN, runner.deadline_ns - engine_mod.Runner.idle_ns);
+        const end = runner.deadline_ns;
+        _ = pumpEngineAt(&session, 0, end - 1);
+        try std.testing.expect(session.engine.progress.isRunning());
+        _ = pumpEngineAt(&session, 0, end);
+        try std.testing.expectEqual(engine_mod.State.failed, session.engine.progress.state());
+        try std.testing.expect(!runner.isRunning());
+    }
+}
+
+test "host dashboard retires both pipes before exit and stays cancellable" {
+    if (@import("builtin").os.tag != .macos) return error.SkipZigTest;
+    var environ: std.process.Environ.Map = .init(std.testing.allocator);
+    defer environ.deinit();
+    var session = Session.init(.{}, &.{}, RunTest.targets[0..1], std.testing.allocator, std.testing.allocator, std.testing.io, "/workspace", "/cache", &environ);
+    defer session.deinit();
+    const Action = enum { resume_child, cancel, timeout };
+    for (std.enums.values(Action)) |action| {
+        var fixture = try RunTest.startHost(&session, RunTest.done ++
+            "printf '%02048d' 0 >&2; exec 1>&- 2>&-; kill -STOP $$; exit 0");
+        defer fixture.deinit();
+        const pid = session.runner.child.?.id.?;
+        try RunTest.observe(&session.runner, .stopped, @intFromEnum(std.posix.SIG.STOP));
+        for (0..8) |_| {
+            if (session.runner.stdout_fd == null and session.runner.stderr_fd == null) break;
+            try RunTest.tick(&session);
+        }
+        try std.testing.expect(session.runner.stdout_fd == null and session.runner.stderr_fd == null);
+        try std.testing.expectEqual(1024, session.runner.stderr_len);
+        try std.testing.expectEqual(engine_mod.State.running, session.engine.progress.state());
+        try std.testing.expectEqual(0, session.engine.tok_s);
+        try std.testing.expect(!session.engine.progress.have_report);
+        switch (action) {
+            .resume_child => try std.posix.kill(pid, .CONT),
+            .cancel => session.abandonRun(),
+            .timeout => session.runner.deadline_ns = 0,
+        }
+        try RunTest.finish(&session, if (action == .resume_child) .complete else .failed);
+        var status: c_int = undefined;
+        try std.testing.expectEqual(std.posix.E.CHILD, std.posix.errno(std.c.waitpid(pid, &status, std.posix.W.NOHANG)));
+    }
+}
+
+test "host dashboard drains a noisy engine while servicing a peer" {
+    var environ: std.process.Environ.Map = .init(std.testing.allocator);
+    defer environ.deinit();
+    var peers = [_]Peer{.{ .label = "phone", .endpoint = "tcp:8001" }};
+    const phone = try RunTest.connectPhone(&peers[0]);
+    defer net.close(phone);
+    var session = Session.init(.{}, &peers, &RunTest.targets, std.testing.allocator, std.testing.allocator, std.testing.io, "/workspace", "/cache", &environ);
+    defer session.deinit();
+    // Two MiB exceeds pipe capacity. Only a reader that keeps draining
+    // past the prefix lets the child reach the terminal report.
+    var fixture = try RunTest.startHost(&session,
+        \\printf 'first line\n' >&2
+        \\i=0
+        \\while [ "$i" -lt 256 ]; do printf '%08192d' 0 >&2 || exit 9; i=$((i+1)); done
+        \\
+    ++ RunTest.done ++ "exit 0");
+    defer fixture.deinit();
+    var stderr = [_]std.posix.pollfd{pollIn(session.runner.stderr_fd.?)};
+    try std.testing.expectEqual(1, try std.posix.poll(&stderr, 3000));
+    try RunTest.tick(&session);
+    try std.testing.expect(session.runner.stderr_len > 0);
+    try std.testing.expect(session.runner.pollExit() == null);
+    const bytes = std.mem.asBytes(&RunTest.final_report);
+    try std.testing.expectEqual(bytes.len, try net.write(phone, bytes));
+    var peer = [_]std.posix.pollfd{pollIn(peers[0].sock_opt.?)};
+    try std.testing.expectEqual(1, try std.posix.poll(&peer, 1000));
+    try std.testing.expect(pumpPeer(&peers[0], peer[0].revents));
+    try std.testing.expectEqual(engine_mod.State.complete, peers[0].engine_progress.state());
+    try std.testing.expect(session.engine.progress.isRunning());
+    try RunTest.finish(&session, .complete);
+    try std.testing.expectEqualStrings("first line\n" ++ "0" ** 1013, session.runner.stderrText());
+}
+
+test "host dashboard rejects signals, missing or invalid measurements and broken tails" {
+    var environ: std.process.Environ.Map = .init(std.testing.allocator);
+    defer environ.deinit();
+    var session = Session.init(.{}, &.{}, RunTest.targets[0..1], std.testing.allocator, std.testing.allocator, std.testing.io, "/workspace", "/cache", &environ);
+    defer session.deinit();
+    const done = RunTest.done;
+    const empty = comptime blk: {
+        var report = RunTest.final_report;
+        report.token_index = 0;
+        break :blk RunTest.emit(report);
+    };
+    const infinite = comptime blk: {
+        var report = RunTest.final_report;
+        report.decode_tok_s = std.math.inf(f32);
+        break :blk RunTest.emit(report);
+    };
+    for ([_][]const u8{
+        done ++ "kill -KILL $$",
+        "exit 0",
+        empty ++ "exit 0",
+        infinite ++ "exit 0",
+        done ++ "printf 'Rzzz123456789'; exit 0",
+        done ++ "printf 'junk'; exit 0",
+        done ++ done ++ "exit 0",
+    }) |body| {
+        var fixture = try RunTest.startHost(&session, body);
+        defer fixture.deinit();
+        try RunTest.finish(&session, .failed);
+    }
+}
 
 test "run selection starts the local process immediately after the model is applied" {
     var environ: std.process.Environ.Map = .init(std.testing.allocator);
