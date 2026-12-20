@@ -373,6 +373,7 @@ pub fn main(init: std.process.Init) !void {
         // stack trace would bury that, and a scripted capture wants a
         // non-zero exit it can test.
         error.ModelNotFound,
+        error.ModelAmbiguous,
         error.ModelScanFailed,
         error.ModelSyncFailed,
         error.ModelSelectFailed,
@@ -1619,17 +1620,30 @@ const Session = struct {
         };
         // A path first, resolved on both sides, so an ordinary relative
         // path works and a symlink and its target are one answer.
-        const model = model_catalog.matchPath(self.allocator, self.io, models, wanted) orelse
-            model_catalog.match(models, wanted) orelse
-            {
+        const model = switch (model_catalog.select(self.allocator, self.io, std.Io.Dir.cwd(), models, wanted)) {
+            .found => |found| found,
+            .ambiguous => {
+                self.ui.flashFmt("'{s}' matches more than one model", .{wanted});
+                try tty.diagLine("zzzbench: --model '{s}' matches more than one model:\n", .{wanted});
+                // Streamed rather than through diagLine's fixed buffer, so
+                // a path of any length is listed whole and the refusal
+                // keeps its exit status.
+                var stderr_buf: [1024]u8 = undefined;
+                var stderr = std.Io.File.stderr().writerStreaming(self.io, &stderr_buf);
+                model_catalog.writeCandidates(&stderr.interface, models, wanted) catch {};
+                stderr.interface.flush() catch {};
+                return error.ModelAmbiguous;
+            },
+            .none => {
                 self.ui.flashFmt("no model matches '{s}'", .{wanted});
                 try tty.diagLine(
-                    "zzzbench: --model '{s}' matched no model, or matched more than one.\n" ++
-                        "  `zzzbench models` lists them; pass a full path to disambiguate.\n",
+                    "zzzbench: --model '{s}' matched no model.\n" ++
+                        "  `zzzbench models` lists them.\n",
                     .{wanted},
                 );
                 return error.ModelNotFound;
-            };
+            },
+        };
         try self.applyModel(plan, model, &painter);
     }
 
