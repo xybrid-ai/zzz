@@ -1625,10 +1625,13 @@ const Session = struct {
             .ambiguous => {
                 self.ui.flashFmt("'{s}' matches more than one model", .{wanted});
                 try tty.diagLine("zzzbench: --model '{s}' matches more than one model:\n", .{wanted});
-                for (models) |candidate| {
-                    if (model_catalog.answersTo(candidate, wanted)) try tty.diagLine("  {s}\n", .{candidate.path});
-                }
-                try tty.diagLine("  Pass one of these paths, or its file name, to choose it.\n", .{});
+                // Streamed rather than through diagLine's fixed buffer, so
+                // a path of any length is listed whole and the refusal
+                // keeps its exit status.
+                var stderr_buf: [1024]u8 = undefined;
+                var stderr = std.Io.File.stderr().writerStreaming(self.io, &stderr_buf);
+                model_catalog.writeCandidates(&stderr.interface, models, wanted) catch {};
+                stderr.interface.flush() catch {};
                 return error.ModelAmbiguous;
             },
             .none => {

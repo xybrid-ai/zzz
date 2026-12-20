@@ -5,6 +5,7 @@
 const std = @import("std");
 const gguf_api = @import("gguf_metadata");
 const proto = @import("proto");
+const tui = @import("tuiz");
 
 const config_file = @import("config_file.zig");
 
@@ -230,9 +231,23 @@ pub fn match(models: []const Model, wanted: []const u8) Match {
     return if (prefixed) |index| .{ .found = models[index] } else .none;
 }
 
-/// Whether `model` is one of the candidates `match` weighs for `wanted`,
-/// for listing them when the choice is ambiguous.
-pub fn answersTo(model: Model, wanted: []const u8) bool {
+/// List the models an ambiguous `wanted` could mean, and how to pick one.
+///
+/// Paths come from the filesystem and go to a terminal, so they are
+/// filtered like any text the bench did not write. They are written
+/// whole: a long path is still one the operator can copy.
+pub fn writeCandidates(writer: *std.Io.Writer, models: []const Model, wanted: []const u8) !void {
+    for (models) |model| {
+        if (!answersTo(model, wanted)) continue;
+        try writer.writeAll("  ");
+        try tui.sanitize.write(writer, model.path);
+        try writer.writeByte('\n');
+    }
+    try writer.writeAll("  Pass a listed path or a unique file name to choose one.\n");
+}
+
+/// Whether `model` is one of the candidates `match` weighs for `wanted`.
+fn answersTo(model: Model, wanted: []const u8) bool {
     return exactName(model, wanted) or prefixName(model, wanted);
 }
 
@@ -456,6 +471,43 @@ test "a file named in full is chosen, unless it shares that name" {
     try expectAmbiguous(&copies, "Demo-1B-Q4_0");
     try expectAmbiguous(&copies, "Demo-1B");
     try expectFound(&copies, "/b/Demo-1B-Q4_0.gguf", "/b/Demo-1B-Q4_0.gguf");
+}
+
+test "candidates are listed whole and filtered, however long their paths" {
+    const gpa = std.testing.allocator;
+    // Longer than any fixed diagnostic buffer, with multibyte text at
+    // both ends and a filename that carries an escape and a newline.
+    var long: std.ArrayListUnmanaged(u8) = .empty;
+    defer long.deinit(gpa);
+    try long.appendSlice(gpa, "/m\u{00e9}");
+    for (0..40) |_| try long.appendSlice(gpa, "/directory-\u{5b57}-0123456789-abcdefghijklmnopqrstuvwxyz");
+    try long.appendSlice(gpa, "/Demo-1B-Q4_0-\u{00e9}.gguf");
+    try std.testing.expect(long.items.len > 2048);
+    const hostile = "/m/Demo-1B-Q4_0-\x1b[2J\nred.gguf";
+    const models = [_]Model{
+        testModel("/m/Demo-1B-Q4_0.gguf"),
+        testModel(long.items),
+        testModel(hostile),
+        testModel("/m/Other-1B-Q8_0.gguf"),
+    };
+    try expectAmbiguous(&models, "Demo-1B");
+
+    var out: std.Io.Writer.Allocating = .init(gpa);
+    defer out.deinit();
+    try writeCandidates(&out.writer, &models, "Demo-1B");
+    const text = out.written();
+    try std.testing.expect(std.unicode.utf8ValidateSlice(text));
+    try std.testing.expect(std.mem.indexOfScalar(u8, text, 0x1b) == null);
+
+    var lines = std.mem.splitScalar(u8, text, '\n');
+    try std.testing.expectEqualStrings("  /m/Demo-1B-Q4_0.gguf", lines.next().?);
+    const listed = lines.next().?;
+    try std.testing.expectEqualStrings("  ", listed[0..2]);
+    try std.testing.expectEqualStrings(long.items, listed[2..]);
+    try std.testing.expectEqualStrings("  /m/Demo-1B-Q4_0-?[2J?red.gguf", lines.next().?);
+    try std.testing.expectEqualStrings("  Pass a listed path or a unique file name to choose one.", lines.next().?);
+    try std.testing.expectEqualStrings("", lines.next().?);
+    try std.testing.expect(lines.next() == null);
 }
 
 test "a lone model and unrelated names still resolve by short name" {
