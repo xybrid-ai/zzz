@@ -5,6 +5,10 @@ under `tools/zzzbench/`. Shared public interfaces and utilities live in `shared/
 The engine and probe are supplied binaries with separate distribution terms.
 Do not add engine/probe source imports or compilation to this build.
 
+Use [Xybrid Zig](.agents/skills/xybrid-zig/SKILL.md) when writing or reviewing
+Zig. Follow this file, nested agent instructions and the [local coding
+conventions](CONTRIBUTING.md#code-style) where they differ.
+
 Use the Zig version pinned in `.zigversion` (0.16.0) and the native Zig build
 system. The package is named `zzz`; the current public executable is `zzzbench`.
 The terminal toolkit is the pinned `tuiz` dependency.
