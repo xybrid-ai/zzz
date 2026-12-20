@@ -182,10 +182,13 @@ zig build zzzbench -Doptimize=ReleaseFast -- --model example-model --threads 4 \
   --n-prompt-tokens 256 --n-generate-tokens 64
 ```
 
-`--model` accepts a catalogue name or a path to a catalogued GGUF file. Configure
-its directory above if it is not in the Hugging Face cache. Device discovery
-still runs when you supply model or workload options. Press **`r`** to start;
-**`m`** changes the model and **`p`** edits parameters in the dashboard.
+`--model` accepts a catalogue name, a catalogued file name with or without
+`.gguf`, or a path to a catalogued GGUF file. A name or prefix that fits more
+than one model is refused, with the candidates listed; pass a file name or path
+instead. Configure its directory above if it is not in the Hugging Face cache.
+Device discovery still runs when you supply model or workload options. Press
+**`r`** to start; **`m`** changes the model and **`p`** edits parameters in the
+dashboard.
 
 To generate text instead of using the synthetic benchmark token sequence:
 

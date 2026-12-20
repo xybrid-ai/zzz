@@ -191,44 +191,114 @@ pub fn parseModelDirs(arena: std.mem.Allocator, text: []const u8, home: ?[]const
     return paths;
 }
 
-/// Pick the model `wanted` names: an exact path, else an exact
-/// display name, else a unique case-insensitive prefix.
+pub const Match = union(enum) {
+    found: Model,
+    /// More than one model answers to the name.
+    ambiguous,
+    none,
+};
+
+/// Pick the model `wanted` names, ignoring case: an exact path, else
+/// the one model whose file name (with or without `.gguf`) or display
+/// name it is, else the one model it is a prefix of.
 ///
 /// Ambiguity is a miss, not a guess. `--model Example` with two
 /// Example builds in the cache must not silently bench whichever
 /// sorted first — a capture that picked the wrong model looks exactly
 /// like one that picked the right one.
-pub fn match(models: []const Model, wanted: []const u8) ?Model {
+pub fn match(models: []const Model, wanted: []const u8) Match {
     for (models) |model| {
-        if (std.mem.eql(u8, model.path, wanted)) return model;
+        if (std.mem.eql(u8, model.path, wanted)) return .{ .found = model };
     }
-    // Different quantizations can share a derived name. Require an exact
-    // path when more than one file has that display name.
-    if (unique(models, wanted, exactName)) |model| return model;
-    return unique(models, wanted, prefixName);
+    // Different quantizations can share a derived name, so an exact
+    // name must belong to exactly one file.
+    const exact = unique(models, wanted, exactName) catch return .ambiguous;
+    if (exact) |index| {
+        const model = models[index];
+        if (namesFile(model, wanted)) return .{ .found = model };
+        // A display name derivation shortened can stand for other files
+        // too. `Demo-1B-Q4_0` shows as `Demo-1B` but `Demo-1B-Q4_0-blue`
+        // keeps its tag, so only one file has the exact name `Demo-1B`
+        // while every one of them answers to it.
+        for (models, 0..) |other, i| {
+            if (i == index) continue;
+            if (continues(other.name, wanted) or continues(fileStem(other.path), wanted)) return .ambiguous;
+        }
+        return .{ .found = model };
+    }
+    const prefixed = unique(models, wanted, prefixName) catch return .ambiguous;
+    return if (prefixed) |index| .{ .found = models[index] } else .none;
+}
+
+/// Whether `model` is one of the candidates `match` weighs for `wanted`,
+/// for listing them when the choice is ambiguous.
+pub fn answersTo(model: Model, wanted: []const u8) bool {
+    return exactName(model, wanted) or prefixName(model, wanted);
 }
 
 fn unique(
     models: []const Model,
     wanted: []const u8,
     pred: fn (Model, []const u8) bool,
-) ?Model {
-    var found: ?Model = null;
-    for (models) |model| {
+) error{Ambiguous}!?usize {
+    var found: ?usize = null;
+    for (models, 0..) |model, index| {
         if (!pred(model, wanted)) continue;
-        if (found != null) return null;
-        found = model;
+        if (found != null) return error.Ambiguous;
+        found = index;
     }
     return found;
 }
 
 fn exactName(model: Model, wanted: []const u8) bool {
-    return std.ascii.eqlIgnoreCase(model.name, wanted);
+    return std.ascii.eqlIgnoreCase(model.name, wanted) or namesFile(model, wanted);
+}
+
+/// The file's name in full, so nothing derivation dropped is missing.
+fn namesFile(model: Model, wanted: []const u8) bool {
+    return std.ascii.eqlIgnoreCase(std.fs.path.basename(model.path), wanted) or
+        std.ascii.eqlIgnoreCase(fileStem(model.path), wanted);
 }
 
 fn prefixName(model: Model, wanted: []const u8) bool {
-    if (model.name.len < wanted.len) return false;
-    return std.ascii.eqlIgnoreCase(model.name[0..wanted.len], wanted);
+    return startsWithIgnoreCase(model.name, wanted) or startsWithIgnoreCase(fileStem(model.path), wanted);
+}
+
+/// `text` goes on past `wanted` at a word boundary. A letter or digit
+/// would extend the last word instead: `Demo-10B` does not continue
+/// `Demo-1`.
+fn continues(text: []const u8, wanted: []const u8) bool {
+    return text.len > wanted.len and startsWithIgnoreCase(text, wanted) and
+        !std.ascii.isAlphanumeric(text[wanted.len]);
+}
+
+fn startsWithIgnoreCase(text: []const u8, prefix: []const u8) bool {
+    return text.len >= prefix.len and std.ascii.eqlIgnoreCase(text[0..prefix.len], prefix);
+}
+
+/// The file name without its `.gguf` extension.
+fn fileStem(path: []const u8) []const u8 {
+    const name = std.fs.path.basename(path);
+    return if (endsWithGguf(name)) name[0 .. name.len - ".gguf".len] else name;
+}
+
+/// Pick the model `wanted` selects: a path to a catalogued file, with
+/// relative paths read from `dir`, else a name (`match`).
+///
+/// A GGUF path to a file outside the catalogue selects nothing. Read as
+/// a file name, it would pick a catalogued file that only shares it.
+pub fn select(
+    gpa: std.mem.Allocator,
+    io: std.Io,
+    dir: std.Io.Dir,
+    models: []const Model,
+    wanted: []const u8,
+) Match {
+    if (matchPath(gpa, io, dir, models, wanted)) |model| return .{ .found = model };
+    if (endsWithGguf(wanted)) {
+        if (dir.access(io, wanted, .{})) |_| return .none else |_| {}
+    }
+    return match(models, wanted);
 }
 
 /// Find the catalogued model that *is* the file `wanted` points at.
@@ -238,16 +308,57 @@ fn prefixName(model: Model, wanted: []const u8) bool {
 /// perfectly ordinary `--model models/foo.gguf` would miss.
 /// Both sides are resolved, which also makes a symlink and its target
 /// the same answer. Null when `wanted` is not a path to a catalogued
-/// file — the caller then tries it as a name.
-pub fn matchPath(gpa: std.mem.Allocator, io: std.Io, models: []const Model, wanted: []const u8) ?Model {
-    const target = std.Io.Dir.cwd().realPathFileAlloc(io, wanted, gpa) catch return null;
+/// file.
+fn matchPath(gpa: std.mem.Allocator, io: std.Io, dir: std.Io.Dir, models: []const Model, wanted: []const u8) ?Model {
+    const target = dir.realPathFileAlloc(io, wanted, gpa) catch return null;
     defer gpa.free(target);
     for (models) |model| {
-        const candidate = std.Io.Dir.cwd().realPathFileAlloc(io, model.path, gpa) catch continue;
+        const candidate = dir.realPathFileAlloc(io, model.path, gpa) catch continue;
         defer gpa.free(candidate);
         if (std.mem.eql(u8, candidate, target)) return model;
     }
     return null;
+}
+
+/// A catalogue entry named as `scan` names it, from the path alone.
+fn testModel(path: []const u8) Model {
+    return .{
+        .path = path,
+        .name = proto.deriveModelName(path),
+        .quant = proto.quantFromPath(path) orelse "F16",
+        .architecture = "llama",
+        .parameter_count = 1,
+        .size_bytes = 1,
+        .source = .workspace,
+    };
+}
+
+fn expectFound(models: []const Model, wanted: []const u8, path: []const u8) !void {
+    try expectPicked(match(models, wanted), wanted, path);
+}
+
+fn expectPicked(result: Match, wanted: []const u8, path: []const u8) !void {
+    switch (result) {
+        .found => |model| try std.testing.expectEqualStrings(path, model.path),
+        else => |other| {
+            std.debug.print("'{s}' gave {t}, expected {s}\n", .{ wanted, other, path });
+            return error.TestUnexpectedResult;
+        },
+    }
+}
+
+fn expectAmbiguous(models: []const Model, wanted: []const u8) !void {
+    switch (match(models, wanted)) {
+        .ambiguous => {},
+        .found => |model| {
+            std.debug.print("'{s}' picked {s}, expected a refusal\n", .{ wanted, model.path });
+            return error.TestUnexpectedResult;
+        },
+        .none => {
+            std.debug.print("'{s}' matched nothing, expected a refusal\n", .{wanted});
+            return error.TestUnexpectedResult;
+        },
+    }
 }
 
 test "an ambiguous --model is a miss rather than a guess" {
@@ -257,28 +368,143 @@ test "an ambiguous --model is a miss rather than a guess" {
         .{ .path = "/m/c.gguf", .name = "Sample-8B", .quant = "Q4_0", .architecture = "qwen3", .parameter_count = 1, .size_bytes = 1, .source = .huggingface },
     };
     // Exact path wins outright.
-    try std.testing.expectEqualStrings("Sample-8B", match(&models, "/m/c.gguf").?.name);
+    try expectFound(&models, "/m/c.gguf", "/m/c.gguf");
     // Exact name, any case.
-    try std.testing.expectEqualStrings("Sample-8B", match(&models, "sample-8b").?.name);
+    try expectFound(&models, "sample-8b", "/m/c.gguf");
     // A unique prefix resolves.
-    try std.testing.expectEqualStrings("Sample-8B", match(&models, "Samp").?.name);
+    try expectFound(&models, "Samp", "/m/c.gguf");
     // A prefix matching two builds picks neither.
-    try std.testing.expectEqual(@as(?Model, null), match(&models, "Example"));
-    try std.testing.expectEqual(@as(?Model, null), match(&models, "nothing"));
+    try expectAmbiguous(&models, "Example");
+    try std.testing.expect(match(&models, "nothing") == .none);
 }
 
 test "two builds sharing a derived name are ambiguous, not first-wins" {
     // These synthetic quantizations both present as `Sample-0.6B`.
     const models = [_]Model{
-        .{ .path = "/m/Sample-0.6B-Q4_0.gguf", .name = "Sample-0.6B", .quant = "Q4_0", .architecture = "qwen3", .parameter_count = 1, .size_bytes = 1, .source = .workspace },
-        .{ .path = "/m/Sample-0.6B-Q8_0.gguf", .name = "Sample-0.6B", .quant = "Q8_0", .architecture = "qwen3", .parameter_count = 1, .size_bytes = 1, .source = .workspace },
+        testModel("/m/Sample-0.6B-Q4_0.gguf"),
+        testModel("/m/Sample-0.6B-Q8_0.gguf"),
     };
-    try std.testing.expectEqual(@as(?Model, null), match(&models, "Sample-0.6B"));
-    // The path is how you say which one you meant.
-    try std.testing.expectEqualStrings(
-        "/m/Sample-0.6B-Q8_0.gguf",
-        match(&models, "/m/Sample-0.6B-Q8_0.gguf").?.path,
-    );
+    try expectAmbiguous(&models, "Sample-0.6B");
+    // The path or the file name is how you say which one you meant.
+    try expectFound(&models, "/m/Sample-0.6B-Q8_0.gguf", "/m/Sample-0.6B-Q8_0.gguf");
+    try expectFound(&models, "Sample-0.6B-Q8_0", "/m/Sample-0.6B-Q8_0.gguf");
+    try expectFound(&models, "Sample-0.6B-Q4_0.gguf", "/m/Sample-0.6B-Q4_0.gguf");
+}
+
+test "a short name its variants share is refused in every catalogue order" {
+    // Derivation strips the trailing tag from the plain file only, so
+    // the plain file alone has the exact display name `Demo-1B`.
+    const plain = "/m/Demo-1B-Q4_0.gguf";
+    const blue = "/m/Demo-1B-Q4_0-blue.gguf";
+    const green = "/m/Demo-1B-Q4_0-green.gguf";
+    try std.testing.expectEqualStrings("Demo-1B", proto.deriveModelName(plain));
+    try std.testing.expectEqualStrings("Demo-1B-Q4_0-blue", proto.deriveModelName(blue));
+
+    const paths = [_][]const u8{ plain, blue, green };
+    const orders = [_][3]usize{ .{ 0, 1, 2 }, .{ 0, 2, 1 }, .{ 1, 0, 2 }, .{ 1, 2, 0 }, .{ 2, 0, 1 }, .{ 2, 1, 0 } };
+    for (orders) |order| {
+        var models: [3]Model = undefined;
+        for (order, 0..) |path_index, i| models[i] = testModel(paths[path_index]);
+
+        for ([_][]const u8{ "Demo-1B", "demo-1b", "DEMO-1B", "Demo", "Demo-1B-Q4", "Demo-1B-Q4_0-" }) |wanted| {
+            try expectAmbiguous(&models, wanted);
+        }
+        // Each file, the plain one included, by its name in full.
+        try expectFound(&models, "Demo-1B-Q4_0", plain);
+        try expectFound(&models, "Demo-1B-Q4_0.gguf", plain);
+        try expectFound(&models, "demo-1b-q4_0.GGUF", plain);
+        try expectFound(&models, "Demo-1B-Q4_0-blue", blue);
+        try expectFound(&models, "Demo-1B-Q4_0-green.gguf", green);
+        try expectFound(&models, "demo-1b-q4_0-GREEN", green);
+        try expectFound(&models, "Demo-1B-Q4_0-b", blue);
+        for (paths) |path| try expectFound(&models, path, path);
+
+        // Every candidate is listed for the operator to choose from.
+        for (models) |model| try std.testing.expect(answersTo(model, "Demo-1B"));
+    }
+
+    // One variant is enough, and it need not share the quantization.
+    for ([_][]const u8{ blue, "/m/Demo-1B-Q8_0-blue.gguf" }) |variant| {
+        const pair = [_]Model{ testModel(plain), testModel(variant) };
+        const swapped = [_]Model{ pair[1], pair[0] };
+        try expectAmbiguous(&pair, "Demo-1B");
+        try expectAmbiguous(&swapped, "Demo-1B");
+        try expectFound(&pair, "Demo-1B-Q4_0", plain);
+        try expectFound(&swapped, "Demo-1B-Q4_0", plain);
+    }
+    const pair = [_]Model{ testModel(plain), testModel(blue) };
+    try expectAmbiguous(&pair, "Demo-1B-Q4");
+}
+
+test "a file named in full is chosen, unless it shares that name" {
+    // `Demo-1B` is the whole of one file's name and the display name of
+    // the other, so it still picks neither.
+    const models = [_]Model{ testModel("/m/Demo-1B.gguf"), testModel("/m/Demo-1B-Q4_0.gguf") };
+    try expectAmbiguous(&models, "Demo-1B");
+    try expectFound(&models, "Demo-1B.gguf", "/m/Demo-1B.gguf");
+    try expectFound(&models, "Demo-1B-Q4_0", "/m/Demo-1B-Q4_0.gguf");
+
+    // A name that no derivation shortened stays a full name beside
+    // longer files that continue it.
+    const longer = [_]Model{ testModel("/m/Demo-1B.gguf"), testModel("/m/Demo-1B-blue.gguf") };
+    try expectFound(&longer, "Demo-1B", "/m/Demo-1B.gguf");
+    try expectFound(&longer, "Demo-1B-blue", "/m/Demo-1B-blue.gguf");
+
+    // The same file name in two directories takes a path.
+    const copies = [_]Model{ testModel("/a/Demo-1B-Q4_0.gguf"), testModel("/b/Demo-1B-Q4_0.gguf") };
+    try expectAmbiguous(&copies, "Demo-1B-Q4_0.gguf");
+    try expectAmbiguous(&copies, "Demo-1B-Q4_0");
+    try expectAmbiguous(&copies, "Demo-1B");
+    try expectFound(&copies, "/b/Demo-1B-Q4_0.gguf", "/b/Demo-1B-Q4_0.gguf");
+}
+
+test "a lone model and unrelated names still resolve by short name" {
+    const lone = [_]Model{testModel("/m/Demo-1B-Q4_0.gguf")};
+    try expectFound(&lone, "Demo-1B", "/m/Demo-1B-Q4_0.gguf");
+    try expectFound(&lone, "demo", "/m/Demo-1B-Q4_0.gguf");
+    const lone_variant = [_]Model{testModel("/m/Demo-1B-Q4_0-blue.gguf")};
+    try expectFound(&lone_variant, "Demo-1B", "/m/Demo-1B-Q4_0-blue.gguf");
+
+    // `Demo-10B` does not continue `Demo-1B`, nor `Demo-1`.
+    const sizes = [_]Model{
+        testModel("/m/Demo-1B-Q4_0.gguf"),
+        testModel("/m/Demo-10B-Q4_0.gguf"),
+        testModel("/m/Other-1B-Q8_0.gguf"),
+    };
+    try expectFound(&sizes, "Demo-1B", "/m/Demo-1B-Q4_0.gguf");
+    try expectFound(&sizes, "demo-10b", "/m/Demo-10B-Q4_0.gguf");
+    try expectFound(&sizes, "Other-1B", "/m/Other-1B-Q8_0.gguf");
+    try expectAmbiguous(&sizes, "Demo-1");
+    try std.testing.expect(!answersTo(sizes[2], "Demo-1B"));
+    const short = [_]Model{ testModel("/m/Demo-1-Q4_0.gguf"), testModel("/m/Demo-10B-Q4_0.gguf") };
+    try expectFound(&short, "Demo-1", "/m/Demo-1-Q4_0.gguf");
+}
+
+test "a path selects its file; a GGUF path outside the catalogue selects nothing" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "catalogue");
+    try tmp.dir.writeFile(io, .{ .sub_path = "catalogue/Demo-1B-Q4_0.gguf", .data = "" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "catalogue/Demo-1B-Q4_0-blue.gguf", .data = "" });
+    try tmp.dir.symLink(io, "catalogue/Demo-1B-Q4_0-blue.gguf", "link.gguf", .{});
+    const plain = try tmp.dir.realPathFileAlloc(io, "catalogue/Demo-1B-Q4_0.gguf", gpa);
+    defer gpa.free(plain);
+    const blue = try tmp.dir.realPathFileAlloc(io, "catalogue/Demo-1B-Q4_0-blue.gguf", gpa);
+    defer gpa.free(blue);
+    const models = [_]Model{ testModel(plain), testModel(blue) };
+
+    // Relative paths and symlinks resolve to the catalogued file.
+    try expectPicked(select(gpa, io, tmp.dir, &models, "catalogue/Demo-1B-Q4_0.gguf"), "relative", plain);
+    try expectPicked(select(gpa, io, tmp.dir, &models, "link.gguf"), "symlink", blue);
+    try std.testing.expect(select(gpa, io, tmp.dir, &models, "Demo-1B") == .ambiguous);
+    try expectPicked(select(gpa, io, tmp.dir, &models, "Demo-1B-Q4_0.gguf"), "file name", plain);
+
+    // A copy outside the catalogue is the file this path names.
+    try tmp.dir.writeFile(io, .{ .sub_path = "Demo-1B-Q4_0.gguf", .data = "" });
+    try std.testing.expect(select(gpa, io, tmp.dir, &models, "Demo-1B-Q4_0.gguf") == .none);
+    try expectPicked(select(gpa, io, tmp.dir, &models, "Demo-1B-Q4_0"), "stem", plain);
 }
 
 pub fn writeTable(writer: *std.Io.Writer, models: []const Model) !void {
