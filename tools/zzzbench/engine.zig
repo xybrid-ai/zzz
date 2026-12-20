@@ -196,6 +196,11 @@ pub const Runner = struct {
     /// control through the Io interface).
     io: std.Io,
     child: ?std.process.Child = null,
+    // The run owns its pipes even after waitpid reaps the child. Buffered
+    // stdout can still contain the final report (or a broken frame).
+    term: ?std.process.Child.Term = null,
+    terminal: ?proto.EngineReport = null,
+    deadline_ns: i128 = 0,
     stdout_fd: ?std.posix.fd_t = null,
     stderr_fd: ?std.posix.fd_t = null,
     /// Bytes accumulate over a single run; cleared on each start().
@@ -243,35 +248,59 @@ pub const Runner = struct {
         });
 
         self.child = c;
+        self.term = null;
+        self.terminal = null;
+        self.deadline_ns = @import("time_compat").nanoTimestamp() + idle_ns;
         self.stdout_fd = if (c.stdout) |f| f.handle else null;
         self.stderr_fd = if (c.stderr) |f| f.handle else null;
         self.stderr_len = 0;
     }
 
-    /// Read whatever is waiting on the engine's stderr into the
-    /// capture buffer, and nothing more.
-    ///
-    /// The poll is what makes that true, and it is not optional. This
-    /// used to document a precondition — "only call when poll() has
-    /// signalled POLL.IN" — that `stop()` then ignored, draining
-    /// unconditionally on its way to killing the child. An engine
-    /// that had written nothing to stderr yet left the read blocking
-    /// on a pipe whose only writer was the process being stopped, so
-    /// pressing `r` to end a host-local run froze the whole TUI:
-    /// no redraws, no keys, not even `q`. Enforcing the condition
-    /// here rather than asking every caller to remember it.
+    // Allow long runs as long as reports keep arriving. Once the engine
+    // reports done or exits, bound the wait for the other end of the run.
+    pub const idle_ns = 300 * std.time.ns_per_s;
+    pub const finish_ns = 5 * std.time.ns_per_s;
+
+    /// Child.wait closes the pipes, so reap separately and leave them
+    /// available to the dashboard. Only stop() can wait on a live pid.
+    pub fn pollExit(self: *Runner) ?std.process.Child.Term {
+        const child = &self.child.?;
+        const pid = child.id orelse return self.term;
+        var status: c_int = undefined;
+        const result = std.c.waitpid(pid, &status, std.posix.W.NOHANG);
+        if (result == 0) return null;
+        if (result == -1 and std.posix.errno(result) == .INTR) return null;
+        child.id = null;
+        self.term = if (result == pid) std.Io.Threaded.statusToTerm(@bitCast(status)) else .{ .unknown = 0 };
+        return self.term;
+    }
+
+    pub fn closeStdout(self: *Runner) void {
+        if (self.child.?.stdout) |file| file.close(self.io);
+        self.child.?.stdout = null;
+        self.stdout_fd = null;
+    }
+
+    fn closeStderr(self: *Runner) void {
+        if (self.child.?.stderr) |file| file.close(self.io);
+        self.child.?.stderr = null;
+        self.stderr_fd = null;
+    }
+
+    /// One read per turn, even for a continuously writable engine. Keep
+    /// only the prefix. stop() also calls this on a potentially quiet pipe.
     pub fn drainStderr(self: *Runner) void {
         const fd = self.stderr_fd orelse return;
-        if (self.stderr_len >= self.stderr_buf.len) return;
-        var pfd = [_]std.posix.pollfd{.{
-            .fd = fd,
-            .events = std.posix.POLL.IN,
-            .revents = 0,
-        }};
-        const ready = std.posix.poll(&pfd, 0) catch return;
-        if (ready == 0 or pfd[0].revents & std.posix.POLL.IN == 0) return;
-        const n = std.posix.read(fd, self.stderr_buf[self.stderr_len..]) catch return;
-        self.stderr_len = @min(self.stderr_buf.len, self.stderr_len + n);
+        const poll = std.posix.POLL;
+        var fds = [_]std.posix.pollfd{.{ .fd = fd, .events = poll.IN, .revents = 0 }};
+        if ((std.posix.poll(&fds, 0) catch return) == 0) return;
+        if (fds[0].revents & (poll.IN | poll.HUP) == 0) return self.closeStderr();
+        var scratch: [16 * 1024]u8 = undefined;
+        const n = std.posix.read(fd, &scratch) catch return self.closeStderr();
+        if (n == 0) return self.closeStderr();
+        const keep = @min(n, self.stderr_buf.len - self.stderr_len);
+        @memcpy(self.stderr_buf[self.stderr_len..][0..keep], scratch[0..keep]);
+        self.stderr_len += keep;
     }
 
     /// Everything captured from the engine's stderr so far. Under
@@ -314,10 +343,15 @@ pub const Runner = struct {
             // One final stderr drain in case the child wrote and
             // exited between poll iterations.
             self.drainStderr();
-            c.kill(self.io);
+            self.closeStdout();
+            self.closeStderr();
+            if (c.id) |pid| {
+                // Child.kill sends TERM then waits indefinitely if ignored.
+                std.posix.kill(pid, .KILL) catch {};
+                _ = c.wait(self.io) catch {};
+            }
             self.child = null;
-            self.stdout_fd = null;
-            self.stderr_fd = null;
+            self.terminal = null;
         }
     }
 };

@@ -794,6 +794,16 @@ fn appendArm(
         "";
 
     try arms.append(arena, .{
+        .profile = if (opts.prompt.len != 0 or opts.kernel != .auto)
+            .unverified
+        else if (std.mem.eql(u8, manifest.source, "builtin:zzz.toml"))
+            .zzz
+        else if (std.mem.eql(u8, manifest.source, "builtin:llamacpp.toml"))
+            .llama_empty
+        else if (std.mem.eql(u8, manifest.source, "builtin:llamacpp-depth.toml"))
+            .llama_depth
+        else
+            .unverified,
         .id = manifest.id,
         .label = manifest.label,
         .parser = manifest.parser,
@@ -963,4 +973,105 @@ pub fn reportEngineRegistryError(err: anyerror, diagnostic: engine_manifest.Diag
     std.debug.print(": {s}", .{diagnostic.message()});
     if (diagnostic.field.len > 0) std.debug.print(" ({s})", .{diagnostic.field});
     std.debug.print("\n", .{});
+}
+
+test "comparison headless output, live view and receipt agree on depth and invalid streams" {
+    const testing = std.testing;
+    const Fixture = struct {
+        const empty =
+            \\{"n_prompt":0,"n_gen":32,"n_depth":0,"n_threads":4,"avg_ts":60}
+        ;
+        const deep =
+            \\{"n_prompt":0,"n_gen":32,"n_depth":128,"n_threads":4,"avg_ts":40}
+        ;
+        const prompt =
+            \\{"n_prompt":128,"n_gen":0,"n_depth":0,"n_threads":4,"avg_ts":64}
+        ;
+        const cached =
+            \\{"n_prompt":128,"n_gen":0,"n_depth":128,"n_threads":4,"avg_ts":80}
+        ;
+        truncate: bool = false,
+
+        fn send(ctx: *anyopaque, inv: comparison.Invocation, sink: exec_client.Sink) anyerror!exec_client.Outcome {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            if (inv.arm == 0) {
+                const done: proto.EngineReport = .{
+                    .phase = 2,
+                    .ts_ns = std.time.ns_per_s,
+                    .token_index = 32,
+                    .tokens_total = 32,
+                    .decode_tok_s = 32,
+                    .prefill_tok_s = 128,
+                };
+                const bytes = std.mem.asBytes(&done);
+                sink.write(sink.context, .stdout, bytes);
+                if (self.truncate) sink.write(sink.context, .stdout, bytes[0..13]);
+            } else {
+                const rows = if (inv.round == 1)
+                    "[" ++ empty ++ "," ++ deep ++ "," ++ prompt ++ "," ++ cached ++ "]"
+                else
+                    "[" ++ deep ++ "," ++ empty ++ "," ++ cached ++ "," ++ prompt ++ "]";
+                sink.write(sink.context, .stdout, rows);
+            }
+            return .{ .kind = .exited, .reason = .none, .exit_code = 0 };
+        }
+    };
+
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+    const ids = &.{ "zzz", "llamacpp", "llamacpp-depth" };
+    var arms: std.ArrayListUnmanaged(comparison.ArmPlan) = .empty;
+    var sources: std.ArrayListUnmanaged([]const u8) = .empty;
+    var env: std.process.Environ.Map = .init(a);
+    var diagnostic: engine_manifest.Diagnostic = .{};
+    const manifests = try engine_registry.loadBuiltins(a, &diagnostic);
+    const policy: comparison.Policy = .{ .n_prompt = 128, .n_generate = 32, .threads = 4, .reps = 2 };
+    inline for (ids) |id| {
+        try appendArm(a, testing.io, &arms, &sources, manifests, id, .android, "fixture", &env, .{
+            .threads = policy.threads,
+            .n_prompt = policy.n_prompt,
+            .n_generate = policy.n_generate,
+        }, "model.gguf");
+    }
+    const plan: comparison.Plan = .{ .run_id = 1, .model_path = "model.gguf", .device = "test", .policy = policy, .arms = arms.items };
+    for ([_]bool{ false, true }) |truncate| {
+        var receipt = try comparison_receipt.Receipt.create(a, testing.io, root, if (truncate) "partial" else "valid", 1, ids);
+        defer receipt.deinit();
+        var live: LiveComparison = .{ .io = testing.io, .receipt = &receipt };
+        live.seed(plan);
+        var fixture: Fixture = .{ .truncate = truncate };
+        const result = try comparison.execute(a, plan, .{ .context = &fixture, .execute = Fixture.send }, live.recorder());
+        live.markDone(result, receipt.root);
+        const view = live.snapshot();
+        try receipt.writeResult(result);
+        try testing.expect(!receipt.failed);
+        var json: std.Io.Writer.Allocating = .init(a);
+        try comparison.writeJson(&json.writer, result);
+        const saved = try std.Io.Dir.cwd().readFileAlloc(testing.io, try std.fs.path.join(a, &.{ receipt.root, "result.json" }), a, .limited(65536));
+        try testing.expectEqualStrings(json.written(), saved);
+        const summary = try std.Io.Dir.cwd().readFileAlloc(testing.io, try std.fs.path.join(a, &.{ receipt.root, "SUMMARY.md" }), a, .limited(65536));
+        var table: std.Io.Writer.Allocating = .init(a);
+        try comparison.writeTable(&table.writer, result);
+        try testing.expectEqual(60, view.arms[1].decode_tps.?);
+        try testing.expectEqual(80, view.arms[2].prefill_tps.?);
+        try testing.expect(view.arms[1].decode_ratio == null and view.arms[2].prefill_ratio == null);
+        for (result.arms[2].repetitions) |rep| try testing.expectEqual(40, rep.sample.decode_tps.?);
+        if (truncate) {
+            try testing.expect(!result.arms[0].complete and view.arms[0].decode_tps == null);
+            try testing.expect(view.arms[0].cells[1] == .failed and view.arms[2].decode_ratio == null);
+            try testing.expect(std.mem.indexOf(u8, saved, "\"complete\": false") != null);
+            try testing.expect(std.mem.indexOf(u8, summary, "no_result") != null);
+            try testing.expect(std.mem.indexOf(u8, table.written(), "1.25x") == null);
+        } else {
+            try testing.expectEqual(0.5, view.arms[1].prefill_ratio.?);
+            try testing.expectEqual(1.25, view.arms[2].decode_ratio.?);
+            try testing.expect(std.mem.indexOf(u8, saved, "\"decode_ratio\": 1.25") != null);
+            try testing.expect(std.mem.indexOf(u8, summary, "1.250×") != null);
+            try testing.expect(std.mem.indexOf(u8, table.written(), "different starting depth") != null);
+        }
+    }
 }

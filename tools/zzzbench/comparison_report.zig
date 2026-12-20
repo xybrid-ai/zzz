@@ -28,8 +28,8 @@ pub fn write(out: *std.Io.Writer, result: comparison.Result) !void {
     var complete: usize = 0;
     for (result.arms) |arm| {
         if (arm.complete) complete += 1;
-        try metricRow(out, arm.label, "Prompt processing", arm.prefill_tps, arm.prefill_ratio, arm.prefill_stats);
-        try metricRow(out, arm.label, "Generation", arm.decode_tps, arm.decode_ratio, arm.decode_stats);
+        try metricRow(out, arm.label, "Prompt processing", arm.prefill_tps, arm.prefill_ratio, arm.prefill_ratio_reason, arm.prefill_stats);
+        try metricRow(out, arm.label, "Generation", arm.decode_tps, arm.decode_ratio, arm.decode_ratio_reason, arm.decode_stats);
     }
     try out.writeAll("\nSpread = (maximum − minimum) / mean × 100, over measured repetitions only. " ++
         "It describes observed variation, not a confidence interval or proof of a speed difference. " ++
@@ -130,13 +130,17 @@ fn frequencyRows(out: *std.Io.Writer, result: comparison.Result) !void {
     try out.writeByte('\n');
 }
 
-fn metricRow(out: *std.Io.Writer, label: []const u8, metric: []const u8, rate: ?f64, ratio: ?f64, stats: ?comparison.measurement_stats.Summary) !void {
+fn metricRow(out: *std.Io.Writer, label: []const u8, metric: []const u8, rate: ?f64, ratio: ?f64, reason: ?[]const u8, stats: ?comparison.measurement_stats.Summary) !void {
     try out.writeAll("| ");
     try markdown(out, label);
     try out.print(" | {s} | ", .{metric});
     if (rate) |value| try out.print("{d:.2}", .{value}) else try out.writeAll("—");
     try out.writeAll(" | ");
-    if (ratio) |value| try out.print("{d:.3}×", .{value}) else try out.writeAll("—");
+    if (ratio) |value| {
+        try out.print("{d:.3}×", .{value});
+    } else if (reason) |why| {
+        try markdown(out, why);
+    } else try out.writeAll("—");
     if (stats) |s| {
         try out.print(" | {d} | {d:.2}–{d:.2} | ", .{ s.count, s.min, s.max });
         if (s.spread_pct) |spread| try out.print("{d:.2}%", .{spread}) else try out.writeAll("unknown");
@@ -167,7 +171,7 @@ fn chart(out: *std.Io.Writer, result: comparison.Result, prompt: bool) !void {
         if (rate) |value| maximum = @max(maximum, value);
     }
     if (maximum <= 0) return;
-    try out.print("{s} (tokens/s; higher is faster):\n\n```text\n", .{if (prompt) "Prompt processing" else "Generation"});
+    try out.print("{s} (raw tokens/s, see ratio column for comparability):\n\n```text\n", .{if (prompt) "Prompt processing" else "Generation"});
     for (result.arms) |arm| {
         const rate = (if (prompt) arm.prefill_tps else arm.decode_tps) orelse continue;
         // Manifest IDs are restricted ASCII; labels can contain Markdown fences.
