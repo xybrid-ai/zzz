@@ -1,23 +1,30 @@
-//! Maps one selected host model onto every dashboard target. Android models
-//! are content-addressed, checksum-verified, and recorded in a host cache;
-//! host runs keep the original path. iOS/manual targets stay unsupported
-//! until their transport can upload files safely.
+//! Maps one selected host model onto every dashboard target. Android and
+//! SSH models are content-addressed, checksum-verified, and recorded in a
+//! host cache; host runs keep the original path. iOS/manual targets stay
+//! unsupported until their transport can upload files safely.
 
 const std = @import("std");
 
 const bootstrap_android = @import("discovery/bootstrap_android.zig");
 const catalog = @import("model_catalog.zig");
 const device_picker = @import("device_picker.zig");
+const ssh_store = @import("ssh_store.zig");
+const ssh_transport = @import("ssh_transport.zig");
 
 /// One entry per device the dashboard can drive, so this array and the
 /// device selection can never disagree about the cap.
 pub const max_targets: usize = device_picker.max_selected;
 
-pub const Kind = enum { android, host, unsupported };
+pub const Kind = enum { android, host, ssh, unsupported };
 
 pub const Target = struct {
     kind: Kind,
+    /// The device: an adb serial, `ssh:HOST`, `localhost`.
     id: []const u8 = "",
+    /// Where an `ssh` target's models go: its `ssh:HOST:DIR` endpoint, set
+    /// when a sync starts. They land in `DIR/models/` on HOST, beside the
+    /// probe that opens them.
+    endpoint: []const u8 = "",
 };
 
 pub const Prepared = struct {
@@ -107,6 +114,7 @@ fn report(reporter: ?Reporter, status: Status) void {
 }
 
 const CacheEntry = struct {
+    /// The adb serial, or `ssh:HOST`.
     serial: []const u8,
     sha256: []const u8,
     remote_path: []const u8,
@@ -145,6 +153,11 @@ pub fn prepare(
                     digest.?,
                     reporter,
                 );
+            },
+            .ssh => blk: {
+                const endpoint = ssh_transport.parse(target.endpoint) catch return error.SshTargetMalformed;
+                if (digest == null) digest = try localSha256(io, model, reporter);
+                break :blk try prepareSsh(gpa, arena, io, cache_root, endpoint, model, digest.?, reporter);
             },
         };
     }
@@ -217,6 +230,125 @@ fn prepareAndroid(
     try writeCache(gpa, io, cache_root, cache_path, cache.items);
     return remote_path;
 }
+
+/// Headroom left free beside a model: the host keeps running, and a
+/// filesystem filled to the last block fails in ways that look like
+/// anything but a full disk.
+const free_space_margin: u64 = 64 * 1024 * 1024;
+
+fn prepareSsh(
+    gpa: std.mem.Allocator,
+    arena: std.mem.Allocator,
+    io: std.Io,
+    cache_root: []const u8,
+    endpoint: ssh_transport.Endpoint,
+    model: catalog.Model,
+    digest: [32]u8,
+    reporter: ?Reporter,
+) ![]const u8 {
+    const host = endpoint.host;
+    // The cache names the machine, not the directory: a remote path is
+    // only unique on its own host.
+    const device = try std.fmt.allocPrint(arena, "{s}{s}", .{ ssh_transport.prefix, host });
+    report(reporter, .{
+        .phase = .checking,
+        .model = model.name,
+        .device = host,
+        .total_bytes = model.size_bytes,
+    });
+    const hex = std.fmt.bytesToHex(digest, .lower);
+    const name = safeBasename(std.fs.path.basename(model.path));
+    // Content address in the directory, as on Android: the probe names
+    // the model in Hello from its basename.
+    const slot = try ssh_store.modelSlot(gpa, arena, io, host, endpoint.dir, hex[0..12], name);
+
+    const cache_path = try cachePath(gpa, cache_root);
+    defer gpa.free(cache_path);
+    var cache = try loadCache(gpa, io, cache_path);
+    defer {
+        for (cache.items) |entry| deinitEntry(gpa, entry);
+        cache.deinit(gpa);
+    }
+    const digest_text = hex[0..64];
+    // A file of the right size is trusted on the cache's word that this
+    // bench put it there; otherwise the host hashes it. The 12-digit
+    // directory name is never the identity — the full digest is.
+    const present = slot.size != null and slot.size.? == model.size_bytes;
+    const in_place = present and (cacheContains(cache.items, device, digest_text, slot.path, model.size_bytes) or blk: {
+        report(reporter, .{ .phase = .verifying, .model = model.name, .device = host, .total_bytes = model.size_bytes });
+        const remote = ssh_store.sha256(gpa, io, host, slot.path) catch break :blk false;
+        break :blk remote != null and std.mem.eql(u8, &remote.?, &digest);
+    });
+    if (!in_place) {
+        if (!roomFor(slot.available, model.size_bytes)) {
+            std.debug.print(
+                "zzzbench: {s}: {d} MiB free beside {s}; the model needs {d} MiB and {d} MiB of headroom\n",
+                .{ host, slot.available.? >> 20, slot.path, model.size_bytes >> 20, free_space_margin >> 20 },
+            );
+            return error.NoSpaceOnDevice;
+        }
+        var progress: UploadProgress = .{ .reporter = reporter, .status = .{
+            .phase = .uploading,
+            .model = model.name,
+            .device = host,
+            .total_bytes = model.size_bytes,
+        } };
+        report(reporter, progress.status);
+        const dir = std.fs.path.dirname(slot.path) orelse return error.SshQueryMalformed;
+        try ssh_store.stage(gpa, io, host, dir, name, model.path, digest, .data, progress.sink(), .{});
+    }
+    try upsertCache(gpa, &cache, device, digest_text, slot.path, model.size_bytes);
+    try writeCache(gpa, io, cache_root, cache_path, cache.items);
+    return slot.path;
+}
+
+/// Whether a model of `size` fits with the headroom to spare. Free space
+/// `df` did not report is no reason to refuse: the upload itself fails
+/// cleanly on a full disk, and leaves nothing behind.
+fn roomFor(available: ?u64, size: u64) bool {
+    const free = available orelse return true;
+    return free >= size + free_space_margin;
+}
+
+test "a model needs its size plus headroom, and unknown space does not refuse" {
+    const mib: u64 = 1024 * 1024;
+    try std.testing.expect(roomFor(1000 * mib, 400 * mib));
+    try std.testing.expect(roomFor(464 * mib, 400 * mib));
+    try std.testing.expect(!roomFor(463 * mib, 400 * mib));
+    try std.testing.expect(!roomFor(0, 1));
+    try std.testing.expect(roomFor(null, 400 * mib));
+}
+
+/// Upload progress for the sync screen: bytes handed to ssh, repainted
+/// every 8 MiB, then "verifying" once the last byte is out — the host
+/// hashes the file before the command returns.
+const UploadProgress = struct {
+    reporter: ?Reporter,
+    status: Status,
+    reported: u64 = 0,
+
+    fn sink(self: *UploadProgress) ssh_transport.Progress {
+        return .{ .context = self, .sent = sent };
+    }
+
+    fn sent(context: *anyopaque, bytes: u64) void {
+        const self: *UploadProgress = @ptrCast(@alignCast(context));
+        self.status.done_bytes = bytes;
+        if (bytes >= self.status.total_bytes) {
+            report(self.reporter, .{
+                .phase = .verifying,
+                .model = self.status.model,
+                .device = self.status.device,
+                .total_bytes = self.status.total_bytes,
+            });
+            return;
+        }
+        if (bytes - self.reported < 8 * 1024 * 1024) return;
+        self.reported = bytes;
+        self.status.tick += 1;
+        report(self.reporter, self.status);
+    }
+};
 
 fn safeBasename(name: []const u8) []const u8 {
     for (name) |c| {
@@ -445,7 +577,45 @@ test "cache identity includes device, digest, path, and size" {
     try std.testing.expect(!cacheContains(&entries, "pixel", "abc", "/data/model.gguf", 43));
 }
 
+test "an ssh target syncs to its endpoint; without one it is refused before a transfer" {
+    const model: catalog.Model = .{
+        .path = "/nonexistent/Qwen3-0.6B-Q4_0.gguf",
+        .name = "Qwen3 0.6B",
+        .quant = "Q4_0",
+        .architecture = "qwen3",
+        .parameter_count = 600_000_000,
+        .size_bytes = 400_000_000,
+        .source = .workspace,
+    };
+    // No endpoint, a bare host, a relative directory: none of them is
+    // hashed, contacted, or written to the cache.
+    for ([_][]const u8{ "", "ssh:pi", "ssh:pi:srv/zzz" }) |endpoint| {
+        try std.testing.expectError(error.SshTargetMalformed, prepare(
+            std.testing.allocator,
+            std.testing.allocator,
+            std.testing.io,
+            "/workspace",
+            "/nonexistent-cache",
+            &.{.{ .kind = .ssh, .id = "ssh:pi", .endpoint = endpoint }},
+            model,
+            null,
+        ));
+    }
+}
+
 test "unsafe model basenames do not reach the Android shell" {
     try std.testing.expectEqualStrings("Qwen-Q4_0.gguf", safeBasename("Qwen-Q4_0.gguf"));
     try std.testing.expectEqualStrings("model.gguf", safeBasename("model;reboot.gguf"));
+}
+
+/// Parent of the `zzzbench/` cache directory, which records models already
+/// pushed to devices. Follows XDG; without `HOME` it falls back to `./.cache`.
+pub fn cacheRoot(
+    arena: std.mem.Allocator,
+    workspace_path: []const u8,
+    environ: *const std.process.Environ.Map,
+) ![]const u8 {
+    if (environ.get("XDG_CACHE_HOME")) |path| return path;
+    if (environ.get("HOME")) |home| return std.fs.path.join(arena, &.{ home, ".cache" });
+    return std.fs.path.join(arena, &.{ workspace_path, ".cache" });
 }

@@ -5,9 +5,11 @@
 //! cover, not in this file.
 
 test {
+    _ = @import("ssh_check_test.zig");
     _ = @import("bundle.zig");
     _ = @import("measurement_stats.zig");
     _ = @import("comparison_report.zig");
+    _ = @import("config_file.zig");
     _ = @import("main.zig");
     _ = @import("device_comparison.zig");
     _ = @import("cli.zig");
@@ -23,14 +25,29 @@ test {
     _ = @import("exec_client.zig");
     _ = @import("logos_preview.zig");
     _ = @import("peer.zig");
+    _ = @import("remote_digest.zig");
     _ = @import("series.zig");
+    _ = @import("ssh_store.zig");
+    _ = @import("ssh_transport.zig");
+    _ = @import("ssh_askpass.zig");
+    _ = @import("ssh_login.zig");
+    _ = @import("discovery/ssh_config.zig");
+    _ = @import("discovery/ssh_checks.zig");
+    _ = @import("ssh_client.zig");
+    _ = @import("ssh_process.zig");
+    _ = @import("ssh_check.zig");
+    _ = @import("ssh_check_report.zig");
+    _ = @import("ssh_check_fixtures.zig");
     _ = @import("wire.zig");
     _ = @import("discovery/android.zig");
     _ = @import("discovery/bootstrap_android.zig");
+    _ = @import("discovery/bootstrap_ssh.zig");
     _ = @import("discovery/catalog.zig");
     _ = @import("discovery/device.zig");
+    _ = @import("discovery/host_probe.zig");
     _ = @import("discovery/ios.zig");
     _ = @import("discovery/setup.zig");
+    _ = @import("discovery/ssh.zig");
     _ = @import("device_picker.zig");
     _ = @import("keys.zig");
     _ = @import("model_catalog.zig");

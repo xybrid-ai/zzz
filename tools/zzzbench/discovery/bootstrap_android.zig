@@ -46,10 +46,10 @@ pub fn prepare(
     // Unknown CPU features select the baseline; never guess from a phone name.
     const cpuinfo = deviceOutput(gpa, io, &.{ "adb", "-s", serial, "shell", "cat", "/proc/cpuinfo" }) catch null;
     defer if (cpuinfo) |bytes| gpa.free(bytes);
-    const i8mm = if (cpuinfo) |bytes| bundle.supportsI8mm(bytes) else false;
-    const probe_path = try suppliedArtifact(gpa, io, exe_buf[0..exe_len], .probe, i8mm);
+    const tier: bundle.Tier = if (cpuinfo) |bytes| bundle.deviceTier(bytes) else .baseline;
+    const probe_path = try bundle.supplied(gpa, io, exe_buf[0..exe_len], .probe, tier, bundle.android_overrides);
     defer gpa.free(probe_path);
-    const engine_path = try suppliedArtifact(gpa, io, exe_buf[0..exe_len], .engine, i8mm);
+    const engine_path = try bundle.supplied(gpa, io, exe_buf[0..exe_len], .engine, tier, bundle.android_overrides);
     defer gpa.free(engine_path);
     const host_port = try android.setupForward(gpa, io, serial);
     const endpoint = try std.fmt.allocPrint(arena, "tcp:{d}", .{host_port});
@@ -545,7 +545,7 @@ fn reuseDecisionFor(
     const running_exe = std.fmt.bufPrint(&exe_buf, "/proc/{s}/exe", .{running.pid}) catch
         return .replace_unverifiable;
     const probe = reuseDecision(
-        localSha256(io, probe_path) catch null,
+        bundle.sha256File(io, probe_path) catch null,
         remoteSha256(gpa, io, serial, running_exe) catch null,
     );
     if (probe != .reuse) return probe;
@@ -556,7 +556,7 @@ fn reuseDecisionFor(
     // one a run would load.
     if (running.engine.len == 0) return .replace_unverifiable;
     return reuseDecision(
-        localSha256(io, engine_path) catch null,
+        bundle.sha256File(io, engine_path) catch null,
         remoteSha256(gpa, io, serial, running.engine) catch null,
     );
 }
@@ -830,54 +830,6 @@ fn deviceOutput(gpa: std.mem.Allocator, io: std.Io, argv: []const []const u8) ![
     return result.stdout;
 }
 
-fn suppliedArtifact(
-    gpa: std.mem.Allocator,
-    io: std.Io,
-    executable: []const u8,
-    artifact: bundle.Artifact,
-    i8mm: bool,
-) ![:0]const u8 {
-    const name: [:0]const u8 = switch (artifact) {
-        .probe => "ZZZBENCH_ANDROID_PROBE_BIN",
-        .engine => "ZZZBENCH_ANDROID_ENGINE_BIN",
-    };
-    const override = if (std.c.getenv(name)) |raw| std.mem.span(raw) else null;
-    const path = bundle.resolve(gpa, io, executable, artifact, override, i8mm) catch |err| {
-        std.debug.print(
-            "zzzbench: Android {s} unavailable ({s}); install the full zzzbench bundle or set {s}\n",
-            .{ @tagName(artifact), @errorName(err), name },
-        );
-        return err;
-    };
-    errdefer gpa.free(path);
-    // Refuse host Mach-O and wrong-architecture ELF before uploading either file.
-    const file = try std.Io.Dir.cwd().openFile(io, path, .{});
-    defer file.close(io);
-    var header: [20]u8 = undefined;
-    const count = try file.readPositionalAll(io, &header, 0);
-    if (!androidTarget(header[0..count])) return error.WrongAndroidTarget;
-    return path;
-}
-
-fn androidTarget(header: []const u8) bool {
-    return header.len >= 20 and std.mem.eql(u8, header[0..4], "\x7fELF") and
-        header[4] == 2 and header[5] == 1 and
-        std.mem.readInt(u16, header[18..20], .little) == 183;
-}
-
-test "Android staging rejects host, wrong architecture and truncated executables" {
-    var header: [20]u8 = @splat(0);
-    @memcpy(header[0..4], "\x7fELF");
-    header[4] = 2;
-    header[5] = 1;
-    std.mem.writeInt(u16, header[18..20], 183, .little);
-    try std.testing.expect(androidTarget(&header));
-    try std.testing.expect(!androidTarget(header[0..19]));
-    std.mem.writeInt(u16, header[18..20], 62, .little);
-    try std.testing.expect(!androidTarget(&header));
-    try std.testing.expect(!androidTarget("\xcf\xfa\xed\xfe"));
-}
-
 fn pushVerified(
     gpa: std.mem.Allocator,
     io: std.Io,
@@ -885,7 +837,7 @@ fn pushVerified(
     local_path: []const u8,
     remote_path: []const u8,
 ) !void {
-    const expected = try localSha256(io, local_path);
+    const expected = try bundle.sha256File(io, local_path);
     const current = remoteSha256(gpa, io, serial, remote_path) catch null;
     const plan = syncPlan(expected, current);
     if (plan.upload) {
@@ -910,24 +862,6 @@ const SyncPlan = struct {
 fn syncPlan(expected: [32]u8, current: ?[32]u8) SyncPlan {
     const digest = current orelse return .{ .upload = true };
     return .{ .upload = !std.mem.eql(u8, &expected, &digest) };
-}
-
-fn localSha256(io: std.Io, path: []const u8) ![32]u8 {
-    const file = try std.Io.Dir.cwd().openFile(io, path, .{});
-    defer file.close(io);
-    var hash = std.crypto.hash.sha2.Sha256.init(.{});
-    var buf: [64 * 1024]u8 = undefined;
-    while (true) {
-        const n = file.readStreaming(io, &.{&buf}) catch |err| switch (err) {
-            error.EndOfStream => break,
-            else => return err,
-        };
-        // EOF is signalled by EndOfStream above; treat a defensive
-        // zero-byte read as EOF too rather than spinning on it.
-        if (n == 0) break;
-        hash.update(buf[0..n]);
-    }
-    return hash.finalResult();
 }
 
 fn remoteSha256(

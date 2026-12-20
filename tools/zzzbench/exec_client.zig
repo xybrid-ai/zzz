@@ -53,6 +53,12 @@ pub const Sink = struct {
     }
 };
 
+/// A sink for a caller that keeps none of the run's output.
+pub const discard: Sink = .{ .context = &discard_context, .write = ignoreOutput };
+var discard_context: u8 = 0;
+
+fn ignoreOutput(_: *anyopaque, _: proto.RawOutput.Stream, _: []const u8) void {}
+
 /// What the device reported while one repetition ran. A comparison that
 /// rotates arms on a phone is only interpretable next to this: a decode
 /// number from a 41 C device and one from a 33 C device are not the same
@@ -70,6 +76,36 @@ pub const Telemetry = struct {
     power_mw_min: u32 = std.math.maxInt(u32),
     power_mw_max: u32 = 0,
     throttled: bool = false,
+    /// Raspberry Pi firmware: the frames that carried its state, every
+    /// "now" bit any of them showed, and the "since boot" bits on either
+    /// side of the run. A bit set after and not before came and went
+    /// during the run, between samples if no frame caught it as "now".
+    firmware_samples: u32 = 0,
+    firmware_now: u8 = 0,
+    firmware_since_boot_before: ?u8 = null,
+    firmware_since_boot_after: u8 = 0,
+    /// The firmware is there but the probe's user cannot read it.
+    firmware_unreadable: bool = false,
+    /// A read of an open firmware interface failed at some sample.
+    firmware_read_failed: bool = false,
+    arm_clock_mhz_min: u16 = std.math.maxInt(u16),
+    arm_clock_mhz_max: u16 = 0,
+    swap_samples: u32 = 0,
+    swapped_out: bool = false,
+    swapped_in: bool = false,
+
+    /// The last frame before the child existed, folded in once the probe
+    /// says the child does. Its "since boot" bits are the run's baseline.
+    /// A throttle bit, or a firmware it could not read, at that instant
+    /// counts against the run, like any reading during it. Its swap flags
+    /// describe the time before the run and are left out.
+    fn start(self: *Telemetry, frame: *const proto.TelemetryFrame) void {
+        if (frame.linux_flags & proto.linux_flag_firmware_unreadable != 0) self.firmware_unreadable = true;
+        if (frame.linux_flags & proto.linux_flag_firmware_read_failed != 0) self.firmware_read_failed = true;
+        if (frame.linux_flags & proto.linux_flag_firmware_sampled == 0) return;
+        self.firmware_since_boot_before = frame.firmware_throttle >> proto.firmware_since_boot_shift;
+        self.firmware_now |= frame.firmware_throttle & proto.firmware_now_mask;
+    }
 
     fn observe(self: *Telemetry, frame: *const proto.TelemetryFrame) void {
         self.samples += 1;
@@ -86,6 +122,34 @@ pub const Telemetry = struct {
             self.power_mw_max = @max(self.power_mw_max, frame.power_mw);
         }
         if (frame.throttling != 0) self.throttled = true;
+        if (frame.linux_flags & proto.linux_flag_firmware_unreadable != 0) self.firmware_unreadable = true;
+        if (frame.linux_flags & proto.linux_flag_firmware_read_failed != 0) self.firmware_read_failed = true;
+        if (frame.linux_flags & proto.linux_flag_firmware_sampled != 0) {
+            self.firmware_samples += 1;
+            self.firmware_now |= frame.firmware_throttle & proto.firmware_now_mask;
+            const since_boot = frame.firmware_throttle >> proto.firmware_since_boot_shift;
+            // No frame before the run: the first one in it stands in.
+            if (self.firmware_since_boot_before == null) self.firmware_since_boot_before = since_boot;
+            self.firmware_since_boot_after = since_boot;
+            if (frame.arm_clock_mhz != 0) {
+                self.arm_clock_mhz_min = @min(self.arm_clock_mhz_min, frame.arm_clock_mhz);
+                self.arm_clock_mhz_max = @max(self.arm_clock_mhz_max, frame.arm_clock_mhz);
+            }
+        }
+        if (frame.linux_flags & proto.linux_flag_swap_sampled != 0) {
+            self.swap_samples += 1;
+            if (frame.linux_flags & proto.linux_flag_swapped_out != 0) self.swapped_out = true;
+            if (frame.linux_flags & proto.linux_flag_swapped_in != 0) self.swapped_in = true;
+        }
+    }
+
+    /// "Since boot" bits that appeared during the run.
+    pub fn firmwareNew(self: Telemetry) u8 {
+        return self.firmware_since_boot_after & ~(self.firmware_since_boot_before orelse self.firmware_since_boot_after);
+    }
+
+    pub fn sawArmClock(self: Telemetry) bool {
+        return self.arm_clock_mhz_max >= self.arm_clock_mhz_min;
     }
 
     pub fn sawSocTemp(self: Telemetry) bool {
@@ -125,8 +189,40 @@ pub fn available(hello: *const proto.Hello) bool {
         hello.capabilities & proto.capability_exec != 0;
 }
 
+/// One reader per socket, shared by all exec requests after Hello. A read
+/// can include the beginning of the next frame after a terminal event.
+/// The caller owns the socket and closes it after the final request.
+pub const Connection = struct {
+    fd: net.fd_t,
+    buf: [proto.max_frame_bytes]u8 align(8) = undefined,
+    used: usize = 0,
+    /// Survives the handoff from awaitAccepted to the terminal read.
+    accepted_run_id: ?u64 = null,
+    /// Only a new connection can restore framing after a desync.
+    desynced: bool = false,
+
+    fn consume(self: *Connection, span: usize) void {
+        const remaining = self.used - span;
+        std.mem.copyForwards(u8, self.buf[0..remaining], self.buf[span..self.used]);
+        self.used = remaining;
+    }
+};
+
 /// Run one command to its terminal event. Blocks for the whole run.
-pub fn run(fd: net.fd_t, options: Options, sink: Sink) Error!Outcome {
+pub fn run(conn: *Connection, options: Options, sink: Sink) Error!Outcome {
+    try sendRequest(conn, options);
+    return receive(conn, options, sink, .terminal);
+}
+
+/// After `sendRequest`: until the probe says the child exists, or refuses
+/// it. Bytes following the event remain in the connection buffer.
+pub fn awaitAccepted(conn: *Connection, options: Options) Error!Outcome {
+    return receive(conn, options, discard, .accepted);
+}
+
+/// Start an exec while allowing the caller to keep servicing session controls.
+pub fn sendRequest(conn: *Connection, options: Options) Error!void {
+    if (conn.desynced) return error.Desync;
     var request_buf: [proto.max_frame_bytes]u8 align(8) = undefined;
     const request = proto.ExecRequest.encode(&request_buf, .{
         .run_id = options.run_id,
@@ -135,19 +231,23 @@ pub fn run(fd: net.fd_t, options: Options, sink: Sink) Error!Outcome {
         .env = options.environment,
         .metrics = options.metrics,
     }) catch return error.RequestTooLarge;
-    try writeAll(fd, request);
+    try writeAll(conn.fd, request);
+    // A busy retry reuses the ID but needs its own acceptance.
+    conn.accepted_run_id = null;
+}
+
+fn receive(conn: *Connection, options: Options, sink: Sink, until: enum { accepted, terminal }) Error!Outcome {
+    if (conn.desynced) return error.Desync;
+    errdefer |err| {
+        if (err == error.Desync) conn.desynced = true;
+    }
 
     var outcome: Outcome = .{ .kind = .accepted, .reason = .none };
     var next_seq: u32 = 0;
-    // Telemetry only counts once the probe says the child exists. The
-    // socket carries a 10 Hz tick the whole time this bench has been
-    // connected — through manifest resolution, model hashing, and the
-    // gap between repetitions — and folding those queued frames into a
-    // run would describe the device before it, not during it.
-    var accepted = false;
+    // The 10 Hz tick continues between runs. Only the newest frame
+    // before acceptance matters, as the child's starting state.
+    var last_before: ?proto.TelemetryFrame = null;
 
-    var read_buf: [proto.max_frame_bytes]u8 align(8) = undefined;
-    var read_pos: usize = 0;
     const deadline_ns = time_compat.nanoTimestamp() +
         @as(i128, options.client_deadline_ms) * std.time.ns_per_ms;
 
@@ -155,14 +255,16 @@ pub fn run(fd: net.fd_t, options: Options, sink: Sink) Error!Outcome {
         // Drain everything already buffered before waiting for more:
         // one read can carry several 4 KiB chunks.
         while (true) {
-            const span = switch (proto.frameSpan(read_buf[0..read_pos])) {
+            const span = switch (proto.frameSpan(conn.buf[0..conn.used])) {
                 .need_more => break,
                 .desync => return error.Desync,
                 .total => |total| total,
             };
-            if (read_pos < span) break;
-            const frame = read_buf[0..span];
+            if (conn.used < span) break;
+            const frame = conn.buf[0..span];
+            defer conn.consume(span);
 
+            const accepted = conn.accepted_run_id == options.run_id;
             switch (std.mem.readInt(u32, frame[0..4], .little)) {
                 proto.exec_metrics_magic => {
                     const metrics: *const proto.ExecMetrics = @ptrCast(@alignCast(frame.ptr));
@@ -171,7 +273,7 @@ pub fn run(fd: net.fd_t, options: Options, sink: Sink) Error!Outcome {
                 },
                 proto.raw_output_magic => {
                     const chunk = proto.RawOutput.decode(frame) catch return error.Desync;
-                    if (chunk.run_id == options.run_id) {
+                    if (chunk.run_id == options.run_id and accepted) {
                         if (chunk.seq != next_seq) outcome.out_of_order += 1;
                         next_seq = chunk.seq +% 1;
                         switch (chunk.stream) {
@@ -188,14 +290,18 @@ pub fn run(fd: net.fd_t, options: Options, sink: Sink) Error!Outcome {
                             // Accepted is not terminal: it is the probe
                             // saying the child exists, which is what
                             // separates "refused" from "slow".
-                            .accepted => accepted = true,
+                            .accepted => {
+                                conn.accepted_run_id = event.run_id;
+                                if (last_before) |*first| outcome.telemetry.start(first);
+                                if (until == .accepted) return outcome;
+                            },
                             .rejected, .exited, .cancelled => {
+                                conn.accepted_run_id = null;
                                 outcome.kind = event.kind;
                                 outcome.reason = event.reason;
                                 outcome.exit_code = event.exit_code;
                                 outcome.signal = event.signal;
                                 outcome.elapsed_ns = event.elapsed_ns;
-                                consume(&read_buf, &read_pos, span);
                                 return outcome;
                             },
                         }
@@ -205,15 +311,14 @@ pub fn run(fd: net.fd_t, options: Options, sink: Sink) Error!Outcome {
                 // headless comparison, so the tick is folded into the
                 // run's conditions rather than dropped.
                 proto.magic => {
-                    if (accepted and options.telemetry_available and frame.len == @sizeOf(proto.TelemetryFrame)) {
+                    if (options.telemetry_available and frame.len == @sizeOf(proto.TelemetryFrame)) {
                         const tick: *const proto.TelemetryFrame = @ptrCast(@alignCast(frame.ptr));
-                        outcome.telemetry.observe(tick);
+                        if (accepted) outcome.telemetry.observe(tick) else last_before = tick.*;
                     }
                 },
                 // Engine reports belong to the dashboard's reader.
                 else => {},
             }
-            consume(&read_buf, &read_pos, span);
         }
 
         const remaining_ns = deadline_ns - time_compat.nanoTimestamp();
@@ -223,21 +328,83 @@ pub fn run(fd: net.fd_t, options: Options, sink: Sink) Error!Outcome {
             std.math.maxInt(i32),
         ));
         var pfd = [_]std.posix.pollfd{.{
-            .fd = fd,
+            .fd = conn.fd,
             .events = std.posix.POLL.IN,
             .revents = 0,
         }};
         const ready = std.posix.poll(&pfd, remaining_ms) catch return error.ProbeGone;
         if (ready == 0) return error.ClientDeadline;
         if (pfd[0].revents & sock_err_mask != 0) return error.ProbeGone;
-        if (read_pos == read_buf.len) return error.Desync;
-        const n = std.posix.read(fd, read_buf[read_pos..]) catch |e| switch (e) {
+        if (conn.used == conn.buf.len) return error.Desync;
+        const n = std.posix.read(conn.fd, conn.buf[conn.used..]) catch |e| switch (e) {
             error.WouldBlock => continue,
             else => return error.ProbeGone,
         };
         if (n == 0) return error.ProbeGone;
-        read_pos += n;
+        conn.used += n;
     }
+}
+
+/// How long to wait for a device that another bench's run holds.
+pub const Wait = struct {
+    /// Between asks. A busy probe refuses at once, so asking is cheap.
+    retry_ms: u32 = 5_000,
+    /// After this, the refusal is the outcome, like any other.
+    limit_ms: u32 = 10 * 60 * 1000,
+    /// Time already waited, shared by every run of one comparison so the
+    /// limit is the comparison's, not each repetition's. Null: this run
+    /// alone.
+    waited_ms: ?*u64 = null,
+    /// Told when a run starts waiting, so a caller can say why it went
+    /// quiet.
+    notice: ?Notice = null,
+    /// Asked between asks: a stopped comparison does not wait out its
+    /// turn, nor start a run once the device frees up.
+    stop: ?Stop = null,
+
+    pub const Notice = struct {
+        context: *anyopaque,
+        waiting: *const fn (context: *anyopaque, wait: Wait) void,
+    };
+
+    pub const Stop = struct {
+        context: *anyopaque,
+        requested: *const fn (context: *anyopaque) bool,
+    };
+
+    fn stopped(self: Wait) bool {
+        const stop = self.stop orelse return false;
+        return stop.requested(stop.context);
+    }
+};
+
+/// `run` on a device that may be running another bench's measurement.
+/// The probe allows one run per device and refuses the rest as `busy`;
+/// waiting for a turn is how two benches share a device. A refused run
+/// never started, so asking again is safe.
+pub fn runWhenFree(conn: *Connection, options: Options, sink: Sink, wait: Wait) Error!Outcome {
+    var own: u64 = 0;
+    const waited = wait.waited_ms orelse &own;
+    var announced = false;
+    while (true) {
+        const outcome = try run(conn, options, sink);
+        if (outcome.kind != .rejected or outcome.reason != .busy) return outcome;
+        if (waited.* >= wait.limit_ms or wait.stopped()) return outcome;
+        if (!announced) if (wait.notice) |notice| notice.waiting(notice.context, wait);
+        announced = true;
+        // Telemetry queues on the socket meanwhile; the next `run` reads
+        // past it, as it does after any gap between runs.
+        sleepMs(wait.retry_ms);
+        waited.* += wait.retry_ms;
+        if (wait.stopped()) return outcome;
+    }
+}
+
+/// `poll` on one negative descriptor: a timeout every platform keeps.
+/// An empty set is not portable; Linux answers it as a fault.
+fn sleepMs(ms: u32) void {
+    var none = [_]std.posix.pollfd{.{ .fd = -1, .events = 0, .revents = 0 }};
+    _ = std.posix.poll(&none, @intCast(@min(ms, std.math.maxInt(i32)))) catch {};
 }
 
 /// Ask the probe to end a run early. Harmless for a run that is already
@@ -249,12 +416,6 @@ pub fn cancel(fd: net.fd_t, run_id: u64) Error!void {
 }
 
 const sock_err_mask: i16 = std.posix.POLL.ERR | std.posix.POLL.HUP | std.posix.POLL.NVAL;
-
-fn consume(buf: []u8, pos: *usize, span: usize) void {
-    const remaining = pos.* - span;
-    if (remaining > 0) std.mem.copyForwards(u8, buf[0..remaining], buf[span..pos.*]);
-    pos.* = remaining;
-}
 
 /// Unlike the bench's telemetry writes, an exec request can be several
 /// kilobytes, so a full send buffer is a wait rather than a lost peer.
@@ -286,9 +447,12 @@ const testing = std.testing;
 /// back the frames a probe would.
 const FakeProbe = struct {
     fd: net.fd_t,
-    client_fd: net.fd_t,
+    client: Connection,
     buf: [proto.max_frame_bytes]u8 align(8) = undefined,
     pos: usize = 0,
+    /// The last request handed out. Its argv aliases `buf`, so it is
+    /// dropped only when the next one is read.
+    decoded_len: usize = 0,
 
     fn init() !FakeProbe {
         var fds: [2]std.posix.fd_t = undefined;
@@ -299,19 +463,25 @@ const FakeProbe = struct {
             &fds,
         );
         if (rc != 0) return error.SocketPairFailed;
-        return .{ .fd = fds[0], .client_fd = fds[1] };
+        return .{ .fd = fds[0], .client = .{ .fd = fds[1] } };
     }
 
     fn deinit(self: *FakeProbe) void {
         net.close(self.fd);
-        net.close(self.client_fd);
+        net.close(self.client.fd);
     }
 
     fn readRequest(self: *FakeProbe, decoded: *proto.ExecRequest.Decoded) !void {
+        if (self.decoded_len > 0) {
+            std.mem.copyForwards(u8, self.buf[0 .. self.pos - self.decoded_len], self.buf[self.decoded_len..self.pos]);
+            self.pos -= self.decoded_len;
+            self.decoded_len = 0;
+        }
         while (true) {
             switch (proto.frameSpan(self.buf[0..self.pos])) {
                 .total => |span| if (self.pos >= span) {
                     try proto.ExecRequest.decode(self.buf[0..span], decoded);
+                    self.decoded_len = span;
                     return;
                 },
                 .desync => return error.Desync,
@@ -346,9 +516,17 @@ const FakeProbe = struct {
     }
 
     const Tick = struct {
-        soc_temp_mc: i32,
-        power_mw: u32,
+        soc_temp_mc: i32 = std.math.minInt(i32),
+        power_mw: u32 = std.math.maxInt(u32),
         throttling: u8 = 0,
+        /// Null: the frame carries no firmware state.
+        firmware_throttle: ?u8 = null,
+        arm_clock_mhz: u16 = 0,
+        /// Null: swap not sampled.
+        swapped_out: ?bool = null,
+        swapped_in: bool = false,
+        firmware_unreadable: bool = false,
+        firmware_read_failed: bool = false,
     };
 
     /// The 10 Hz tick keeps arriving during a run. The client has to
@@ -359,6 +537,18 @@ const FakeProbe = struct {
         frame.soc_temp_mc = tick.soc_temp_mc;
         frame.power_mw = tick.power_mw;
         frame.throttling = tick.throttling;
+        if (tick.firmware_throttle) |bits| {
+            frame.firmware_throttle = bits;
+            frame.arm_clock_mhz = tick.arm_clock_mhz;
+            frame.linux_flags |= proto.linux_flag_firmware_sampled;
+        }
+        if (tick.swapped_out) |out| {
+            frame.linux_flags |= proto.linux_flag_swap_sampled;
+            if (out) frame.linux_flags |= proto.linux_flag_swapped_out;
+            if (tick.swapped_in) frame.linux_flags |= proto.linux_flag_swapped_in;
+        }
+        if (tick.firmware_unreadable) frame.linux_flags |= proto.linux_flag_firmware_unreadable;
+        if (tick.firmware_read_failed) frame.linux_flags |= proto.linux_flag_firmware_read_failed;
         const bytes: *const [@sizeOf(proto.TelemetryFrame)]u8 = @ptrCast(&frame);
         try self.sendBytes(bytes);
     }
@@ -392,6 +582,230 @@ const Capture = struct {
     }
 };
 
+const Handoff = enum { busy, repetition, digest };
+
+/// The suffix cannot arrive before the client has returned from the first
+/// receive and sent another request. No scheduling delay defines the split.
+fn serveHandoff(probe: *FakeProbe, handoff: Handoff, split: usize) !void {
+    errdefer _ = std.c.shutdown(probe.fd, std.posix.SHUT.WR);
+    var request: proto.ExecRequest.Decoded = undefined;
+    try probe.readRequest(&request);
+    const first_id = request.run_id;
+    if (handoff != .busy) {
+        try probe.sendEvent(.{ .kind = .accepted, .run_id = first_id });
+        try probe.sendOutput(first_id, 0, .stdout, if (handoff == .digest) "ab" ** 32 ++ "  /model\n" else "first");
+    }
+
+    const event: proto.ExecEvent = if (handoff == .busy)
+        .{ .kind = .rejected, .reason = .busy, .run_id = first_id }
+    else
+        .{ .kind = .exited, .run_id = first_id };
+    var tick = proto.sentinelFrame(1);
+    tick.linux_flags = proto.linux_flag_firmware_sampled;
+    tick.firmware_throttle = 0x80;
+    const packet = std.mem.asBytes(&event).* ++ std.mem.asBytes(&tick).*;
+    const cut = @sizeOf(proto.ExecEvent) + split;
+    try testing.expectEqual(cut, try net.write(probe.fd, packet[0..cut]));
+
+    try probe.readRequest(&request);
+    const expected_id = if (handoff == .busy) first_id else first_id + 1;
+    try testing.expectEqual(expected_id, request.run_id);
+    try probe.sendBytes(packet[cut..]);
+    try probe.sendEvent(.{ .kind = .accepted, .run_id = request.run_id });
+    try probe.sendOutput(request.run_id, 0, .stdout, "result");
+    try probe.sendEvent(.{ .kind = .exited, .run_id = request.run_id });
+}
+
+fn checkHandoff(handoff: Handoff, split: usize) !void {
+    var probe = try FakeProbe.init();
+    defer probe.deinit();
+    const thread = try std.Thread.spawn(.{}, serveHandoff, .{ &probe, handoff, split });
+    defer thread.join();
+    // Unblock a pending readRequest if the first request fails.
+    defer _ = std.c.shutdown(probe.client.fd, std.posix.SHUT.WR);
+
+    var capture: Capture = .{};
+    defer capture.deinit();
+    var options: Options = .{ .run_id = 1, .timeout_ms = 1000, .argv = &.{"/bin/test"}, .client_deadline_ms = 2000 };
+    switch (handoff) {
+        .busy => {},
+        .repetition => {
+            const first = try run(&probe.client, options, capture.sink());
+            try testing.expect(first.succeeded());
+            try testing.expectEqualStrings("first", capture.stdout.items);
+            capture.stdout.clearRetainingCapacity();
+            options.run_id += 1;
+        },
+        .digest => {
+            var arena = std.heap.ArenaAllocator.init(testing.allocator);
+            defer arena.deinit();
+            const digests = try @import("remote_digest.zig").hash(arena.allocator(), &probe.client, options.run_id, "/bin/sha256sum", &.{"/model"}, true, .{});
+            try testing.expectEqualStrings("ab" ** 32, digests[0]);
+            options.run_id += 1;
+        },
+    }
+    const result = try runWhenFree(&probe.client, options, capture.sink(), .{ .retry_ms = 0 });
+    try testing.expect(result.succeeded());
+    try testing.expectEqualStrings("result", capture.stdout.items);
+    try testing.expectEqual(@as(u64, 6), result.stdout_bytes);
+    try testing.expectEqual(@as(u32, 0), result.telemetry.samples);
+    try testing.expectEqual(@as(?u8, 8), result.telemetry.firmware_since_boot_before);
+}
+
+test "exec handoff keeps fragmented telemetry across a busy retry" {
+    try checkHandoff(.busy, 64);
+}
+
+test "exec handoff keeps fragmented telemetry between repetitions" {
+    try checkHandoff(.repetition, 64);
+}
+
+test "exec handoff keeps fragmented telemetry from digest to first repetition" {
+    try checkHandoff(.digest, 64);
+}
+
+test "exec handoff at the start of a tick" {
+    try checkHandoff(.busy, 0);
+}
+
+test "exec handoff keeps an intact queued tick as the next baseline" {
+    try checkHandoff(.busy, @sizeOf(proto.TelemetryFrame));
+}
+
+test "exec handoff can split inside the magic or just before the last byte" {
+    for ([_]usize{ 1, 3, 4, @sizeOf(proto.TelemetryFrame) - 1 }) |split| try checkHandoff(.repetition, split);
+}
+
+test "exec handoff after acceptance keeps same-ID connections isolated" {
+    var a = try FakeProbe.init();
+    defer a.deinit();
+    var b = try FakeProbe.init();
+    defer b.deinit();
+    const probes = [_]*FakeProbe{ &a, &b };
+    const options: Options = .{ .run_id = 1, .timeout_ms = 1000, .argv = &.{"/bin/test"}, .client_deadline_ms = 2000 };
+    const accepted: proto.ExecEvent = .{ .kind = .accepted, .run_id = options.run_id };
+    const cut = @offsetOf(proto.ExecEvent, "exit_code");
+    for (probes, 1..) |probe, elapsed| {
+        try sendRequest(&probe.client, options);
+        var request: proto.ExecRequest.Decoded = undefined;
+        try probe.readRequest(&request);
+        const exit: proto.ExecEvent = .{ .kind = .exited, .run_id = request.run_id, .elapsed_ns = elapsed };
+        const packet = std.mem.asBytes(&accepted).* ++ std.mem.asBytes(&exit).*;
+        try probe.sendBytes(packet[0 .. @sizeOf(proto.ExecEvent) + cut]);
+        try testing.expectEqual(proto.ExecEvent.Kind.accepted, (try awaitAccepted(&probe.client, options)).kind);
+    }
+    // Only the prefixes distinguish these two exits.
+    for (probes, 1..) |probe, elapsed| {
+        try probe.sendBytes(&@as([@sizeOf(proto.ExecEvent) - cut]u8, @splat(0)));
+        const result = try receive(&probe.client, options, discard, .terminal);
+        try testing.expect(result.succeeded());
+        try testing.expectEqual(elapsed, result.elapsed_ns);
+    }
+}
+
+fn checkRetryOutput(populated: bool) !void {
+    const comparison = @import("comparison.zig");
+    const Receipt = @import("comparison_receipt.zig").Receipt;
+    const Transport = struct {
+        fn execute(context: *anyopaque, invocation: comparison.Invocation, sink: Sink) !Outcome {
+            const conn: *Connection = @ptrCast(@alignCast(context));
+            return runWhenFree(conn, .{
+                .run_id = 7,
+                .argv = invocation.argv,
+                .timeout_ms = invocation.timeout_ms,
+                .client_deadline_ms = 2000,
+            }, sink, .{ .retry_ms = 1, .limit_ms = 1 });
+        }
+    };
+
+    var probe = try FakeProbe.init();
+    defer probe.deinit();
+    // Both attempts use ID 7. An acceptance for another run cannot start it.
+    try probe.sendEvent(.{ .kind = .accepted, .run_id = 8 });
+    try probe.sendOutput(7, 0, .stdout, "{\"decode\":999}");
+    try probe.sendOutput(7, 1, .stderr, "stale");
+    try probe.sendEvent(.{ .kind = .rejected, .reason = .busy, .run_id = 7 });
+    try probe.sendEvent(.{ .kind = .accepted, .run_id = 7 });
+    try probe.sendOutput(8, 0, .stdout, "unrelated");
+    try probe.sendOutput(8, 1, .stderr, "unrelated");
+    const stdout = if (populated) "{\"decode\":123}" else "";
+    const stderr = if (populated) "fresh" else "";
+    if (populated) {
+        try probe.sendOutput(7, 0, .stdout, stdout);
+        try probe.sendOutput(7, 1, .stderr, stderr);
+    }
+    try probe.sendEvent(.{ .kind = .exited, .run_id = 7 });
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    const root = try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+    var receipt = try Receipt.create(alloc, testing.io, root, "retry", 7, &.{"fixture"});
+    defer receipt.deinit();
+    const result = try comparison.execute(alloc, .{
+        .run_id = 7,
+        .device = "test",
+        .model_path = "/model",
+        .policy = .{ .warmup = false, .reps = 1 },
+        .arms = &.{.{
+            .id = "fixture",
+            .label = "fixture",
+            .parser = .json_object,
+            .metrics = .{ .prefill = "prefill", .decode = "decode" },
+            .fidelity = .summary,
+            .argv = &.{"/bin/test"},
+        }},
+    }, .{ .context = &probe.client, .execute = Transport.execute }, receipt.recorder());
+
+    const rep = result.baseline().repetitions[0];
+    try testing.expectEqual(stdout.len, rep.stdout_bytes);
+    try testing.expectEqual(stderr.len, rep.stderr_bytes);
+    try testing.expectEqual(if (populated) @as(?f64, 123) else null, rep.sample.decode_tps);
+    try testing.expectEqual(populated, rep.sample.any());
+    try testing.expectEqual(if (populated) comparison.Failure.none else .malformed, rep.failure);
+    try testing.expectEqual(populated, result.baseline().complete);
+    try testing.expect(!receipt.failed);
+    inline for (.{ "stdout", "stderr" }, .{ stdout, stderr }) |stream, expected| {
+        const path = try std.fmt.allocPrint(alloc, "{s}/fixture/round1." ++ stream, .{receipt.root});
+        try testing.expectEqualStrings(expected, try std.Io.Dir.cwd().readFileAlloc(testing.io, path, alloc, .limited(1024)));
+    }
+}
+
+test "pre-accept output cannot score an empty busy retry" {
+    try checkRetryOutput(false);
+}
+
+test "pre-accept output stays out of a populated busy retry and its receipt" {
+    try checkRetryOutput(true);
+}
+
+test "pre-accept output leaves counters untouched and accepted output survives awaitAccepted" {
+    var probe = try FakeProbe.init();
+    defer probe.deinit();
+    const options: Options = .{ .run_id = 1, .timeout_ms = 1000, .argv = &.{"/bin/test"}, .client_deadline_ms = 2000 };
+    try sendRequest(&probe.client, options);
+    try probe.sendOutput(1, 9, .stdout, "early");
+    try probe.sendOutput(1, 10, .stderr, "early");
+    try probe.sendEvent(.{ .kind = .accepted, .run_id = 1 });
+    try probe.sendOutput(1, 0, .stdout, "ok");
+    try probe.sendEvent(.{ .kind = .exited, .run_id = 1 });
+
+    const start = try awaitAccepted(&probe.client, options);
+    try testing.expectEqual(.accepted, start.kind);
+    try testing.expectEqual(0, start.stdout_bytes);
+    try testing.expectEqual(0, start.stderr_bytes);
+    try testing.expectEqual(0, start.out_of_order);
+    var capture: Capture = .{};
+    defer capture.deinit();
+    const end = try receive(&probe.client, options, capture.sink(), .terminal);
+    try testing.expect(end.succeeded());
+    try testing.expectEqual(2, end.stdout_bytes);
+    try testing.expectEqual(0, end.out_of_order);
+    try testing.expectEqualStrings("ok", capture.stdout.items);
+}
+
 test "a run's output reaches the sink and its exit reaches the caller" {
     var probe = try FakeProbe.init();
     defer probe.deinit();
@@ -421,7 +835,7 @@ test "a run's output reaches the sink and its exit reaches the caller" {
     }.serve, .{&probe});
     defer thread.join();
 
-    const outcome = try run(probe.client_fd, .{
+    const outcome = try run(&probe.client, .{
         .run_id = 7,
         .timeout_ms = 10_000,
         .argv = &.{ "/data/local/tmp/llama-bench", "-o", "json" },
@@ -449,6 +863,88 @@ test "a run's output reaches the sink and its exit reaches the caller" {
     try testing.expect(outcome.telemetry.throttled);
 }
 
+test "a Pi run keeps the firmware's bits on either side of it, the clock range and swap" {
+    var probe = try FakeProbe.init();
+    defer probe.deinit();
+    var capture: Capture = .{};
+    defer capture.deinit();
+
+    const thread = try std.Thread.spawn(.{}, struct {
+        fn serve(fake: *FakeProbe) void {
+            var request: proto.ExecRequest.Decoded = undefined;
+            fake.readRequest(&request) catch return;
+            // Before the child: the soft temperature limit was hit some
+            // time since boot, and that is not this run's doing.
+            fake.sendTelemetry(.{ .firmware_throttle = 0x80, .arm_clock_mhz = 2400, .swapped_out = false }) catch return;
+            fake.sendEvent(.{ .kind = .accepted, .run_id = request.run_id }) catch return;
+            fake.sendTelemetry(.{ .firmware_throttle = 0x80, .arm_clock_mhz = 2400, .swapped_out = false, .swapped_in = true }) catch return;
+            // Under-voltage came and went between two samples: only its
+            // "since boot" bit shows.
+            fake.sendTelemetry(.{ .firmware_throttle = 0x90, .arm_clock_mhz = 1500, .swapped_out = true }) catch return;
+            fake.sendEvent(.{ .kind = .exited, .run_id = request.run_id }) catch return;
+        }
+    }.serve, .{&probe});
+    defer thread.join();
+
+    const outcome = try run(&probe.client, .{
+        .run_id = 9,
+        .timeout_ms = 10_000,
+        .argv = &.{"/home/pi/.cache/zzzbench/zzz-1/zzz"},
+        .client_deadline_ms = 5_000,
+    }, capture.sink());
+    const seen = outcome.telemetry;
+    try testing.expectEqual(@as(u32, 2), seen.firmware_samples);
+    try testing.expectEqual(@as(u8, 0), seen.firmware_now);
+    try testing.expectEqual(@as(?u8, 0x8), seen.firmware_since_boot_before);
+    try testing.expectEqual(@as(u8, 0x9), seen.firmware_since_boot_after);
+    try testing.expectEqual(proto.firmware_under_voltage, seen.firmwareNew());
+    try testing.expect(seen.sawArmClock());
+    try testing.expectEqual(@as(u16, 1500), seen.arm_clock_mhz_min);
+    try testing.expectEqual(@as(u16, 2400), seen.arm_clock_mhz_max);
+    try testing.expectEqual(@as(u32, 2), seen.swap_samples);
+    try testing.expect(seen.swapped_out);
+    try testing.expect(seen.swapped_in);
+    try testing.expect(!seen.firmware_unreadable);
+}
+
+test "a run is judged on the device's state as it started, from the newest frame before it" {
+    var probe = try FakeProbe.init();
+    defer probe.deinit();
+    var capture: Capture = .{};
+    defer capture.deinit();
+
+    const thread = try std.Thread.spawn(.{}, struct {
+        fn serve(fake: *FakeProbe) void {
+            var request: proto.ExecRequest.Decoded = undefined;
+            // A stale frame from the gap between runs, then the probe's
+            // frame from just before the spawn: throttled at that instant,
+            // with a failed read. The run's own frames are clean.
+            fake.readRequest(&request) catch return;
+            fake.sendTelemetry(.{ .firmware_throttle = 0x82 }) catch return;
+            fake.sendTelemetry(.{ .firmware_throttle = 0x88, .firmware_read_failed = true }) catch return;
+            fake.sendEvent(.{ .kind = .accepted, .run_id = request.run_id }) catch return;
+            fake.sendTelemetry(.{ .firmware_throttle = 0x80 }) catch return;
+            fake.sendEvent(.{ .kind = .exited, .run_id = request.run_id }) catch return;
+        }
+    }.serve, .{&probe});
+    defer thread.join();
+
+    const outcome = try run(&probe.client, .{
+        .run_id = 9,
+        .timeout_ms = 10_000,
+        .argv = &.{"/home/pi/zzz"},
+        .client_deadline_ms = 5_000,
+    }, capture.sink());
+    const seen = outcome.telemetry;
+    // The start counts against the run; the stale frame does not.
+    try testing.expectEqual(proto.firmware_soft_temp_limit, seen.firmware_now);
+    try testing.expect(seen.firmware_read_failed);
+    try testing.expectEqual(@as(?u8, 0x8), seen.firmware_since_boot_before);
+    try testing.expectEqual(@as(u8, 0), seen.firmwareNew());
+    // One sample in the run itself; the start frame is not one of them.
+    try testing.expectEqual(@as(u32, 1), seen.firmware_samples);
+}
+
 test "a refused run is reported, not retried or mistaken for a result" {
     var probe = try FakeProbe.init();
     defer probe.deinit();
@@ -459,6 +955,8 @@ test "a refused run is reported, not retried or mistaken for a result" {
         fn serve(fake: *FakeProbe) void {
             var request: proto.ExecRequest.Decoded = undefined;
             fake.readRequest(&request) catch return;
+            fake.sendOutput(request.run_id, 9, .stdout, "early") catch return;
+            fake.sendOutput(request.run_id, 10, .stderr, "early") catch return;
             fake.sendEvent(.{
                 .kind = .rejected,
                 .reason = .disabled,
@@ -468,7 +966,7 @@ test "a refused run is reported, not retried or mistaken for a result" {
     }.serve, .{&probe});
     defer thread.join();
 
-    const outcome = try run(probe.client_fd, .{
+    const outcome = try run(&probe.client, .{
         .run_id = 9,
         .timeout_ms = 1_000,
         .argv = &.{"/bin/true"},
@@ -478,6 +976,145 @@ test "a refused run is reported, not retried or mistaken for a result" {
     try testing.expect(!outcome.succeeded());
     try testing.expectEqual(proto.ExecEvent.Kind.rejected, outcome.kind);
     try testing.expectEqual(proto.ExecEvent.Reason.disabled, outcome.reason);
+    try testing.expectEqual(0, outcome.stdout_bytes);
+    try testing.expectEqual(0, outcome.stderr_bytes);
+    try testing.expectEqual(0, outcome.out_of_order);
+    try testing.expectEqualStrings("", capture.stdout.items);
+    try testing.expectEqualStrings("", capture.stderr.items);
+}
+
+const WaitCounter = struct {
+    notices: u32 = 0,
+
+    fn notice(self: *WaitCounter) Wait.Notice {
+        return .{ .context = self, .waiting = waiting };
+    }
+
+    fn waiting(context: *anyopaque, _: Wait) void {
+        const self: *WaitCounter = @ptrCast(@alignCast(context));
+        self.notices += 1;
+    }
+};
+
+test "a device busy with another bench's run is asked again until it is free" {
+    var probe = try FakeProbe.init();
+    defer probe.deinit();
+    var capture: Capture = .{};
+    defer capture.deinit();
+
+    const thread = try std.Thread.spawn(.{}, struct {
+        fn serve(fake: *FakeProbe) void {
+            var request: proto.ExecRequest.Decoded = undefined;
+            // Twice refused: another probe holds the device.
+            for (0..2) |_| {
+                fake.readRequest(&request) catch return;
+                fake.sendEvent(.{ .kind = .rejected, .reason = .busy, .run_id = request.run_id }) catch return;
+            }
+            fake.readRequest(&request) catch return;
+            fake.sendEvent(.{ .kind = .accepted, .run_id = request.run_id }) catch return;
+            fake.sendOutput(request.run_id, 0, .stdout, "done") catch return;
+            fake.sendEvent(.{ .kind = .exited, .run_id = request.run_id }) catch return;
+        }
+    }.serve, .{&probe});
+    defer thread.join();
+
+    var counter: WaitCounter = .{};
+    const outcome = try runWhenFree(&probe.client, .{
+        .run_id = 9,
+        .timeout_ms = 1_000,
+        .argv = &.{"/bin/true"},
+        .client_deadline_ms = 5_000,
+    }, capture.sink(), .{ .retry_ms = 1, .notice = counter.notice() });
+    try testing.expect(outcome.succeeded());
+    try testing.expectEqualStrings("done", capture.stdout.items);
+    // Said once, not once per ask.
+    try testing.expectEqual(@as(u32, 1), counter.notices);
+}
+
+test "a device that stays busy past the limit is reported busy, and other refusals are not waited on" {
+    var probe = try FakeProbe.init();
+    defer probe.deinit();
+    var capture: Capture = .{};
+    defer capture.deinit();
+
+    const thread = try std.Thread.spawn(.{}, struct {
+        fn serve(fake: *FakeProbe) void {
+            var request: proto.ExecRequest.Decoded = undefined;
+            // Limit 3 ms at 1 ms a wait: the first ask and three more.
+            for (0..4) |_| {
+                fake.readRequest(&request) catch return;
+                fake.sendEvent(.{ .kind = .rejected, .reason = .busy, .run_id = request.run_id }) catch return;
+            }
+            fake.readRequest(&request) catch return;
+            fake.sendEvent(.{ .kind = .rejected, .reason = .disabled, .run_id = request.run_id }) catch return;
+        }
+    }.serve, .{&probe});
+    defer thread.join();
+
+    const busy = try runWhenFree(&probe.client, .{
+        .run_id = 9,
+        .timeout_ms = 1_000,
+        .argv = &.{"/bin/true"},
+        .client_deadline_ms = 5_000,
+    }, capture.sink(), .{ .retry_ms = 1, .limit_ms = 3 });
+    try testing.expectEqual(proto.ExecEvent.Kind.rejected, busy.kind);
+    try testing.expectEqual(proto.ExecEvent.Reason.busy, busy.reason);
+
+    const disabled = try runWhenFree(&probe.client, .{
+        .run_id = 10,
+        .timeout_ms = 1_000,
+        .argv = &.{"/bin/true"},
+        .client_deadline_ms = 5_000,
+    }, capture.sink(), .{ .retry_ms = 1 });
+    try testing.expectEqual(proto.ExecEvent.Reason.disabled, disabled.reason);
+}
+
+test "the busy limit is the comparison's, and a stop ends the wait" {
+    var probe = try FakeProbe.init();
+    defer probe.deinit();
+    var capture: Capture = .{};
+    defer capture.deinit();
+
+    const thread = try std.Thread.spawn(.{}, struct {
+        fn serve(fake: *FakeProbe) void {
+            var request: proto.ExecRequest.Decoded = undefined;
+            // The first run waits out the whole limit: 3 ms at 1 ms a
+            // wait. The next is asked once and refused at once, and so is
+            // the stopped one.
+            for (0..6) |_| {
+                fake.readRequest(&request) catch return;
+                fake.sendEvent(.{ .kind = .rejected, .reason = .busy, .run_id = request.run_id }) catch return;
+            }
+        }
+    }.serve, .{&probe});
+    defer thread.join();
+
+    var waited: u64 = 0;
+    const options: Options = .{
+        .run_id = 9,
+        .timeout_ms = 1_000,
+        .argv = &.{"/bin/true"},
+        .client_deadline_ms = 5_000,
+    };
+    const first = try runWhenFree(&probe.client, options, capture.sink(), .{ .retry_ms = 1, .limit_ms = 3, .waited_ms = &waited });
+    try testing.expectEqual(proto.ExecEvent.Reason.busy, first.reason);
+    try testing.expectEqual(@as(u64, 3), waited);
+    // The comparison's budget is spent: no second ten minutes.
+    const second = try runWhenFree(&probe.client, options, capture.sink(), .{ .retry_ms = 1, .limit_ms = 3, .waited_ms = &waited });
+    try testing.expectEqual(proto.ExecEvent.Reason.busy, second.reason);
+    try testing.expectEqual(@as(u64, 3), waited);
+
+    const Stopper = struct {
+        fn requested(_: *anyopaque) bool {
+            return true;
+        }
+    };
+    var unused: u8 = 0;
+    const stopped = try runWhenFree(&probe.client, options, capture.sink(), .{
+        .retry_ms = 1,
+        .stop = .{ .context = &unused, .requested = Stopper.requested },
+    });
+    try testing.expectEqual(proto.ExecEvent.Reason.busy, stopped.reason);
 }
 
 test "requested metrics reassemble before exit and never enter process output" {
@@ -499,7 +1136,7 @@ test "requested metrics reassemble before exit and never enter process output" {
         }
     }.serve, .{&probe});
     defer thread.join();
-    const outcome = try run(probe.client_fd, .{
+    const outcome = try run(&probe.client, .{
         .run_id = 41,
         .timeout_ms = 1000,
         .argv = &.{"/bin/true"},
@@ -509,6 +1146,60 @@ test "requested metrics reassemble before exit and never enter process output" {
     try testing.expect(outcome.succeeded());
     try testing.expectEqual(@as(u64, 42), outcome.metrics.?.minor_faults);
     try testing.expectEqual(@as(usize, 0), capture.stdout.items.len);
+}
+
+test "exec desync on unknown magic stops further requests until reconnect" {
+    var probe = try FakeProbe.init();
+    defer probe.deinit();
+    var options: Options = .{ .run_id = 1, .timeout_ms = 1000, .argv = &.{"/bin/test"}, .client_deadline_ms = 2000 };
+    try probe.sendBytes("bad!");
+    try testing.expectError(error.Desync, run(&probe.client, options, discard));
+    try net.setNonBlocking(probe.fd);
+    var request: proto.ExecRequest.Decoded = undefined;
+    try probe.readRequest(&request);
+    try testing.expectEqual(options.run_id, request.run_id);
+
+    // The first request is drained. A second write would be readable
+    // even if the client immediately failed on the same buffered bytes.
+    options.run_id += 1;
+    try testing.expectError(error.Desync, run(&probe.client, options, discard));
+    var peer = [_]std.posix.pollfd{.{ .fd = probe.fd, .events = std.posix.POLL.IN, .revents = 0 }};
+    try testing.expectEqual(0, try std.posix.poll(&peer, 0));
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    try testing.expectError(error.Desync, @import("remote_digest.zig").hash(
+        arena.allocator(),
+        &probe.client,
+        options.run_id,
+        "/bin/sha256sum",
+        &.{"/model"},
+        true,
+        .{},
+    ));
+    try testing.expectError(error.Desync, sendRequest(&probe.client, options));
+    try testing.expectEqual(0, try std.posix.poll(&peer, 0));
+
+    var fresh = try FakeProbe.init();
+    defer fresh.deinit();
+    try fresh.sendEvent(.{ .kind = .accepted, .run_id = options.run_id });
+    try fresh.sendEvent(.{ .kind = .exited, .run_id = options.run_id });
+    try testing.expect((try run(&fresh.client, options, discard)).succeeded());
+    try net.setNonBlocking(fresh.fd);
+    try fresh.readRequest(&request);
+    try testing.expectEqual(options.run_id, request.run_id);
+}
+
+test "exec desync during awaitAccepted persists after consuming the invalid frame" {
+    var probe = try FakeProbe.init();
+    defer probe.deinit();
+    const options: Options = .{ .run_id = 1, .timeout_ms = 1000, .argv = &.{"/bin/test"}, .client_deadline_ms = 2000 };
+    try sendRequest(&probe.client, options);
+    // A complete output frame with an invalid zero run ID is consumed.
+    try probe.sendBytes(std.mem.asBytes(&proto.RawOutput{ .run_id = 0 }));
+    try probe.sendEvent(.{ .kind = .accepted, .run_id = options.run_id });
+    try testing.expectError(error.Desync, awaitAccepted(&probe.client, options));
+    try testing.expectError(error.Desync, awaitAccepted(&probe.client, options));
+    try testing.expectError(error.Desync, sendRequest(&probe.client, options));
 }
 
 test "a probe that stops answering fails the run instead of hanging" {
@@ -530,7 +1221,7 @@ test "a probe that stops answering fails the run instead of hanging" {
     }.serve, .{&probe});
     defer thread.join();
 
-    try testing.expectError(error.ClientDeadline, run(probe.client_fd, .{
+    try testing.expectError(error.ClientDeadline, run(&probe.client, .{
         .run_id = 11,
         .timeout_ms = 60_000,
         .argv = &.{"/bin/sleep"},
@@ -569,7 +1260,7 @@ test "a probe with no readable sensors reports absent, not zero" {
     }.serve, .{&probe});
     defer thread.join();
 
-    const outcome = try run(probe.client_fd, .{
+    const outcome = try run(&probe.client, .{
         .run_id = 13,
         .timeout_ms = 1_000,
         .argv = &.{"/bin/true"},

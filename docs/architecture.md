@@ -45,7 +45,8 @@ Ordinary local dashboard run
 ```
 
 A probe is the companion process that runs commands and sends measurements back to
-the application. Local comparisons also use this probe transport. The ordinary
+the application. On an SSH host, each probe connection is an ssh session running
+the staged probe with `--stdio`. Local comparisons also use this probe transport. The ordinary
 local dashboard has a direct engine runner; these are distinct execution paths.
 
 ## Source Map
@@ -59,6 +60,7 @@ local dashboard has a direct engine runner; these are distinct execution paths.
 | `tools/zzzbench/exec_client.zig`, `wire.zig` | Probe requests, responses, cancellation, connection handling |
 | `tools/zzzbench/engine.zig` | Direct host runner and engine progress state |
 | `tools/zzzbench/discovery/`, `bundle.zig`, `model_sync.zig` | Device discovery, supplied-binary setup, model transfer |
+| `tools/zzzbench/ssh_*.zig`, `remote_digest.zig` | SSH transport, logins, staging, lifecycle checks, on-device digests |
 | `tools/zzzbench/model_catalog.zig`, `shared/gguf_metadata.zig` | Model-file discovery and metadata-only inspection |
 | `tools/zzzbench/comparison_receipt.zig`, `comparison_report.zig` | Saved run evidence and reports |
 | `tools/zzzbench/ui/` | Terminal screens and application presentation |
@@ -88,9 +90,11 @@ executable interface; other adapters use their own commands and output formats.
 - A named, supported `zzzbench` library module is not exported yet. Only `proto`
   and `engine_contract` are exported; importing those is different from consuming
   the whole comparison coordinator as a library. The other `shared/` modules are
-  application utilities.
-- The current application build targets macOS. Linux runs the portable tests;
-  Android setup transfers supplied binaries. Runtime download, signing, and
+  application utilities. A package that assembles runtime bundles reads the v1
+  layout from `@import("zzz").bundle_layout` in its build.zig, and the installed
+  `zzzbench` artifact from the dependency.
+- The interactive application targets macOS; Linux builds it for the tests and
+  SSH checks. Android and SSH setup transfer supplied binaries. Runtime download, signing, and
   installation automation are separate work.
 
 Keep measurement policy in the coordinator, command/output translation in the

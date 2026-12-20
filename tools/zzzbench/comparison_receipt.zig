@@ -116,6 +116,10 @@ pub const Receipt = struct {
         try json.write(plan.model_sha256);
         try json.objectField("policy");
         try json.write(plan.policy);
+        // Which device conditions void a repetition: part of the
+        // experiment, so committed before anything runs.
+        try json.objectField("conditions");
+        try json.write(plan.conditions.label());
         try json.objectField("manifest_sources");
         try json.write(sources);
         try json.objectField("baseline");
@@ -416,6 +420,8 @@ test "a comparison leaves a receipt that can be re-derived from" {
     // The order is committed to before the first warm-up, so a reviewer
     // can check the rotation actually happened.
     try testing.expect(std.mem.indexOf(u8, plan_text, "\"engine\": \"llamacpp\"") != null);
+    // So are the rules that can void a repetition.
+    try testing.expect(std.mem.indexOf(u8, plan_text, "\"conditions\": \"unjudged\"") != null);
     try testing.expect(std.mem.indexOf(u8, plan_text, "\"measured\": false") != null);
     try testing.expect(std.mem.indexOf(u8, plan_text, "hf_secret") == null);
     try testing.expect(std.mem.indexOf(u8, plan_text, "HF_TOKEN=<redacted>") != null);

@@ -2,6 +2,13 @@
 //! repository would, with the terminal toolkit disabled so it is never fetched.
 const std = @import("std");
 
+// The build-script interface, as a bundle assembler would read it.
+const bundle_layout = @import("zzz").bundle_layout;
+comptime {
+    std.debug.assert(std.mem.startsWith(u8, bundle_layout.android_dir, "share/zzzbench/v1/"));
+    std.debug.assert(std.mem.startsWith(u8, bundle_layout.macos_dir, "share/zzzbench/v1/"));
+}
+
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});

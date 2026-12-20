@@ -7,6 +7,10 @@ fidelity = "summary"
 bin.host = "~/llama.cpp/build/bin/llama-bench"
 bin.android = "/data/local/tmp/llamacpp/bin/llama-bench"
 env.android = { LD_LIBRARY_PATH = "/data/local/tmp/llamacpp/lib" }
+# A Linux device reached over ssh:HOST:DIR. Install or link a llama.cpp
+# build tree at DIR/llamacpp; the bench never builds or ships it.
+bin.linux = "{workspace}/llamacpp/bin/llama-bench"
+env.linux = { LD_LIBRARY_PATH = "{workspace}/llamacpp/bin" }
 
 # The comparison coordinator owns repetitions; one process is one sample.
 #

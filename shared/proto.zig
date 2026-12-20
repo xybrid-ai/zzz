@@ -48,6 +48,31 @@ pub const kernel_pin_min_version: u8 = 2;
 pub const exec_min_version: u8 = 3;
 pub const capability_exec: u8 = 1 << 0;
 pub const capability_exec_metrics: u8 = 1 << 1;
+/// The probe reports device conditions in its telemetry (`linux_flag_*`:
+/// firmware throttle state, swap) and sends a frame just before an exec
+/// child starts and just before its end is reported. A bench judges a
+/// run's conditions only on a probe that says so; an older one is left
+/// unjudged rather than passed as clean.
+pub const capability_device_conditions: u8 = 1 << 2;
+/// The probe ends a session whose bench has gone quiet, once that bench
+/// has sent a `Heartbeat`. A bench sends them only to a probe that says
+/// so: an older probe reads the frame as a desync and drops the session.
+pub const capability_heartbeat: u8 = 1 << 3;
+
+/// `Hello.platform`: which operating system the probe runs on, so the
+/// bench resolves the right remote paths. "linux sysfs" telemetry alone
+/// cannot tell an Android phone from a Raspberry Pi. Zero is a probe that
+/// predates the field: the bench keeps its old inference for it.
+pub const platform_unknown: u8 = 0;
+pub const platform_android: u8 = 1;
+pub const platform_linux: u8 = 2;
+pub const platform_darwin: u8 = 3;
+
+/// `Hello.source` of a Mac probe that samples its Mac: per-core load and
+/// memory from the Mach host statistics, the thermal state from the
+/// thermal pressure level. A Mac probe from before it sampled anything
+/// says "synthetic", and its frames are placeholders.
+pub const source_darwin = "darwin sysctl";
 
 pub const hello_magic: u32 = 0x7A7A_7A48; // "zzzH" — Hello
 pub const hardware_info_magic: u32 = 0x7A7A_7A49; // "zzzI" — HardwareInfo
@@ -61,6 +86,7 @@ pub const raw_output_magic: u32 = 0x7A7A_7A4F; // "zzzO" — RawOutput
 pub const exec_event_magic: u32 = 0x7A7A_7A56; // "zzzV" — ExecEvent
 pub const exec_cancel_magic: u32 = 0x7A7A_7A43; // "zzzC" — ExecCancel
 pub const exec_metrics_magic: u32 = 0x7A7A_7A4D; // "zzzM" — ExecMetrics (requested only)
+pub const heartbeat_magic: u32 = 0x7A7A_7A4B; // "zzzK" — Heartbeat
 
 /// Bits in `RunRequest.flags`. A probe ignores unsupported bits, and the
 /// bench sets only bits it needs. Optional frames require an explicit request.
@@ -68,6 +94,41 @@ pub const run_flag_want_text: u32 = 1 << 0;
 
 pub const ios_battery_pct_unavailable: u8 = std.math.maxInt(u8);
 pub const ios_flag_low_power_mode: u8 = 1 << 0;
+
+/// `TelemetryFrame.firmware_throttle`: a Raspberry Pi firmware's own
+/// throttle state (`vcgencmd get_throttled`) in one byte. The low nibble
+/// is what holds now; the high nibble is the same four conditions since
+/// boot, the firmware's bits 16-19.
+pub const firmware_under_voltage: u8 = 1 << 0;
+pub const firmware_arm_capped: u8 = 1 << 1;
+pub const firmware_throttled: u8 = 1 << 2;
+pub const firmware_soft_temp_limit: u8 = 1 << 3;
+pub const firmware_now_mask: u8 = 0x0f;
+pub const firmware_since_boot_shift = 4;
+
+/// The firmware's `get_throttled` word, packed as `firmware_throttle`.
+pub fn packFirmwareThrottle(word: u32) u8 {
+    const now: u8 = @intCast(word & 0xf);
+    const since_boot: u8 = @intCast((word >> 16) & 0xf);
+    return now | (since_boot << firmware_since_boot_shift);
+}
+
+/// Bits in `TelemetryFrame.linux_flags`. Each marks a reading as real. A
+/// probe that predates them, or a device without the source, leaves the
+/// bit clear, and the value reads as unknown rather than as zero.
+pub const linux_flag_firmware_sampled: u8 = 1 << 0;
+/// The device has the firmware interface but this user cannot open it
+/// (not in `video`): its throttle state is unknown, not clean.
+pub const linux_flag_firmware_unreadable: u8 = 1 << 1;
+pub const linux_flag_swap_sampled: u8 = 1 << 2;
+/// Pages were swapped out since the previous frame: memory pressure now.
+pub const linux_flag_swapped_out: u8 = 1 << 3;
+/// Pages were swapped in since the previous frame: often only pages an
+/// earlier pressure pushed out, coming back as idle processes wake.
+pub const linux_flag_swapped_in: u8 = 1 << 4;
+/// The firmware interface is open, but this frame's read of it failed:
+/// the throttle state at this sample is unknown, not clean.
+pub const linux_flag_firmware_read_failed: u8 = 1 << 5;
 pub const hardware_info_flag_gpu_name_read: u32 = 1 << 0;
 pub const hardware_info_flag_soc_inferred: u32 = 1 << 1;
 pub const hardware_info_flag_npu_unavailable: u32 = 1 << 2;
@@ -105,7 +166,8 @@ pub const Hello = extern struct {
     device_name: [32]u8 = @splat(0),
     /// e.g. "Tensor G3", "Apple M3", "BCM2712"
     soc_name: [32]u8 = @splat(0),
-    /// e.g. "linux sysfs", "synthetic", "darwin sysctl"
+    /// "linux sysfs", "ios network", `source_darwin`, or "synthetic" for a
+    /// probe whose frames are placeholders.
     source: [16]u8 = @splat(0),
 
     /// 1 if this probe was started with --engine + --model and can
@@ -140,7 +202,11 @@ pub const Hello = extern struct {
     perf_cores: u8 = 0,
     /// Opt-in capabilities. Zero means no optional capabilities are advertised.
     capabilities: u8 = 0,
-    _pad1: [3]u8 = @splat(0),
+    /// One of the `platform_*` values. Carved from what was trailing
+    /// padding, so the frame stays 128 bytes and an older bench, which
+    /// never read those bytes, is unaffected.
+    platform: u8 = platform_unknown,
+    _pad1: [2]u8 = @splat(0),
 
     pub fn nameSlice(buf: *const [32]u8) []const u8 {
         const end = std.mem.indexOfScalar(u8, buf, 0) orelse buf.len;
@@ -154,6 +220,11 @@ pub const Hello = extern struct {
 
 comptime {
     std.debug.assert(@sizeOf(Hello) == 128);
+    // Every pre-existing field keeps its offset; `platform` sits in the
+    // first byte of the old three-byte tail.
+    std.debug.assert(@offsetOf(Hello, "proto_version") == 121);
+    std.debug.assert(@offsetOf(Hello, "capabilities") == 124);
+    std.debug.assert(@offsetOf(Hello, "platform") == 125);
 }
 
 /// Optional probe metadata sent immediately after Hello by probes
@@ -239,6 +310,33 @@ pub const HardwareInfoRequest = extern struct {
 
 comptime {
     std.debug.assert(@sizeOf(HardwareInfoRequest) == 32);
+}
+
+/// Sent bench → probe: the bench is still there. A probe advertising
+/// `capability_heartbeat` that has had one ends the session after
+/// `idle_timeout_ms` with nothing at all from the bench, taking the run
+/// with it, so a bench that vanished — a laptop asleep, a dropped network,
+/// a stopped process — does not leave a benchmark going on a device nobody is
+/// reading. A session's end of input says the same thing faster; this is
+/// for the bench that goes quiet without one, which an SSH server notices
+/// only when TCP gives up, minutes later.
+pub const Heartbeat = extern struct {
+    magic: u32 = heartbeat_magic,
+    version: u16 = 1,
+    _pad0: u16 = 0,
+    /// How long the probe may hear nothing from the bench. The probe
+    /// clamps it (`heartbeat_idle_min_ms`, `heartbeat_idle_max_ms`).
+    idle_timeout_ms: u32,
+    _reserved: u32 = 0,
+};
+
+/// A probe will not end a session sooner than this, whatever a bench
+/// asks: a Wi-Fi hiccup should not cost a run.
+pub const heartbeat_idle_min_ms: u32 = 2_000;
+pub const heartbeat_idle_max_ms: u32 = 10 * 60 * 1000;
+
+comptime {
+    std.debug.assert(@sizeOf(Heartbeat) == 16);
 }
 
 /// Sent bench → probe to ask the probe to spawn its configured
@@ -991,6 +1089,7 @@ pub fn fixedFrameSize(m: u32) ?usize {
         exec_event_magic => @sizeOf(ExecEvent),
         exec_metrics_magic => @sizeOf(ExecMetrics),
         exec_cancel_magic => @sizeOf(ExecCancel),
+        heartbeat_magic => @sizeOf(Heartbeat),
         else => null,
     };
 }
@@ -1001,13 +1100,20 @@ pub fn fixedFrameSize(m: u32) ?usize {
 pub const TelemetryFrame = extern struct {
     magic: u32 = magic,
     version: u16 = version,
-    _pad0: u16 = 0,
+    /// Raspberry Pi: the ARM clock its firmware measured (`vcgencmd
+    /// measure_clock arm`), MHz. A firmware cap shows here and never in
+    /// `cpu_freq_mhz`, which is the kernel's request. 0 = not sampled.
+    /// Carved from what was padding, like the fields at offsets 105-106:
+    /// every older probe sends zero, and an older bench never reads them.
+    arm_clock_mhz: u16 = 0,
 
     /// Monotonic nanoseconds since probe start.
     ts_ns: u64,
 
     // CPU — Pixel 8 / Tensor G3 has 1 prime + 4 big + 4 little. We
-    // model the upper bound (8 cores) and use NaN for absent slots.
+    // model the upper bound (8 cores) and use NaN for absent slots. A Mac
+    // (`source_darwin`) sends clusters instead: slot 0 is its performance
+    // cores' average load, slot 1 its efficiency cores'.
     cpu_util_pct: [8]f32, // 0..100, NaN if absent
     cpu_freq_mhz: [8]u32, // 0 if absent
 
@@ -1025,9 +1131,16 @@ pub const TelemetryFrame = extern struct {
     skin_temp_mc: i32,
     soc_temp_mc: i32,
 
-    /// 1 if any thermal zone is in throttle, 0 otherwise.
+    /// 1 while the device says it is throttling: iOS and a Mac from their
+    /// thermal state (serious or critical), a Raspberry Pi from its
+    /// firmware's current bits. 0 otherwise, and always 0 from probes with no
+    /// such signal (Android).
     throttling: u8,
-    _pad1: [3]u8 = .{ 0, 0, 0 },
+    /// `firmware_*` bits; meaningful only with `linux_flag_firmware_sampled`.
+    firmware_throttle: u8 = 0,
+    /// `linux_flag_*` bits.
+    linux_flags: u8 = 0,
+    _pad1: u8 = 0,
 
     /// Live decode tok/s. NaN until the bench publishes a measurement
     /// back to the probe (future: bidirectional). For now the probe
@@ -1047,8 +1160,10 @@ pub const TelemetryFrame = extern struct {
     /// the host cannot sample it; 0 means sampled and currently no headroom.
     mem_available_mb: u32 = std.math.maxInt(u32),
 
-    /// iOS-only extension fields. These reuse the v1 trailing frame padding
-    /// without changing frame size; non-iOS probes leave them at sentinels.
+    /// iOS extension fields. These reuse the v1 trailing frame padding
+    /// without changing frame size; other probes leave them at sentinels,
+    /// except `ios_thermal_state`, which a Mac fills from its thermal
+    /// pressure level: Apple's thermal states are the same on both.
     ios_battery_pct: u8 = ios_battery_pct_unavailable, // 0..100, 255 absent
     ios_power_state: u8 = @intFromEnum(IosPowerState.unknown),
     ios_thermal_state: u8 = @intFromEnum(IosThermalState.unknown),
@@ -1059,6 +1174,15 @@ comptime {
     // Locking the size catches accidental field churn — bump `version`
     // when changing the layout.
     std.debug.assert(@sizeOf(TelemetryFrame) == 128);
+    // Every field that predates the firmware ones keeps its offset; those
+    // sit in what was padding.
+    std.debug.assert(@offsetOf(TelemetryFrame, "arm_clock_mhz") == 6);
+    std.debug.assert(@offsetOf(TelemetryFrame, "ts_ns") == 8);
+    std.debug.assert(@offsetOf(TelemetryFrame, "throttling") == 104);
+    std.debug.assert(@offsetOf(TelemetryFrame, "firmware_throttle") == 105);
+    std.debug.assert(@offsetOf(TelemetryFrame, "linux_flags") == 106);
+    std.debug.assert(@offsetOf(TelemetryFrame, "decode_tok_s") == 108);
+    std.debug.assert(@offsetOf(TelemetryFrame, "mem_available_mb") == 120);
 }
 
 /// A frame with every field set to its "absent" sentinel — NaN for
@@ -1117,6 +1241,7 @@ test "fixedFrameSize dispatch" {
     try std.testing.expectEqual(@as(?usize, @sizeOf(RunRequest)), fixedFrameSize(run_request_magic));
     try std.testing.expectEqual(@as(?usize, @sizeOf(ExecEvent)), fixedFrameSize(exec_event_magic));
     try std.testing.expectEqual(@as(?usize, @sizeOf(ExecCancel)), fixedFrameSize(exec_cancel_magic));
+    try std.testing.expectEqual(@as(?usize, @sizeOf(Heartbeat)), fixedFrameSize(heartbeat_magic));
     try std.testing.expectEqual(@as(?usize, null), fixedFrameSize(run_spec_magic));
     try std.testing.expectEqual(@as(?usize, null), fixedFrameSize(exec_request_magic));
     try std.testing.expectEqual(@as(?usize, null), fixedFrameSize(raw_output_magic));
@@ -1428,4 +1553,49 @@ test "model names preserve unrecognized filename suffixes" {
     const path = "/models/Sample-Q4_0-custom.gguf";
     try std.testing.expectEqualStrings("Sample-Q4_0-custom", deriveModelName(path));
     try std.testing.expectEqual(@as(?[]const u8, null), quantFromPath(path));
+}
+
+test "firmware fields ride the old padding: a legacy frame reads as unsampled" {
+    // Every older probe zero-filled bytes 6-7 and 105-107.
+    var legacy = sentinelFrame(1);
+    const bytes: *[@sizeOf(TelemetryFrame)]u8 = @ptrCast(&legacy);
+    @memset(bytes[6..8], 0);
+    @memset(bytes[105..108], 0);
+    try std.testing.expectEqual(@as(u16, 0), legacy.arm_clock_mhz);
+    try std.testing.expectEqual(@as(u8, 0), legacy.linux_flags & linux_flag_firmware_sampled);
+    try std.testing.expectEqual(@as(u8, 0), legacy.linux_flags & linux_flag_swap_sampled);
+
+    var pi = sentinelFrame(1);
+    pi.arm_clock_mhz = 2400;
+    pi.firmware_throttle = packFirmwareThrottle(0x80008);
+    pi.linux_flags = linux_flag_firmware_sampled;
+    const pi_bytes: *const [@sizeOf(TelemetryFrame)]u8 = @ptrCast(&pi);
+    try std.testing.expectEqual(@as(u16, 2400), std.mem.readInt(u16, pi_bytes[6..8], .little));
+    try std.testing.expectEqual(@as(u8, 0x88), pi_bytes[105]);
+    try std.testing.expectEqual(linux_flag_firmware_sampled, pi_bytes[106]);
+}
+
+test "the firmware word packs as now in the low nibble, since boot in the high" {
+    try std.testing.expectEqual(@as(u8, 0x00), packFirmwareThrottle(0));
+    // Soft temperature limit active and since boot.
+    try std.testing.expectEqual(@as(u8, 0x88), packFirmwareThrottle(0x80008));
+    // Under-voltage once, since cleared: since boot only.
+    try std.testing.expectEqual(@as(u8, 0x10), packFirmwareThrottle(0x10000));
+    // Every bit the firmware defines, nothing beyond them.
+    try std.testing.expectEqual(@as(u8, 0xff), packFirmwareThrottle(0xffff_ffff));
+}
+
+test "Hello.platform rides the old padding: legacy bytes read as unknown" {
+    // A version-1 probe zero-filled bytes 125..127; the field must read
+    // as "unknown" so the bench falls back to its old inference.
+    var legacy: [@sizeOf(Hello)]u8 align(@alignOf(Hello)) = @splat(0);
+    const tail: *Hello = @ptrCast(@alignCast(&legacy));
+    try std.testing.expectEqual(platform_unknown, tail.platform);
+
+    var linux = Hello{};
+    linux.platform = platform_linux;
+    const bytes: *const [@sizeOf(Hello)]u8 = @ptrCast(&linux);
+    try std.testing.expectEqual(platform_linux, bytes[125]);
+    try std.testing.expectEqual(@as(u8, 0), bytes[126]);
+    try std.testing.expectEqual(@as(u8, 0), bytes[127]);
 }

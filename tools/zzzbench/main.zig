@@ -36,6 +36,7 @@ const compare_command = @import("compare_command.zig");
 const comparison = @import("comparison.zig");
 const device_picker = @import("device_picker.zig");
 const engine_mod = @import("engine.zig");
+const bundle = @import("bundle.zig");
 const engine_manifest = @import("engine_manifest.zig");
 const engine_registry = @import("engine_registry.zig");
 const device_comparison = @import("device_comparison.zig");
@@ -52,12 +53,25 @@ const run_policy = @import("run_policy.zig");
 const RunPolicy = run_policy.RunPolicy;
 const tty = @import("tty.zig");
 const wire = @import("wire.zig");
+const ssh_transport = @import("ssh_transport.zig");
+const ssh_client = @import("ssh_client.zig");
+const ssh_check = @import("ssh_check.zig");
+const ssh_check_worker = @import("ssh_check_worker.zig");
+const ssh_askpass = @import("ssh_askpass.zig");
+const ssh_login = @import("ssh_login.zig");
 const Peer = peer_mod.Peer;
 const Series = @import("series.zig").Series;
 const Output = @import("output.zig").Output;
 
 const catalog = @import("discovery/catalog.zig");
 const discovery_setup = @import("discovery/setup.zig");
+const host_probe = @import("discovery/host_probe.zig");
+const ssh_discovery = @import("discovery/ssh.zig");
+const bootstrap_ssh = @import("discovery/bootstrap_ssh.zig");
+const ssh_checks = @import("discovery/ssh_checks.zig");
+const ssh_config = @import("discovery/ssh_config.zig");
+const remote_digest = @import("remote_digest.zig");
+const ssh_store = @import("ssh_store.zig");
 
 const credit_mod = @import("ui/credit.zig");
 const dashboard = @import("ui/dashboard.zig");
@@ -87,17 +101,42 @@ const settle_step_ms: usize = 50;
 const default_winsize = std.posix.winsize{ .col = 86, .row = 24, .xpixel = 0, .ypixel = 0 };
 
 pub fn main(init: std.process.Init) !void {
+    // A login's first step on its way to ssh (`ssh_login`), not a bench.
+    ssh_login.terminalTrampoline(init.minimal.args.vector, init.minimal.environ.block.slice.ptr);
+    // OpenSSH runs this executable as the askpass program of every ssh the
+    // bench starts (`ssh_askpass`). That run answers and exits before any
+    // of the bench's own setup.
+    if (ssh_askpass.active(init.environ_map)) {
+        const askpass_args = try init.minimal.args.toSlice(init.arena.allocator());
+        ssh_askpass.run(init.environ_map, askpass_args);
+    }
+    ssh_transport.setIo(init.io);
+    ssh_transport.setEnviron(sshEnviron(init));
+    // Last of all, after every session has been closed: each SSH session's
+    // ssh gets a few seconds to leave, so none stays behind on this machine.
+    // The exits below that skip defers go through `exitEndingSessions`.
+    defer ssh_transport.shutdownAll(ssh_transport.shutdown_wait_ns);
     // Debug builds get the leak-checking allocator; release builds a fast one.
     const allocator = init.gpa;
 
     const args = try init.minimal.args.toSlice(allocator);
     defer allocator.free(args);
 
+    if (args.len > 1 and std.mem.eql(u8, args[1], ssh_check_worker.flag)) {
+        ssh_check_worker.run(allocator, init.io, args[2..]) catch |err| {
+            std.debug.print("zzzbench SSH check worker: {s}\n", .{@errorName(err)});
+            ssh_transport.shutdownAll(ssh_transport.shutdown_wait_ns);
+            ssh_check_worker.reportError(init.io, err);
+            exitEndingSessions(2);
+        };
+        return;
+    }
+
     var peer_buf: [cli.max_peers]Peer = undefined;
     var diag: cli.Diagnostic = .none;
     var opts = cli.parse(args, &peer_buf, &diag) orelse {
         diag.report();
-        std.process.exit(2);
+        exitEndingSessions(2);
     };
 
     if (opts.command == .help) {
@@ -117,13 +156,25 @@ pub fn main(init: std.process.Init) !void {
         return;
     }
 
+    ssh_transport.setClient(ssh_client.Client.init(init.arena.allocator(), init.io, init.environ_map.get("PATH")));
+
+    if (opts.command == .ssh_check) {
+        // Exit 1 is reserved for a failed lifecycle assertion; a check that
+        // could not finish is incomplete.
+        const code = ssh_check.run(init, opts.ssh_host, opts.json) catch |err| blk: {
+            std.debug.print("zzzbench ssh check: {s}\n", .{@errorName(err)});
+            break :blk 2;
+        };
+        exitEndingSessions(code);
+    }
+
     // The working directory: relative run output and the development
     // engine fallback (`zig-out/bin/zzz`) resolve against it.
     const workspace_path = try std.process.currentPathAlloc(init.io, allocator);
     defer allocator.free(workspace_path);
 
     if (opts.command == .devices) {
-        try listDevices(allocator, init.arena.allocator(), init.io, opts);
+        try listDevices(allocator, init.arena.allocator(), init.io, init.environ_map, opts);
         return;
     }
     if (opts.command == .models) {
@@ -163,7 +214,14 @@ pub fn main(init: std.process.Init) !void {
         // looked for.
         var exe_buf: [std.fs.max_path_bytes]u8 = undefined;
         const exe_path = if (std.process.executablePath(init.io, &exe_buf)) |len| exe_buf[0..len] else |_| args[0];
-        if (engine_mod.defaultBin(init.io, exe_path, workspace_path, null, &engine_bin_buf)) |p| opts.engine_bin = p;
+        // `bin/zzz` is an `apple_m1` build, which the engine's own feature
+        // guard refuses on a Mac with i8mm: those take the bundle's i8mm one.
+        if (bundle.hostTier()) |tier| {
+            if (bundle.hostEngine(init.arena.allocator(), init.io, exe_path, workspace_path, tier) catch null) |path| opts.engine_bin = path;
+        }
+        if (opts.engine_bin.len == 0) {
+            if (engine_mod.defaultBin(init.io, exe_path, workspace_path, null, &engine_bin_buf)) |p| opts.engine_bin = p;
+        }
     }
 
     // `--vs` on the dashboard is the same coordinator with a screen in
@@ -179,7 +237,7 @@ pub fn main(init: std.process.Init) !void {
             peer_buf[0..opts.peer_count],
         ) catch |err| {
             compare_command.reportComparisonError(err);
-            std.process.exit(2);
+            exitEndingSessions(2);
         };
         return;
     }
@@ -195,7 +253,7 @@ pub fn main(init: std.process.Init) !void {
             peer_buf[0..opts.peer_count],
         ) catch |err| {
             compare_command.reportComparisonError(err);
-            std.process.exit(2);
+            exitEndingSessions(2);
         };
         return;
     }
@@ -203,6 +261,9 @@ pub fn main(init: std.process.Init) !void {
     var model_target_buf: [model_sync.max_targets]model_sync.Target = @splat(.{ .kind = .unsupported });
     var model_target_count: usize = @min(opts.peer_count + 1, model_target_buf.len);
     if (opts.auto) {
+        const home = init.environ_map.get("HOME");
+        const config_home = init.environ_map.get("XDG_CONFIG_HOME");
+        const ssh_hosts = ssh_discovery.configuredHosts(allocator, init.arena.allocator(), init.io, home, config_home);
         const discovered = discovery_setup.run(
             allocator,
             init.arena.allocator(),
@@ -210,6 +271,8 @@ pub fn main(init: std.process.Init) !void {
             workspace_path,
             opts,
             &peer_buf,
+            ssh_hosts,
+            ssh_config.hosts(allocator, init.arena.allocator(), init.io, home, config_home, ssh_hosts),
         ) catch |err| {
             reportDiscoveryError(err, opts);
             if (err == error.SelectionCancelled) return;
@@ -232,20 +295,54 @@ pub fn main(init: std.process.Init) !void {
         std.debug.print("\n", .{});
     }
 
+    // Typed `ssh:` endpoints are set up the way discovery sets up the
+    // hosts it finds: `ssh:HOST` is staged first, and either form can take
+    // a model, since its host is in it.
+    for (0..opts.peer_count + 1) |index| {
+        const endpoint = if (index == 0) &opts.endpoint else &peer_buf[index - 1].endpoint;
+        const target: ?*model_sync.Target = if (index < model_target_count) &model_target_buf[index] else null;
+        typedSsh(allocator, init.arena.allocator(), init.io, workspace_path, endpoint, target) catch |err| {
+            reportDiscoveryError(err, opts);
+            return;
+        };
+    }
+
     const peers: []Peer = peer_buf[0..opts.peer_count];
 
     if (opts.probe_test) {
         const code = probe_test.run(opts.endpoint, peers) catch |e| {
             std.debug.print("zzzbench probe-test: {s}\n", .{@errorName(e)});
-            std.process.exit(2);
+            exitEndingSessions(2);
         };
-        std.process.exit(code);
+        exitEndingSessions(code);
+    }
+
+    // The Mac's runs come from its engine. One built for another CPU tier is
+    // refused here, where the reason can be read; at `r` the other devices
+    // would start and the Mac would quietly not.
+    if (opts.engine_bin.len > 0 and hostSelected(model_target_buf[0..model_target_count])) {
+        if (engine_mod.hostMismatch(allocator, init.io, opts.engine_bin) catch null) |fit| {
+            std.debug.print(
+                "zzzbench: this Mac's engine ({s}) is built for {s} CPUs but this Mac is {s}; {s}. {s}\n",
+                .{
+                    opts.engine_bin,
+                    @tagName(fit.built),
+                    @tagName(fit.host),
+                    fit.reason(),
+                    if (opts.engine_bin_override)
+                        "Pass --engine-bin a build for this Mac, or drop it and ZZZBENCH_ENGINE_BIN to use the package's"
+                    else
+                        "`zig build zzzbench` packages an engine for each Mac tier, or pass --engine-bin a build for this Mac",
+                },
+            );
+            exitEndingSessions(2);
+        }
     }
 
     // `Session` holds `hello_buf`, and `engine.model` slices into it,
     // so it must never be copied after `connect()`. Declared here and
     // only ever used through a pointer.
-    const cache_root = try cacheRoot(init.arena.allocator(), workspace_path, init.environ_map);
+    const cache_root = try model_sync.cacheRoot(init.arena.allocator(), workspace_path, init.environ_map);
     var session = Session.init(
         opts,
         peers,
@@ -281,9 +378,39 @@ pub fn main(init: std.process.Init) !void {
         error.ModelSelectFailed,
         error.ModelSelectionUnavailable,
         error.UnsupportedDecodeModel,
-        => std.process.exit(2),
+        => exitEndingSessions(2),
         else => return err,
     };
+}
+
+/// The environment of every ssh but a login: this one's, with this
+/// executable as the askpass program that answers no question
+/// (`ssh_askpass`). Null when the bench cannot name its own path; ssh then
+/// inherits the environment as it is, and BatchMode still covers the ssh
+/// the bench starts, if not a ProxyJump's hop.
+fn sshEnviron(init: std.process.Init) ?*const std.process.Environ.Map {
+    var exe_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const len = std.process.executablePath(init.io, &exe_buf) catch return null;
+    const arena = init.arena.allocator();
+    const map = arena.create(std.process.Environ.Map) catch return null;
+    map.* = ssh_askpass.guarded(arena, init.environ_map, exe_buf[0..len]) catch return null;
+    return map;
+}
+
+/// `std.process.exit`, once the SSH sessions this run opened have been
+/// ended: exiting directly skips `main`'s deferred `shutdownAll`, and an
+/// ssh whose far side will not end would stay behind on this machine.
+/// Whether this Mac is one of the session's devices.
+fn hostSelected(targets: []const model_sync.Target) bool {
+    for (targets) |target| {
+        if (target.kind == .host) return true;
+    }
+    return false;
+}
+
+fn exitEndingSessions(code: u8) noreturn {
+    ssh_transport.shutdownAll(ssh_transport.shutdown_wait_ns);
+    std.process.exit(code);
 }
 
 fn listModels(
@@ -328,42 +455,27 @@ fn listEngines(
     try stdout.interface.flush();
 }
 
-/// Parent of the `zzzbench/` cache directory, which records models already
-/// pushed to devices. Follows XDG; without `HOME` it falls back to `./.cache`.
-fn cacheRoot(
-    arena: std.mem.Allocator,
-    workspace_path: []const u8,
-    environ: *const std.process.Environ.Map,
-) ![]const u8 {
-    if (environ.get("XDG_CACHE_HOME")) |path| return path;
-    if (environ.get("HOME")) |home| return std.fs.path.join(arena, &.{ home, ".cache" });
-    return std.fs.path.join(arena, &.{ workspace_path, ".cache" });
-}
-
 fn listDevices(
     gpa: std.mem.Allocator,
     arena: std.mem.Allocator,
     io: std.Io,
+    environ: *const std.process.Environ.Map,
     opts: cli.Options,
 ) !void {
-    const filter: catalog.Filter = switch (opts.platform) {
-        .all => .all,
-        .android => .android,
-        .ios => .ios,
-        .host => .host,
-    };
-    const scope: []const u8 = switch (opts.platform) {
-        .all => "Android · iOS · this Mac",
-        .android => "Android",
-        .ios => "iOS",
-        .host => "this Mac",
-    };
-    var search_status = device_picker.SearchStatus.begin(scope);
+    const ssh_hosts = ssh_discovery.configuredHosts(gpa, arena, io, environ.get("HOME"), environ.get("XDG_CONFIG_HOME"));
+    const config_hosts = ssh_config.hosts(gpa, arena, io, environ.get("HOME"), environ.get("XDG_CONFIG_HOME"), ssh_hosts);
+    var search_status = device_picker.SearchStatus.begin(discovery_setup.searchScope(opts.platform, ssh_hosts.len + config_hosts.len > 0));
     defer search_status.clear();
-    const candidates = catalog.scan(gpa, arena, io, filter) catch |err| {
+    const candidates = catalog.scan(gpa, arena, io, discovery_setup.catalogFilter(opts.platform), ssh_hosts, config_hosts) catch |err| {
         reportDiscoveryError(err, opts);
         return;
     };
+    // A listing has no group to open: the SSH config hosts ssh reaches by
+    // itself are asked now, all at once; those behind a ProxyCommand stay
+    // unchecked, as they do until a launch.
+    var checks = try ssh_checks.Checks.init(gpa, arena, io, candidates);
+    defer checks.finish(candidates);
+    checks.runNow(candidates, try catalog.configRows(arena, candidates));
     search_status.clear();
     var stdout_buf: [4096]u8 = undefined;
     var stdout = std.Io.File.stdout().writer(io, &stdout_buf);
@@ -373,6 +485,54 @@ fn listDevices(
         try catalog.writeTable(&stdout.interface, candidates);
     }
     try stdout.interface.flush();
+}
+
+/// A typed `ssh:` endpoint, set up as discovery sets up a host it finds.
+/// A target discovery already filled is left as it is.
+fn typedSsh(
+    gpa: std.mem.Allocator,
+    arena: std.mem.Allocator,
+    io: std.Io,
+    workspace_path: []const u8,
+    endpoint: *[]const u8,
+    target: ?*model_sync.Target,
+) !void {
+    const bare = ssh_transport.bareHost(endpoint.*);
+    endpoint.* = try discovery_setup.resolveSshEndpoint(gpa, arena, io, workspace_path, endpoint.*);
+    if (target) |slot| slot.* = try typedSshTarget(arena, slot.*, endpoint.*, bare);
+}
+
+/// The model target of a typed endpoint once `discovery_setup.resolveSshEndpoint` has run;
+/// `staged_host` is set when it was typed as `ssh:HOST` and staged. That
+/// one is named `ssh:HOST`, as discovery names a host, so it is staged
+/// again if it drops off (`Session.needsPreparing`). An `ssh:HOST:DIR`
+/// names its own directory and has no id: it is only ever reconnected.
+/// Both take models, which go to the host in the endpoint.
+fn typedSshTarget(
+    arena: std.mem.Allocator,
+    current: model_sync.Target,
+    endpoint: []const u8,
+    staged_host: ?[]const u8,
+) !model_sync.Target {
+    if (current.kind != .unsupported) return current;
+    _ = ssh_transport.parse(endpoint) catch return current;
+    return .{ .kind = .ssh, .id = if (staged_host) |host| try ssh_discovery.idFor(arena, host) else "" };
+}
+
+test "typed ssh endpoints take models; only a staged one is named for staging again" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const endpoint = "ssh:pi@board.example:/home/pi/.cache/zzzbench/zzz-1a2b3c4d5e6f";
+    const staged = try typedSshTarget(arena.allocator(), .{ .kind = .unsupported }, endpoint, "pi@board.example");
+    try std.testing.expectEqual(model_sync.Kind.ssh, staged.kind);
+    try std.testing.expectEqualStrings("ssh:pi@board.example", staged.id);
+    const named = try typedSshTarget(arena.allocator(), .{ .kind = .unsupported }, "ssh:pi:/srv/zzz", null);
+    try std.testing.expectEqual(model_sync.Kind.ssh, named.kind);
+    try std.testing.expectEqualStrings("", named.id);
+    // Not SSH, or already set up by discovery: left as it was.
+    try std.testing.expectEqual(model_sync.Kind.unsupported, (try typedSshTarget(arena.allocator(), .{ .kind = .unsupported }, "tcp:7780", null)).kind);
+    const discovered = try typedSshTarget(arena.allocator(), .{ .kind = .ssh, .id = "ssh:pi" }, endpoint, null);
+    try std.testing.expectEqualStrings("ssh:pi", discovered.id);
 }
 
 fn reportDiscoveryError(err: anyerror, opts: cli.Options) void {
@@ -415,6 +575,11 @@ fn reportDiscoveryError(err: anyerror, opts: cli.Options) void {
         else => std.debug.print("zzzbench: device setup failed: {s}\n", .{@errorName(err)}),
     }
 }
+
+/// The model picker's answer for an SSH primary with no model target: the
+/// host-local runner must not stand in for another machine.
+const ssh_model_refusal = "model picker unavailable: no model target for this SSH device, " ++
+    "and this Mac's runner cannot stand in for it";
 
 /// Live state for one bench session: the primary connection, the
 /// sample histories, the engine, and everything the UI reads.
@@ -485,8 +650,13 @@ const Session = struct {
     sock_opt: ?std.posix.fd_t = null,
     read_buf: [proto.max_frame_bytes]u8 align(@alignOf(proto.TelemetryFrame)) = undefined,
     read_pos: usize = 0,
+    /// When anything last arrived on the connection: the measure of a
+    /// session gone quiet (`wire.silentTooLong`).
+    last_heard_ns: i128 = 0,
     next_retry_at_ns: i128 = 0,
     backoff_ms: i64 = wire.reconnect_min_ms,
+    /// When to say again that an SSH login has ended (`remindLogin`).
+    login_reminder_at_ns: i128 = 0,
 
     /// Sentinel frame (dashes everywhere) rather than zeroes, so the
     /// first paint reads "no data yet" instead of fake 0% / 0°C.
@@ -672,6 +842,7 @@ const Session = struct {
         const sock = try wire.connectAndReadHello(self.endpoint, &self.hello_buf);
         wire.requestHardwareInfo(sock) catch {};
         self.sock_opt = sock;
+        self.last_heard_ns = time_compat.nanoTimestamp();
         self.adoptHelloModelName();
     }
 
@@ -699,6 +870,7 @@ const Session = struct {
         if (wire.connectAndReadHello(self.endpoint, &self.hello_buf)) |fd| {
             wire.requestHardwareInfo(fd) catch {};
             self.sock_opt = fd;
+            self.last_heard_ns = time_compat.nanoTimestamp();
             self.backoff_ms = wire.reconnect_min_ms;
             self.ui.clearStatus();
             self.ui.flash("probe reconnected");
@@ -937,7 +1109,7 @@ const Session = struct {
             if (target.kind == .unsupported) continue;
             if (!self.canSelectFor(target, index)) {
                 plan.refusal = switch (target.kind) {
-                    .android => "model picker unavailable: update/reconnect this probe first",
+                    .android, .ssh => "model picker unavailable: update/reconnect this probe first",
                     .host => engine_mod.setup_hint,
                     .unsupported => unreachable,
                 };
@@ -951,6 +1123,12 @@ const Session = struct {
             return plan;
         }
         if (plan.len > 0) return plan;
+        // An SSH primary is another machine. A model put on this Mac's
+        // runner would be benchmarked here and shown as that device.
+        if (ssh_transport.isSsh(self.endpoint)) {
+            plan.refusal = ssh_model_refusal;
+            return plan;
+        }
         // No discovery metadata at all — a manual endpoint session
         // (`zzzbench tcp:7779`). The host-local runner is still a real
         // place to put a model, and it is exactly what `r` falls back
@@ -1028,6 +1206,55 @@ const Session = struct {
         return if (peer.label.len > 0) peer.label else peer.endpoint;
     }
 
+    /// The host of a device whose SSH login (`ssh_login`) has ended: its
+    /// master left with a network drop or a reboot, and the device cannot
+    /// reconnect until someone types the password again.
+    fn endedLogin(self: *const Session) ?[]const u8 {
+        for (0..self.peers.len + 1) |index| {
+            const endpoint = if (index == 0) self.endpoint else self.peers[index - 1].endpoint;
+            const ep = ssh_transport.parse(endpoint) catch continue;
+            if (ssh_login.state(ep.host) == .gone) return ep.host;
+        }
+        return null;
+    }
+
+    /// Say, every few seconds while it lasts, that a login has ended and
+    /// how to renew it. True when the frame changed.
+    fn remindLogin(self: *Session) bool {
+        const now_ns = time_compat.nanoTimestamp();
+        if (now_ns < self.login_reminder_at_ns) return false;
+        const host = self.endedLogin() orelse return false;
+        self.ui.flashFmt("{s}: the SSH login ended — press l to log in again", .{host});
+        self.login_reminder_at_ns = now_ns + 8 * std.time.ns_per_s;
+        return true;
+    }
+
+    /// `l`: log in again to each SSH host whose login has ended, and
+    /// reconnect its devices at once rather than at their next backoff.
+    fn loginAgain(self: *Session) void {
+        if (self.endedLogin() == null) {
+            self.ui.flash("no SSH login to renew");
+            return;
+        }
+        for (0..self.peers.len + 1) |index| {
+            const endpoint = if (index == 0) self.endpoint else self.peers[index - 1].endpoint;
+            const ep = ssh_transport.parse(endpoint) catch continue;
+            if (ssh_login.state(ep.host) != .gone) continue;
+            ssh_login.ensure(self.allocator, self.io, ep.host, ep.host, "") catch |err| {
+                self.ui.flashFmt("{s}: login {s}", .{ ep.host, if (err == error.SshLoginCancelled) "cancelled" else "failed" });
+                continue;
+            };
+            if (index == 0) {
+                self.next_retry_at_ns = 0;
+                self.backoff_ms = wire.reconnect_min_ms;
+            } else {
+                self.peers[index - 1].next_retry_at_ns = 0;
+                self.peers[index - 1].backoff_ms = wire.reconnect_min_ms;
+            }
+        }
+        self.login_reminder_at_ns = 0;
+    }
+
     fn openComparison(self: *Session) void {
         if (self.isAnyRunning()) {
             self.ui.flash("finish the current benchmark before changing devices");
@@ -1044,6 +1271,10 @@ const Session = struct {
                     "another probe still holds the Android port — stop it on the device and retry"
                 else
                     "another workspace's probe holds the Android port — relaunch with --replace-probe to stop it");
+            } else if (host_probe.flash(err)) |message| {
+                // This Mac's probe: the same, for the processes and the
+                // log that went to stderr.
+                self.ui.flash(message);
             } else {
                 self.ui.flashFmt("device comparison setup failed: {s}", .{@errorName(err)});
             }
@@ -1070,11 +1301,17 @@ const Session = struct {
         // already on screen are merged in ahead of the scan, so the
         // filter narrows what can be added, never what is kept.
         const filter = discovery_setup.catalogFilter(self.launch_options.platform);
-        const discovered = try catalog.scan(self.allocator, scratch, self.io, filter);
+        const ssh_hosts = ssh_discovery.configuredHosts(self.allocator, scratch, self.io, self.home, self.config_home);
+        const config_hosts = ssh_config.hosts(self.allocator, scratch, self.io, self.home, self.config_home, ssh_hosts);
+        const discovered = try catalog.scan(self.allocator, scratch, self.io, filter, ssh_hosts, config_hosts);
         const candidates = try device_comparison.merge(scratch, current, discovered);
         var initial: device_picker.Selection = .{};
         for (0..current.len) |index| try initial.append(index);
-        const picked = try device_picker.compare(candidates, initial);
+        var checks = try ssh_checks.Checks.init(self.allocator, scratch, self.io, candidates);
+        // Before `scratch` goes: no check may outlive the rows it reports into.
+        defer checks.finish(candidates);
+        const picked = try device_picker.compare(scratch, candidates, initial, .{ .checks = &checks });
+        checks.finish(candidates);
         const selected = device_comparison.hostFirst(candidates, picked);
         try self.installComparisonDevices(current, candidates, selected);
     }
@@ -1089,25 +1326,48 @@ const Session = struct {
                 .android
             else if (hello != null and wire.isIosProbe(hello.?))
                 .ios
-            else if (hello != null and std.mem.eql(u8, proto.Hello.sourceSlice(&hello.?.source), "linux sysfs"))
-                .android
+            else if (hello) |h| switch (wire.probePlatform(h)) {
+                .android => .android,
+                .linux => .linux,
+                .darwin, .unknown => .host,
+            } else if (ssh_transport.isSsh(endpoint))
+                // Still an SSH host while it reconnects: classified as this
+                // Mac, it would no longer match its discovered row, and the
+                // picker would offer the same machine twice.
+                .linux
             else
                 .host;
             const local_runner = target.kind == .host or (index == 0 and hello != null and
-                std.mem.eql(u8, proto.Hello.sourceSlice(&hello.?.source), "synthetic") and
-                self.engine_bin.len > 0 and isLocalEndpoint(endpoint));
+                wire.isMacProbe(hello.?) and self.engine_bin.len > 0 and isLocalEndpoint(endpoint));
             candidate.* = .{
                 .platform = platform,
-                .id = if (local_runner) "localhost" else if (target.id.len > 0) target.id else endpoint,
+                .id = if (local_runner) "localhost" else if (target.id.len > 0) target.id else deviceId(endpoint),
                 // Hello labels point into buffers replaced at the transition.
                 .name = try arena.dupe(u8, self.deviceLabel(index)),
                 .soc = if (hello) |h| try arena.dupe(u8, proto.Hello.nameSlice(&h.soc_name)) else "",
-                .transport = if (local_runner) "local" else if (target.kind == .android) "adb" else "manual",
+                .transport = if (local_runner)
+                    "local"
+                else if (target.kind == .android)
+                    "adb"
+                else if (ssh_transport.isSsh(endpoint))
+                    "ssh"
+                else
+                    "manual",
                 .endpoint = endpoint,
                 .probe_state = if (hello != null) .live else .unknown,
             };
         }
         return current;
+    }
+
+    /// A device with no target id is known by its endpoint, except an SSH
+    /// endpoint, which is known as `ssh:HOST` — the id discovery gives the
+    /// same machine — so the two stay one row.
+    fn deviceId(endpoint: []const u8) []const u8 {
+        if (ssh_transport.isSsh(endpoint)) {
+            if (ssh_transport.parse(endpoint)) |ep| return endpoint[0 .. ssh_transport.prefix.len + ep.host.len] else |_| {}
+        }
+        return endpoint;
     }
 
     fn targetFor(self: *const Session, index: usize) model_sync.Target {
@@ -1179,7 +1439,14 @@ const Session = struct {
     /// then retried it for the rest of the session, with no gesture left
     /// that could repair it. Its settings are kept either way.
     fn needsPreparing(self: *const Session, index: usize) bool {
-        return self.targetFor(index).kind == .android and self.socketFor(index) == null;
+        if (self.socketFor(index) != null) return false;
+        const target = self.targetFor(index);
+        // So does an SSH host that setup staged, found by discovery or
+        // typed as `ssh:HOST` (its target names it `ssh:HOST`): a staged
+        // directory removed or damaged since would otherwise be
+        // reconnected to forever. A typed `ssh:HOST:DIR` names its own
+        // directory and is only reconnected.
+        return target.kind == .android or std.mem.startsWith(u8, target.id, ssh_transport.prefix);
     }
 
     fn prepareDeviceSet(
@@ -1383,7 +1650,7 @@ const Session = struct {
         self.selected_model = model;
         self.model_sync_required = true;
         var targets: [model_sync.max_targets]model_sync.Target = undefined;
-        for (plan.sinks[0..plan.len], 0..) |sink, i| targets[i] = sink.target;
+        for (plan.sinks[0..plan.len], 0..) |sink, i| targets[i] = self.syncTarget(sink);
         const prepared = model_sync.prepare(
             self.allocator,
             self.arena,
@@ -1411,7 +1678,7 @@ const Session = struct {
                         self.engine.model = model.name;
                     }
                 },
-                .android => {
+                .android, .ssh => {
                     const socket = sink.socket.?;
                     self.model_paths[socket] = prepared.paths[i];
                     self.configureRemote(socket, prepared.paths[i]) catch |err| {
@@ -1427,11 +1694,21 @@ const Session = struct {
         self.ui.flashFmt("model selected: {s}", .{model.name});
     }
 
+    /// What model sync is handed for a sink. An SSH device's models go to
+    /// the endpoint it runs from — `DIR/models/`, beside its probe —
+    /// whether setup staged it or the operator typed the directory.
+    fn syncTarget(self: *const Session, sink: Sink) model_sync.Target {
+        if (sink.target.kind != .ssh) return sink.target;
+        const index = sink.socket orelse return sink.target;
+        const endpoint = if (index == 0) self.endpoint else self.peers[index - 1].endpoint;
+        return .{ .kind = .ssh, .id = deviceId(endpoint), .endpoint = endpoint };
+    }
+
     fn canSelectFor(self: *const Session, target: model_sync.Target, index: usize) bool {
         return switch (target.kind) {
             .host => self.engine_bin.len > 0,
             .unsupported => false,
-            .android => if (self.helloFor(index)) |hello|
+            .android, .ssh => if (self.helloFor(index)) |hello|
                 hello.has_engine == 1 and hello.proto_version >= proto.run_spec_min_version
             else
                 false,
@@ -1702,7 +1979,7 @@ const Session = struct {
         var unpinnable: usize = 0;
         var finishing: usize = 0;
         for (self.model_targets, 0..) |target, index| {
-            if (target.kind != .android) continue;
+            if (target.kind != .android and target.kind != .ssh) continue;
             switch (self.startRemote(index, want_text)) {
                 .started => sent_remote += 1,
                 .needs_model => awaiting_model += 1,
@@ -1746,8 +2023,11 @@ const Session = struct {
         const host_is_peer = hasHostPeer(self.model_targets);
         // Nor as the fallback while a probe is still finishing an
         // abandoned run: with nothing else started that is the primary,
-        // and its reports share the state the runner would write.
-        const run_local = host_is_primary or (sent_remote == 0 and finishing == 0);
+        // and its reports share the state the runner would write. Nor ever
+        // for an SSH primary: that row is another machine, and this Mac's
+        // numbers would be shown as its.
+        const primary_is_remote = ssh_transport.isSsh(self.endpoint);
+        const run_local = host_is_primary or (!primary_is_remote and sent_remote == 0 and finishing == 0);
         var sent_local: usize = 0;
         if (run_local and self.engine_bin.len > 0 and self.engine_model.len > 0) {
             // The local runner is the primary's engine, so it takes
@@ -1760,7 +2040,11 @@ const Session = struct {
                 .n_generate = policy.n_generate,
                 .kernel = if (policy.kernel == .auto) "" else policy.kernel.label(),
             }) catch |e| {
-                self.ui.flashFmt("engine start failed: {s}", .{@errorName(e)});
+                if (e == error.EngineTierMismatch) {
+                    self.ui.flash("engine start failed: this Mac's engine is built for another CPU tier; restart zzzbench for the fix");
+                } else {
+                    self.ui.flashFmt("engine start failed: {s}", .{@errorName(e)});
+                }
                 self.engine.progress.markFailed();
                 return;
             };
@@ -1891,6 +2175,30 @@ const Session = struct {
     }
 };
 
+/// The dashboard's hold on the terminal, released while a login lets ssh
+/// ask on it (`ssh_login.Terminal`) and taken back after.
+const DashboardTerminal = struct {
+    raw: *tui.RawTty,
+
+    fn owner(self: *DashboardTerminal) ssh_login.Terminal {
+        return .{ .context = self, .leave = leave, .enter = enter };
+    }
+
+    fn leave(context: *anyopaque) void {
+        const self: *DashboardTerminal = @ptrCast(@alignCast(context));
+        tty.write(tui.terminal.leave_alt_screen) catch {};
+        self.raw.disable();
+    }
+
+    fn enter(context: *anyopaque) void {
+        const self: *DashboardTerminal = @ptrCast(@alignCast(context));
+        self.raw.* = tui.RawTty.enable();
+        tty.write(tui.terminal.enter_alt_screen) catch {};
+        if (self.raw.enabled) tui.terminal.drainStdin();
+        tty.write(tui.terminal.home_and_clear_below) catch {};
+    }
+};
+
 fn run(session: *Session) !void {
     // Connect peers at startup. Failures aren't fatal — a peer just
     // starts disconnected and the reconnect loop retries it, so
@@ -1908,6 +2216,11 @@ fn run(session: *Session) !void {
     try tty.write(tui.terminal.enter_alt_screen);
     defer tty.write(tui.terminal.leave_alt_screen) catch {};
     if (raw_tty.enabled) tui.terminal.drainStdin();
+    // A login from here (adding a host in Compare, `l`) steps out of the
+    // dashboard while ssh asks, and back in after.
+    var terminal: DashboardTerminal = .{ .raw = &raw_tty };
+    ssh_login.setTerminalOwner(terminal.owner());
+    defer ssh_login.setTerminalOwner(null);
 
     // `--model` runs here rather than before `run`, so its sync screen
     // paints inside the alternate screen. Ahead of it, the frames
@@ -1949,6 +2262,7 @@ fn run(session: *Session) !void {
         }
 
         if (session.tryReconnect()) dirty = true;
+        if (session.remindLogin()) dirty = true;
 
         // Peer reconnects run on their own clocks, so a slow-returning
         // Pi doesn't gate retries on the Mac. No flash on success —
@@ -2024,6 +2338,24 @@ fn run(session: *Session) !void {
         // that flag, and gating meant `r` or `p` pressed first would
         // use the seed thread count instead of the device's own.
         session.adoptPeerCoreCounts();
+
+        // An SSH session quiet past `silence_ns` is lost, whatever ssh
+        // thinks: drop it and reconnect, which also ends ssh. Checked after
+        // the pumps, so data waiting after a long stall — the model picker
+        // holds this loop — counts before silence does.
+        const now_ns = time_compat.nanoTimestamp();
+        if (session.sock_opt != null and wire.silentTooLong(session.endpoint, session.last_heard_ns, now_ns)) {
+            session.scheduleReconnect();
+            dirty = true;
+        }
+        for (session.peers) |*p| {
+            if (p.sock_opt != null and wire.silentTooLong(p.endpoint, p.last_heard_ns, now_ns)) {
+                const was_running = p.engine_progress.isRunning();
+                p.scheduleReconnect();
+                if (session.multi == .race and was_running and !p.engine_progress.isRunning()) session.noteComparisonProgress();
+                dirty = true;
+            }
+        }
 
         // Drain stderr first, so error context the child wrote before
         // exiting is captured before we tear it down.
@@ -2107,6 +2439,7 @@ fn pumpPrimary(session: *Session, revents: i16) bool {
         return true;
     }
     session.read_pos += n;
+    session.last_heard_ns = time_compat.nanoTimestamp();
 
     // Drain every full frame the buffer now holds. The probe
     // interleaves TelemetryFrame (128 B) and EngineReport (64 B) on
@@ -2150,6 +2483,7 @@ fn pumpPeer(p: *Peer, revents: i16) bool {
         return true;
     }
     p.read_pos += n;
+    p.last_heard_ns = time_compat.nanoTimestamp();
 
     var dirty = false;
     while (true) {
@@ -2278,6 +2612,11 @@ fn readKeys(session: *Session) KeyOutcome {
                 session.openComparison();
                 // The device set and descriptors may have changed. Discard
                 // any other keys buffered before the picker opened.
+                return .redraw;
+            },
+            'l', 'L' => {
+                session.loginAgain();
+                // ssh may have had the terminal: discard what was typed there.
                 return .redraw;
             },
             's', 'S' => {
@@ -3079,6 +3418,27 @@ test "a disconnected manual device is not mistaken for this Mac during compariso
     try std.testing.expectEqualStrings("manual", current[0].transport);
 }
 
+test "this Mac's probe on a local endpoint is this Mac, whether it samples or not" {
+    var scratch = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer scratch.deinit();
+    var environ: std.process.Environ.Map = .init(std.testing.allocator);
+    defer environ.deinit();
+    for ([_][]const u8{ proto.source_darwin, "synthetic" }) |source| {
+        var session = Session.init(.{ .endpoint = "tcp:7779", .engine_bin = "/host/engine" }, &.{}, &.{}, std.testing.allocator, scratch.allocator(), std.testing.io, "/workspace", "/cache", &environ);
+        defer session.deinit();
+        var fds: [2]std.posix.fd_t = undefined;
+        try std.testing.expectEqual(@as(c_int, 0), std.c.socketpair(@intCast(std.posix.AF.UNIX), @intCast(std.posix.SOCK.STREAM), 0, &fds));
+        defer net.close(fds[1]);
+        session.sock_opt = fds[0];
+        var hello: proto.Hello = .{ .platform = proto.platform_darwin };
+        @memcpy(hello.source[0..source.len], source);
+        session.hello_buf = std.mem.toBytes(hello);
+        const current = try session.currentDevices(scratch.allocator());
+        try std.testing.expectEqualStrings("localhost", current[0].id);
+        try std.testing.expectEqualStrings("local", current[0].transport);
+    }
+}
+
 test "failed comparison model sync keeps the requested model pending" {
     var scratch = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer scratch.deinit();
@@ -3101,4 +3461,66 @@ test "failed comparison model sync keeps the requested model pending" {
     try std.testing.expectError(error.ModelSyncFailed, session.applyModel(plan, model, &painter));
     try std.testing.expectEqualStrings(model.path, session.selected_model.?.path);
     try std.testing.expect(!session.hasRunModel());
+}
+
+test "an SSH device stays one row while it reconnects" {
+    // No target id: the host, which is what discovery names the machine.
+    try std.testing.expectEqualStrings(
+        "ssh:bench@board.example",
+        Session.deviceId("ssh:bench@board.example:/home/bench/.cache/zzzbench/zzz-1a2b3c4d5e6f"),
+    );
+    try std.testing.expectEqualStrings("tcp:9200", Session.deviceId("tcp:9200"));
+    // A Linux row on screen matches the row a fresh scan produces.
+    const current = [_]device.Candidate{
+        .{ .platform = .linux, .id = "ssh:pi", .name = "Pi", .transport = "ssh", .endpoint = "ssh:pi:/srv/zzz" },
+    };
+    const discovered: device.Candidate = .{ .platform = .linux, .id = "ssh:pi", .name = "Raspberry Pi 5", .transport = "ssh" };
+    try std.testing.expectEqual(@as(?usize, 0), device_comparison.find(&current, discovered));
+}
+
+test "an SSH primary never falls back to this Mac's runner" {
+    var environ: std.process.Environ.Map = .init(std.testing.allocator);
+    defer environ.deinit();
+    var engine_fixture = try RunTest.engineFixture();
+    defer engine_fixture.deinit();
+    // A Pi-only dashboard on a Mac that has its own engine and a model set.
+    var session = Session.init(.{
+        .endpoint = "ssh:pi:/home/pi/.cache/zzzbench/zzz-1a2b3c4d5e6f",
+        .engine_bin = engine_fixture.path,
+        .engine_model = RunTest.model.path,
+    }, &.{}, &.{}, std.testing.allocator, std.testing.allocator, std.testing.io, "/workspace", "/cache", &environ);
+    defer session.deinit();
+    const plan = session.planSinks();
+    try std.testing.expectEqual(@as(usize, 0), plan.len);
+    try std.testing.expectEqualStrings(ssh_model_refusal, plan.refusal.?);
+    // `r` must not run the model here and label the numbers as the Pi's.
+    session.startRun();
+    try std.testing.expect(!session.runner.isRunning());
+}
+
+test "a disconnected SSH host from discovery is prepared again, a manual SSH endpoint is not" {
+    var environ: std.process.Environ.Map = .init(std.testing.allocator);
+    defer environ.deinit();
+    var peers = [_]Peer{
+        .{ .label = "pi", .endpoint = "ssh:pi:/home/pi/.cache/zzzbench/zzz-1a2b3c4d5e6f" },
+        .{ .label = "example", .endpoint = "ssh:example:/srv/zzz" },
+    };
+    const targets = [_]model_sync.Target{
+        .{ .kind = .host, .id = "localhost" },
+        // Staged by setup: it names the host to stage again.
+        .{ .kind = .ssh, .id = "ssh:pi" },
+        // Typed by hand with its own directory: only reconnected.
+        .{ .kind = .ssh },
+    };
+    var session = Session.init(.{ .multi = .race }, &peers, &targets, std.testing.allocator, std.testing.allocator, std.testing.io, "/workspace", "/cache", &environ);
+    defer session.deinit();
+    try std.testing.expect(session.needsPreparing(1));
+    try std.testing.expect(!session.needsPreparing(2));
+    // Either way, models go to the directory the endpoint names.
+    const typed = session.syncTarget(.{ .target = targets[2], .socket = 2 });
+    try std.testing.expectEqual(model_sync.Kind.ssh, typed.kind);
+    try std.testing.expectEqualStrings("ssh:example", typed.id);
+    try std.testing.expectEqualStrings("ssh:example:/srv/zzz", typed.endpoint);
+    const staged = session.syncTarget(.{ .target = targets[1], .socket = 1 });
+    try std.testing.expectEqualStrings("ssh:pi:/home/pi/.cache/zzzbench/zzz-1a2b3c4d5e6f", staged.endpoint);
 }

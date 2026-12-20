@@ -6,6 +6,7 @@ const std = @import("std");
 const tui = @import("tuiz");
 
 const device = @import("discovery/device.zig");
+const ssh_checks = @import("discovery/ssh_checks.zig");
 const keys = @import("keys.zig");
 const picker_screen = @import("ui/picker_screen.zig");
 const theme = @import("ui/theme.zig");
@@ -86,25 +87,48 @@ pub fn selectByIds(candidates: []const device.Candidate, csv: []const u8) !Selec
     return selected;
 }
 
+/// Every selectable device up to the cap, but none from the SSH config
+/// group: `--all` takes what is attached or configured for zzzbench, never
+/// a host that only ~/.ssh/config names.
 pub fn selectAll(candidates: []const device.Candidate) Selection {
     var selected: Selection = .{};
     for (candidates, 0..) |candidate, index| {
-        if (!candidate.selectable) continue;
+        if (!candidate.selectable or candidate.source == .ssh_config) continue;
         selected.append(index) catch break;
     }
     return selected;
 }
 
-pub fn interactive(candidates: []const device.Candidate) !Selection {
+pub const Options = struct {
+    /// Open the SSH config group from the start (`--platform linux`).
+    expanded: bool = false,
+    /// Asks the group's hosts what they are once it opens; null asks
+    /// nothing, and they are asked at launch.
+    checks: ?*ssh_checks.Checks = null,
+};
+
+/// How often a picker looks at checks in flight, and redraws Compare's
+/// frame for a resized terminal.
+const tick_ms: i32 = 100;
+
+/// The device startup takes without asking: the only one found, usable, and
+/// not named by ~/.ssh/config. Any SSH config host, beside it or alone,
+/// opens the picker: those hosts are a choice, never a default.
+fn soleDevice(candidates: []const device.Candidate) ?Selection {
+    if (candidates.len != 1 or !candidates[0].selectable or candidates[0].source == .ssh_config) return null;
+    return selectAll(candidates);
+}
+
+pub fn interactive(allocator: std.mem.Allocator, candidates: []device.Candidate, options: Options) !Selection {
     if (candidates.len == 0) return error.NoDevices;
-    if (candidates.len == 1 and candidates[0].selectable) return selectAll(candidates);
+    if (soleDevice(candidates)) |only| return only;
     if (std.c.isatty(std.posix.STDIN_FILENO) == 0 or std.c.isatty(std.posix.STDERR_FILENO) == 0) {
         return error.InteractiveSelectionNeedsTty;
     }
 
-    var selected: Selection = .{};
-    var cursor = firstSelectable(candidates) orelse 0;
-    if (candidates[cursor].selectable) try selected.append(cursor);
+    var picker = try Picker.init(allocator, candidates, .{ .expanded = options.expanded, .checks = options.checks });
+    defer picker.deinit(allocator);
+    picker.pickFirst();
     var raw = tui.RawTty.enable();
     defer raw.disable();
     if (!raw.enabled) return error.InteractiveSelectionNeedsTty;
@@ -112,28 +136,32 @@ pub fn interactive(candidates: []const device.Candidate) !Selection {
     std.debug.print("\x1b[?1049h\x1b[?25l", .{});
     defer std.debug.print("\x1b[?25h\x1b[?1049l", .{});
 
+    var dirty = true;
     while (true) {
-        try picker_screen.renderDevices(candidates, selected, cursor);
+        if (dirty) try picker_screen.renderDevices(picker.list());
+        dirty = false;
         var pfd = [_]std.posix.pollfd{.{
             .fd = std.posix.STDIN_FILENO,
             .events = std.posix.POLL.IN,
             .revents = 0,
         }};
-        _ = try std.posix.poll(&pfd, -1);
+        if (try std.posix.poll(&pfd, tick_ms) == 0) {
+            switch (picker.tick()) {
+                .launch => return picker.selection,
+                .redraw => dirty = true,
+                .none, .cancel => {},
+            }
+            continue;
+        }
         var input: [32]u8 = undefined;
         const n = try std.posix.read(std.posix.STDIN_FILENO, &input);
         if (n == 0) return error.SelectionCancelled;
         var burst: keys.Iterator = .{ .bytes = input[0..n] };
-        while (burst.next()) |key| switch (key) {
+        while (burst.next()) |key| switch (picker.press(key)) {
+            .launch => return picker.selection,
             .cancel => return error.SelectionCancelled,
-            .select => if (selected.len > 0) return selected,
-            .toggle => {
-                if (!candidates[cursor].selectable) continue;
-                selected.toggle(cursor) catch continue;
-            },
-            .up => cursor = if (cursor == 0) candidates.len - 1 else cursor - 1,
-            .down => cursor = (cursor + 1) % candidates.len,
-            .left, .right, .unknown => {},
+            .redraw => dirty = true,
+            .none => {},
         };
     }
 }
@@ -149,22 +177,36 @@ pub fn preparing(name: []const u8) !void {
 
 /// The dashboard already owns raw mode and the alternate screen. Unlike
 /// startup, Compare always shows the choices and needs two devices.
-pub fn compare(candidates: []const device.Candidate, initial: Selection) !Selection {
+pub fn compare(allocator: std.mem.Allocator, candidates: []device.Candidate, initial: Selection, options: Options) !Selection {
     if (std.c.isatty(std.posix.STDIN_FILENO) == 0 or std.c.isatty(std.posix.STDOUT_FILENO) == 0)
         return error.InteractiveSelectionNeedsTty;
-    var selected = availableSelection(candidates, initial);
-    var cursor = if (selected.len > 0) selected.indices[0] else firstSelectable(candidates) orelse 0;
+    var picker = try Picker.init(allocator, candidates, .{
+        .min_selected = 2,
+        .expanded = options.expanded,
+        .checks = options.checks,
+        .initial = availableSelection(candidates, initial),
+    });
+    defer picker.deinit(allocator);
     while (true) {
-        const visible = try picker_screen.renderCompareDevices(candidates, selected, cursor);
+        // Every pass, not only on a change: Compare redraws for a resized
+        // terminal this way.
+        const visible = try picker_screen.renderCompareDevices(picker.list());
         var pfd = [_]std.posix.pollfd{.{ .fd = std.posix.STDIN_FILENO, .events = std.posix.POLL.IN, .revents = 0 }};
-        if (try std.posix.poll(&pfd, 250) == 0) continue;
+        if (try std.posix.poll(&pfd, tick_ms) == 0) {
+            if (picker.tick() == .launch) return picker.selection;
+            continue;
+        }
         var input: [32]u8 = undefined;
         const n = try std.posix.read(std.posix.STDIN_FILENO, &input);
         if (n == 0) return error.SelectionCancelled;
         var burst: keys.Iterator = .{ .bytes = input[0..n] };
         while (burst.next()) |key| {
             if (!visible and key != .cancel) continue;
-            if (try compareKey(candidates, &selected, &cursor, key)) return selected;
+            switch (picker.press(key)) {
+                .launch => return picker.selection,
+                .cancel => return error.SelectionCancelled,
+                .redraw, .none => {},
+            }
         }
     }
 }
@@ -178,27 +220,231 @@ fn availableSelection(candidates: []const device.Candidate, initial: Selection) 
     return selected;
 }
 
-fn compareKey(candidates: []const device.Candidate, selected: *Selection, cursor: *usize, key: keys.Key) !bool {
-    if (key == .cancel) return error.SelectionCancelled;
-    if (candidates.len == 0) return false;
-    switch (key) {
-        .select => return selected.len >= 2,
-        .toggle => if (candidates[cursor.*].selectable) {
-            selected.toggle(cursor.*) catch return false;
-        },
-        .up => cursor.* = if (cursor.* == 0) candidates.len - 1 else cursor.* - 1,
-        .down => cursor.* = (cursor.* + 1) % candidates.len,
-        .left, .right, .cancel, .unknown => {},
-    }
-    return false;
-}
+pub const Action = enum { none, redraw, launch, cancel };
 
-fn firstSelectable(candidates: []const device.Candidate) ?usize {
-    for (candidates, 0..) |candidate, index| {
-        if (candidate.selectable) return index;
+/// The selection a device frame stands for, and what each key does to it.
+/// The rows outside the SSH config group come first, then the group's
+/// header, then — while it is open — its hosts. Pure, so tests drive it
+/// without a terminal.
+pub const Picker = struct {
+    candidates: []device.Candidate,
+    lines: []picker_screen.Line,
+    line_count: usize = 0,
+    selection: Selection = .{},
+    /// Index into `lines`.
+    cursor: usize = 0,
+    expanded: bool = false,
+    group_len: usize = 0,
+    checks: ?*ssh_checks.Checks = null,
+    min_selected: usize = 1,
+    /// Enter was pressed while picked hosts were still answering.
+    pending_launch: bool = false,
+    note: ?[]const u8 = null,
+    note_buf: [192]u8 = undefined,
+
+    pub const Config = struct {
+        min_selected: usize = 1,
+        expanded: bool = false,
+        checks: ?*ssh_checks.Checks = null,
+        initial: Selection = .{},
+    };
+
+    pub fn init(allocator: std.mem.Allocator, candidates: []device.Candidate, config: Config) !Picker {
+        var picker: Picker = .{
+            .candidates = candidates,
+            .lines = try allocator.alloc(picker_screen.Line, candidates.len + 1),
+            .selection = config.initial,
+            .checks = config.checks,
+            .min_selected = config.min_selected,
+        };
+        for (candidates) |candidate| picker.group_len += @intFromBool(candidate.source == .ssh_config);
+        // An open group keeps what is picked in it in view.
+        var open = config.expanded;
+        for (config.initial.indices[0..config.initial.len]) |index| open = open or candidates[index].source == .ssh_config;
+        picker.layout();
+        if (open) picker.expand();
+        picker.cursor = picker.firstLine(config.initial) orelse 0;
+        return picker;
     }
-    return null;
-}
+
+    pub fn deinit(self: *Picker, allocator: std.mem.Allocator) void {
+        allocator.free(self.lines);
+    }
+
+    /// The first picked row's line, else the first selectable row's.
+    fn firstLine(self: *const Picker, initial: Selection) ?usize {
+        if (initial.len > 0) {
+            if (self.lineOf(initial.indices[0])) |at| return at;
+        }
+        for (self.lines[0..self.line_count], 0..) |line, at| switch (line) {
+            .device => |index| if (self.candidates[index].selectable) return at,
+            .group => {},
+        };
+        return null;
+    }
+
+    fn lineOf(self: *const Picker, index: usize) ?usize {
+        for (self.lines[0..self.line_count], 0..) |line, at| switch (line) {
+            .device => |found| if (found == index) return at,
+            .group => {},
+        };
+        return null;
+    }
+
+    /// Startup's default: the first device that can be selected, picked —
+    /// never a host from the SSH config group.
+    pub fn pickFirst(self: *Picker) void {
+        for (self.lines[0..self.line_count], 0..) |line, at| switch (line) {
+            .device => |index| if (self.candidates[index].selectable and self.candidates[index].source != .ssh_config) {
+                self.cursor = at;
+                if (!self.selection.contains(index)) self.selection.append(index) catch {};
+                return;
+            },
+            .group => {},
+        };
+    }
+
+    fn layout(self: *Picker) void {
+        var count: usize = 0;
+        for (self.candidates, 0..) |candidate, index| {
+            if (candidate.source == .ssh_config) continue;
+            self.lines[count] = .{ .device = index };
+            count += 1;
+        }
+        if (self.group_len > 0) {
+            self.lines[count] = .group;
+            count += 1;
+            if (self.expanded) for (self.candidates, 0..) |candidate, index| {
+                if (candidate.source != .ssh_config) continue;
+                self.lines[count] = .{ .device = index };
+                count += 1;
+            };
+        }
+        self.line_count = count;
+        if (self.cursor >= count) self.cursor = count -| 1;
+    }
+
+    fn groupLine(self: *const Picker) ?usize {
+        for (self.lines[0..self.line_count], 0..) |line, at| {
+            if (line == .group) return at;
+        }
+        return null;
+    }
+
+    /// Opening the group asks its hosts what they are, all at once.
+    fn expand(self: *Picker) void {
+        self.expanded = true;
+        self.layout();
+        if (self.checks) |checks| checks.startAll(self.candidates);
+    }
+
+    fn collapse(self: *Picker) void {
+        self.expanded = false;
+        self.layout();
+        self.cursor = self.groupLine() orelse self.cursor;
+    }
+
+    fn inGroup(self: *const Picker, at: usize) bool {
+        return switch (self.lines[at]) {
+            .device => |index| self.candidates[index].source == .ssh_config,
+            .group => false,
+        };
+    }
+
+    pub fn press(self: *Picker, key: keys.Key) Action {
+        if (!self.pending_launch) self.note = null;
+        if (key == .cancel) return .cancel;
+        if (self.line_count == 0) return .none;
+        switch (key) {
+            .up => self.cursor = if (self.cursor == 0) self.line_count - 1 else self.cursor - 1,
+            .down => self.cursor = (self.cursor + 1) % self.line_count,
+            .toggle => switch (self.lines[self.cursor]) {
+                .group => if (self.expanded) self.collapse() else self.expand(),
+                .device => |index| {
+                    if (!self.candidates[index].selectable) return .none;
+                    self.selection.toggle(index) catch self.say("at most {d} devices at once", .{max_selected});
+                },
+            },
+            .right => {
+                if (self.lines[self.cursor] != .group or self.expanded) return .none;
+                self.expand();
+            },
+            .left => {
+                const on_open_group = self.lines[self.cursor] == .group and self.expanded;
+                if (!on_open_group and !self.inGroup(self.cursor)) return .none;
+                self.collapse();
+            },
+            .select => return self.launch(),
+            .cancel, .unknown => return .none,
+        }
+        return .redraw;
+    }
+
+    /// Launch, unless a picked host is still answering: then wait for it,
+    /// and let `tick` launch.
+    fn launch(self: *Picker) Action {
+        if (self.selection.len < self.min_selected) return .none;
+        const checks = self.checks orelse return .launch;
+        var waiting: ?usize = null;
+        var others = false;
+        for (self.selection.indices[0..self.selection.len]) |index| {
+            // A no-op for a row without a check, or one already started.
+            checks.start(self.candidates, index);
+            if (!checks.busy(index)) continue;
+            if (waiting == null) waiting = index else others = true;
+        }
+        const index = waiting orelse {
+            self.pending_launch = false;
+            return .launch;
+        };
+        self.pending_launch = true;
+        self.say("waiting for {s}{s} to answer…", .{ self.candidates[index].name, if (others) " and others" else "" });
+        return .redraw;
+    }
+
+    /// Fold in checks that finished, and launch once the picked hosts have
+    /// all answered. One that answered as unusable is dropped, and the
+    /// picker stays open so the person sees why.
+    pub fn tick(self: *Picker) Action {
+        const checks = self.checks orelse return .none;
+        const changed = checks.apply(self.candidates);
+        if (!self.pending_launch) return if (changed) .redraw else .none;
+        for (self.selection.indices[0..self.selection.len]) |index| {
+            if (checks.busy(index)) return if (changed) .redraw else .none;
+        }
+        self.pending_launch = false;
+        var dropped: ?usize = null;
+        var at = self.selection.len;
+        while (at > 0) {
+            at -= 1;
+            const index = self.selection.indices[at];
+            if (self.candidates[index].selectable) continue;
+            self.selection.toggle(index) catch {};
+            dropped = index;
+        }
+        if (dropped) |index| {
+            self.say("{s}: {s} — not launched", .{ self.candidates[index].name, self.candidates[index].transport_state });
+            return .redraw;
+        }
+        return self.launch();
+    }
+
+    fn say(self: *Picker, comptime fmt: []const u8, args: anytype) void {
+        self.note = std.fmt.bufPrint(&self.note_buf, fmt, args) catch self.note_buf[0..0];
+    }
+
+    pub fn list(self: *const Picker) picker_screen.DeviceList {
+        return .{
+            .candidates = self.candidates,
+            .lines = self.lines[0..self.line_count],
+            .cursor = self.cursor,
+            .picked = self.selection.indices[0..self.selection.len],
+            .expanded = self.expanded,
+            .group_len = self.group_len,
+            .note = self.note,
+        };
+    }
+};
 
 test "selection preserves requested id order" {
     const candidates = [_]device.Candidate{
@@ -250,56 +496,64 @@ test "loading frame identifies the CLI before device discovery" {
     try std.testing.expect(std.mem.indexOf(u8, rendered, "Android · iOS · this Mac") != null);
 }
 
+fn testPicker(candidates: []device.Candidate, config: Picker.Config) !Picker {
+    return Picker.init(std.testing.allocator, candidates, config);
+}
+
 test "comparison picker requires two devices and processes arrows plus space" {
     const candidate: device.Candidate = .{ .platform = .host, .id = "host", .name = "Mac", .transport = "local" };
-    const candidates = [_]device.Candidate{candidate} ** 3;
-    var selected: Selection = .{};
-    var cursor: usize = 0;
-    try std.testing.expect(!try compareKey(&candidates, &selected, &cursor, .select));
-    _ = try compareKey(&candidates, &selected, &cursor, .toggle);
-    try std.testing.expect(!try compareKey(&candidates, &selected, &cursor, .select));
-    _ = try compareKey(&candidates, &selected, &cursor, .down);
-    _ = try compareKey(&candidates, &selected, &cursor, .toggle);
-    try std.testing.expect(try compareKey(&candidates, &selected, &cursor, .select));
-    try std.testing.expectEqualSlices(usize, &.{ 0, 1 }, selected.indices[0..selected.len]);
-    _ = try compareKey(&candidates, &selected, &cursor, .toggle);
-    try std.testing.expect(!try compareKey(&candidates, &selected, &cursor, .select));
-    _ = try compareKey(&candidates, &selected, &cursor, .up);
-    _ = try compareKey(&candidates, &selected, &cursor, .up);
-    try std.testing.expectEqual(@as(usize, 2), cursor);
-    _ = try compareKey(&candidates, &selected, &cursor, .down);
-    try std.testing.expectEqual(@as(usize, 0), cursor);
+    var candidates = [_]device.Candidate{candidate} ** 3;
+    var picker = try testPicker(&candidates, .{ .min_selected = 2 });
+    defer picker.deinit(std.testing.allocator);
+    try std.testing.expectEqual(Action.none, picker.press(.select));
+    _ = picker.press(.toggle);
+    try std.testing.expectEqual(Action.none, picker.press(.select));
+    _ = picker.press(.down);
+    _ = picker.press(.toggle);
+    try std.testing.expectEqual(Action.launch, picker.press(.select));
+    try std.testing.expectEqualSlices(usize, &.{ 0, 1 }, picker.selection.indices[0..picker.selection.len]);
+    _ = picker.press(.toggle);
+    try std.testing.expectEqual(Action.none, picker.press(.select));
+    _ = picker.press(.up);
+    _ = picker.press(.up);
+    try std.testing.expectEqual(@as(usize, 2), picker.cursor);
+    _ = picker.press(.down);
+    try std.testing.expectEqual(@as(usize, 0), picker.cursor);
 }
 
 test "comparison picker rejects unavailable devices and stops at five" {
     const candidate: device.Candidate = .{ .platform = .host, .id = "host", .name = "Mac", .transport = "local" };
     var candidates = [_]device.Candidate{candidate} ** 7;
     candidates[0].selectable = false;
-    var selected: Selection = .{};
-    var cursor: usize = 0;
-    _ = try compareKey(&candidates, &selected, &cursor, .toggle);
-    try std.testing.expectEqual(@as(usize, 0), selected.len);
+    var picker = try testPicker(&candidates, .{ .min_selected = 2 });
+    defer picker.deinit(std.testing.allocator);
+    picker.cursor = 0;
+    _ = picker.press(.toggle);
+    try std.testing.expectEqual(@as(usize, 0), picker.selection.len);
     for (1..candidates.len) |_| {
-        _ = try compareKey(&candidates, &selected, &cursor, .down);
-        _ = try compareKey(&candidates, &selected, &cursor, .toggle);
+        _ = picker.press(.down);
+        _ = picker.press(.toggle);
     }
-    try std.testing.expectEqual(max_selected, selected.len);
-    try std.testing.expect(!selected.contains(0));
-    try std.testing.expect(!selected.contains(6));
+    try std.testing.expectEqual(max_selected, picker.selection.len);
+    try std.testing.expect(!picker.selection.contains(0));
+    try std.testing.expect(!picker.selection.contains(6));
+    try std.testing.expect(picker.note != null);
 }
 
 test "comparison picker cancels an empty or single-device selection" {
-    const candidates = [_]device.Candidate{.{ .platform = .host, .id = "host", .name = "Mac", .transport = "local" }};
-    var selected = selectAll(&candidates);
-    var cursor: usize = 0;
-    try std.testing.expect(!try compareKey(&candidates, &selected, &cursor, .select));
+    var candidates = [_]device.Candidate{.{ .platform = .host, .id = "host", .name = "Mac", .transport = "local" }};
+    var picker = try testPicker(&candidates, .{ .min_selected = 2, .initial = selectAll(&candidates) });
+    defer picker.deinit(std.testing.allocator);
+    try std.testing.expectEqual(Action.none, picker.press(.select));
     for ([_][]const u8{ "q", "\x1b" }) |input| {
         var burst: keys.Iterator = .{ .bytes = input };
-        try std.testing.expectError(error.SelectionCancelled, compareKey(&candidates, &selected, &cursor, burst.next().?));
+        try std.testing.expectEqual(Action.cancel, picker.press(burst.next().?));
     }
-    selected = .{};
-    try std.testing.expect(!try compareKey(&.{}, &selected, &cursor, .select));
-    try std.testing.expectError(error.SelectionCancelled, compareKey(&.{}, &selected, &cursor, .cancel));
+    var empty = [_]device.Candidate{};
+    var nothing = try testPicker(&empty, .{ .min_selected = 2 });
+    defer nothing.deinit(std.testing.allocator);
+    try std.testing.expectEqual(Action.none, nothing.press(.select));
+    try std.testing.expectEqual(Action.cancel, nothing.press(.cancel));
 }
 
 test "comparison picker removes stale unavailable and duplicate initial choices" {
@@ -310,4 +564,128 @@ test "comparison picker removes stale unavailable and duplicate initial choices"
     const initial: Selection = .{ .indices = .{ 0, 1, 9, 0, 0 }, .len = 4 };
     const selected = availableSelection(&candidates, initial);
     try std.testing.expectEqualSlices(usize, &.{0}, selected.indices[0..selected.len]);
+}
+
+fn configHost(comptime alias: []const u8, route: device.Route) device.Candidate {
+    return .{
+        .platform = .linux,
+        .id = "ssh:" ++ alias,
+        .name = alias,
+        .transport = "ssh",
+        .transport_state = device.state_unchecked,
+        .source = .ssh_config,
+        .route = route,
+    };
+}
+
+test "SSH config hosts start folded under one header and open on space or right" {
+    var candidates = [_]device.Candidate{
+        .{ .platform = .host, .id = "localhost", .name = "Mac", .transport = "local" },
+        configHost("pi", .direct),
+        configHost("nas", .jump),
+        configHost("orb", .command),
+    };
+    var picker = try testPicker(&candidates, .{});
+    defer picker.deinit(std.testing.allocator);
+    picker.pickFirst();
+    // The Mac, then the header; the hosts are folded away.
+    try std.testing.expectEqual(@as(usize, 2), picker.line_count);
+    try std.testing.expect(picker.lines[1] == .group);
+    try std.testing.expectEqualSlices(usize, &.{0}, picker.selection.indices[0..picker.selection.len]);
+    _ = picker.press(.down);
+    try std.testing.expectEqual(Action.none, picker.press(.left));
+    try std.testing.expectEqual(Action.redraw, picker.press(.right));
+    try std.testing.expectEqual(@as(usize, 5), picker.line_count);
+    try std.testing.expectEqual(@as(usize, 1), picker.cursor);
+    try std.testing.expectEqual(Action.none, picker.press(.right));
+    // Pick a host, then fold the group from inside it: the cursor lands on
+    // the header and the pick stays.
+    _ = picker.press(.down);
+    _ = picker.press(.toggle);
+    try std.testing.expect(picker.selection.contains(1));
+    _ = picker.press(.left);
+    try std.testing.expectEqual(@as(usize, 2), picker.line_count);
+    try std.testing.expectEqual(@as(usize, 1), picker.cursor);
+    try std.testing.expect(picker.selection.contains(1));
+    _ = picker.press(.toggle);
+    try std.testing.expectEqual(@as(usize, 5), picker.line_count);
+}
+
+test "a group with a picked host opens, and --platform linux opens it too" {
+    var candidates = [_]device.Candidate{
+        .{ .platform = .host, .id = "localhost", .name = "Mac", .transport = "local" },
+        configHost("pi", .direct),
+    };
+    var initial: Selection = .{};
+    try initial.append(1);
+    var picked = try testPicker(&candidates, .{ .min_selected = 2, .initial = initial });
+    defer picked.deinit(std.testing.allocator);
+    try std.testing.expect(picked.expanded);
+    try std.testing.expectEqual(@as(usize, 2), picked.cursor);
+    var linux = try testPicker(&candidates, .{ .expanded = true });
+    defer linux.deinit(std.testing.allocator);
+    try std.testing.expectEqual(@as(usize, 3), linux.line_count);
+}
+
+test "a lone device launches without the picker, unless ~/.ssh/config names a host" {
+    const mac: device.Candidate = .{ .platform = .host, .id = "localhost", .name = "Mac", .transport = "local" };
+    const alone = soleDevice(&.{mac}).?;
+    try std.testing.expectEqualSlices(usize, &.{0}, alone.indices[0..alone.len]);
+    // One SSH config host beside it, or one alone: the picker opens.
+    try std.testing.expect(soleDevice(&.{ mac, configHost("pi", .direct) }) == null);
+    try std.testing.expect(soleDevice(&.{configHost("pi", .direct)}) == null);
+    // A lone device that cannot be used opens it too, to say why.
+    var offline = mac;
+    offline.selectable = false;
+    try std.testing.expect(soleDevice(&.{offline}) == null);
+}
+
+test "startup never picks an SSH config host by default, and --all skips them" {
+    var candidates = [_]device.Candidate{
+        configHost("pi", .direct),
+        .{ .platform = .host, .id = "localhost", .name = "Mac", .transport = "local" },
+    };
+    candidates[0].transport_state = "ready";
+    var picker = try testPicker(&candidates, .{ .expanded = true });
+    defer picker.deinit(std.testing.allocator);
+    picker.pickFirst();
+    try std.testing.expectEqualSlices(usize, &.{1}, picker.selection.indices[0..picker.selection.len]);
+    const all = selectAll(&candidates);
+    try std.testing.expectEqualSlices(usize, &.{1}, all.indices[0..all.len]);
+}
+
+test "the frame of a folded group shows its header and summary, not its hosts" {
+    var candidates = [_]device.Candidate{
+        .{ .platform = .host, .id = "localhost", .name = "Mac", .transport = "local" },
+        configHost("pi-in-the-group", .direct),
+        configHost("nas-in-the-group", .command),
+    };
+    var picker = try testPicker(&candidates, .{});
+    defer picker.deinit(std.testing.allocator);
+    var buf: [64 * 1024]u8 = undefined;
+    var out: std.Io.Writer = .fixed(&buf);
+    const v = tui.Viewport.fromWinsize(.{ .col = 140, .row = 30, .xpixel = 0, .ypixel = 0 }, theme.limits);
+    try picker_screen.drawDeviceList(picker.list(), v, &out, false);
+    var frame = out.buffered();
+    try std.testing.expect(std.mem.indexOf(u8, frame, "~/.ssh/config") != null);
+    try std.testing.expect(std.mem.indexOf(u8, frame, "2 hosts") != null);
+    try std.testing.expect(std.mem.indexOf(u8, frame, "▸") != null);
+    try std.testing.expect(std.mem.indexOf(u8, frame, "pi-in-the-group") == null);
+    _ = picker.press(.down);
+    out = .fixed(&buf);
+    try picker_screen.drawDeviceList(picker.list(), v, &out, false);
+    frame = out.buffered();
+    try std.testing.expect(std.mem.indexOf(u8, frame, "opens the group") != null);
+    _ = picker.press(.toggle);
+    _ = picker.press(.down);
+    _ = picker.press(.down);
+    out = .fixed(&buf);
+    try picker_screen.drawDeviceList(picker.list(), v, &out, false);
+    frame = out.buffered();
+    try std.testing.expect(std.mem.indexOf(u8, frame, "▾") != null);
+    try std.testing.expect(std.mem.indexOf(u8, frame, "  pi-in-the-group") != null);
+    // The cursor is on the ProxyCommand host: its row says when it is asked.
+    try std.testing.expect(std.mem.indexOf(u8, frame, "ProxyCommand") != null);
+    var lines = std.mem.splitScalar(u8, frame, '\n');
+    while (lines.next()) |line| try std.testing.expect(tui.cell.width(line) < 140);
 }

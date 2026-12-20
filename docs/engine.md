@@ -9,12 +9,14 @@ separate work. Runtime downloads are not available yet.
 
 | Target | Binary | Notes |
 |--------|--------|-------|
-| Apple Silicon Mac | `zzz` | Native arm64 |
-| Android arm64 | `baseline/zzz` | Phones without dot product |
-| Android arm64 | `i8mm/zzz` | Needs `i8mm` and dot product; selected automatically |
+| Apple Silicon Mac | `zzz` | M1 and M2 |
+| Apple Silicon Mac | `aarch64-macos/i8mm/zzz` | M3 and later; selected automatically |
+| Android or aarch64 Linux | `baseline/zzz` | CPUs without dot product |
+| Android or aarch64 Linux | `dotprod/zzz` | Dot product without `i8mm`; selected automatically |
+| Android or aarch64 Linux | `i8mm/zzz` | Dot product and `i8mm`; selected automatically |
 
-An engine refuses to run on a CPU with features it was not built for. A phone
-with dot product but without `i8mm` therefore has no working engine yet.
+An engine refuses to run on a CPU with features it was not built for, so each CPU
+tier has its own build. aarch64 Linux hosts are reached over SSH.
 
 See [Installation](installation.md) for bundles and supplied binaries.
 

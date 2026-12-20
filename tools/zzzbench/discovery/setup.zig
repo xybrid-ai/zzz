@@ -3,16 +3,23 @@
 //! dashboard session shape.
 
 const std = @import("std");
+const tui = @import("tuiz");
 
 const cli = @import("../cli.zig");
 const picker = @import("../device_picker.zig");
 const device_comparison = @import("../device_comparison.zig");
 const Peer = @import("../peer.zig").Peer;
 const bootstrap_android = @import("bootstrap_android.zig");
+const bootstrap_ssh = @import("bootstrap_ssh.zig");
+const ssh_discovery = @import("ssh.zig");
+const ssh_checks = @import("ssh_checks.zig");
+const ssh_config = @import("ssh_config.zig");
+const host_probe = @import("host_probe.zig");
 const catalog = @import("catalog.zig");
 const device = @import("device.zig");
-const wire = @import("../wire.zig");
 const model_sync = @import("../model_sync.zig");
+const ssh_login = @import("../ssh_login.zig");
+const ssh_transport = @import("../ssh_transport.zig");
 
 pub const Result = struct {
     endpoint: []const u8,
@@ -36,20 +43,26 @@ pub fn run(
     workspace_path: []const u8,
     opts: cli.Options,
     peer_buf: []Peer,
+    ssh_hosts: []const []const u8,
+    config_hosts: []const ssh_config.Host,
 ) !Result {
-    var search_status = picker.SearchStatus.begin(searchScope(opts.platform));
+    var search_status = picker.SearchStatus.begin(searchScope(opts.platform, ssh_hosts.len + config_hosts.len > 0));
     defer search_status.clear();
-    const candidates = try catalog.scan(gpa, arena, io, catalogFilter(opts.platform));
+    const candidates = try catalog.scan(gpa, arena, io, catalogFilter(opts.platform), ssh_hosts, config_hosts);
     search_status.clear();
     if (candidates.len == 0 and !allowsEmptyDiscovery(opts)) return error.NoDevices;
+    var checks = try ssh_checks.Checks.init(gpa, arena, io, candidates);
+    // No check outlives the picker: preparing a host starts its own ssh.
+    defer checks.finish(candidates);
     const picked: picker.Selection = if (candidates.len == 0)
         .{}
     else if (opts.devices.len > 0)
-        try picker.selectByIds(candidates, opts.devices)
+        try selectNamed(&checks, arena, candidates, opts.devices)
     else if (opts.select_all)
         picker.selectAll(candidates)
     else
-        try picker.interactive(candidates);
+        try picker.interactive(arena, candidates, .{ .expanded = opts.platform == .linux, .checks = &checks });
+    checks.finish(candidates);
     // The local runner writes the primary's results. Use the same ordering
     // at startup as the dashboard's device picker, even with phone-first IDs.
     const selection = device_comparison.hostFirst(candidates, picked);
@@ -71,7 +84,7 @@ pub fn run(
     );
     for (selection.indices[0..selection.len]) |index| {
         const candidate = candidates[index];
-        const target = try prepareCandidate(
+        const target = prepareCandidate(
             gpa,
             arena,
             io,
@@ -79,10 +92,15 @@ pub fn run(
             candidate,
             &bootstrapped,
             foreign,
-        );
+        ) catch |err| {
+            // Ctrl-C at ssh's prompt skips that host; the rest still run.
+            if (err == error.SshLoginCancelled and selection.len > 1) continue;
+            return err;
+        };
         prepared[prepared_len] = target;
         prepared_len += 1;
     }
+    if (prepared_len == 0 and selection.len > 0 and !allowsEmptyDiscovery(opts)) return error.NoDevicesSelected;
 
     const manual_count = opts.peer_count;
     var manual: [cli.max_peers]Target = undefined;
@@ -105,6 +123,38 @@ pub fn run(
     };
 }
 
+/// `--devices`: the SSH config hosts it names are asked what they are first
+/// — nothing else asks them before a picker opens their group — and then the
+/// ids are matched as before.
+fn selectNamed(
+    checks: *ssh_checks.Checks,
+    arena: std.mem.Allocator,
+    candidates: []device.Candidate,
+    csv: []const u8,
+) !picker.Selection {
+    var named: std.ArrayListUnmanaged(usize) = .empty;
+    var ids = std.mem.splitScalar(u8, csv, ',');
+    while (ids.next()) |raw| {
+        const id = std.mem.trim(u8, raw, " \t\r\n");
+        for (candidates, 0..) |candidate, index| {
+            if (candidate.source == .ssh_config and std.mem.eql(u8, candidate.id, id)) try named.append(arena, index);
+        }
+    }
+    checks.runNow(candidates, named.items);
+    for (named.items) |index| {
+        const candidate = candidates[index];
+        if (candidate.selectable) continue;
+        var detail_buf: [256]u8 = undefined;
+        std.debug.print("zzzbench: {s}: {s}{s}{s}\n", .{
+            candidate.id,
+            candidate.transport_state,
+            if (candidate.detail.len > 0) " — " else "",
+            tui.sanitize.into(&detail_buf, candidate.detail),
+        });
+    }
+    return picker.selectByIds(candidates, csv);
+}
+
 /// Startup runs in the operator's normal terminal, so a foreign probe
 /// can be asked about there. Without one — a script, CI —
 /// nobody can answer, and the safe answer is to leave it running.
@@ -124,12 +174,13 @@ fn allowsEmptyDiscovery(opts: cli.Options) bool {
     return opts.explicit_endpoint or opts.peer_count > 0;
 }
 
-fn searchScope(filter: cli.PlatformFilter) []const u8 {
+pub fn searchScope(filter: cli.PlatformFilter, has_ssh_hosts: bool) []const u8 {
     return switch (filter) {
-        .all => "Android · iOS · this Mac",
+        .all => if (has_ssh_hosts) "Android · iOS · SSH hosts · this Mac" else "Android · iOS · this Mac",
         .android => "Android",
         .ios => "iOS",
         .host => "this Mac",
+        .linux => "SSH hosts",
     };
 }
 
@@ -148,7 +199,7 @@ pub fn prepareCandidate(
 ) !Target {
     switch (candidate.platform) {
         .host => {
-            try prepareHost(gpa, io, workspace_path, candidate.endpoint);
+            try host_probe.prepare(gpa, arena, io, candidate.endpoint);
             return .{
                 .label = candidate.name,
                 .endpoint = candidate.endpoint,
@@ -163,6 +214,20 @@ pub fn prepareCandidate(
                 );
             }
             return .{ .label = candidate.name, .endpoint = candidate.endpoint };
+        },
+        .linux => {
+            try readyForSsh(gpa, arena, io, candidate);
+            std.debug.print("zzzbench: preparing {s} ({s}) via ssh\n", .{ candidate.name, candidate.id });
+            const result = try bootstrap_ssh.prepare(gpa, arena, io, workspace_path, ssh_discovery.hostOf(candidate.id));
+            if (result.bootstrapped) bootstrapped.* += 1;
+            // `ssh:HOST` as the id keeps this device one row when
+            // discovery finds it again, and has it staged again if it
+            // drops off. Models sync to that host.
+            return .{
+                .label = candidate.name,
+                .endpoint = result.endpoint,
+                .model = .{ .kind = .ssh, .id = candidate.id },
+            };
         },
         .android => {},
     }
@@ -183,45 +248,38 @@ pub fn prepareCandidate(
     };
 }
 
-fn prepareHost(
-    gpa: std.mem.Allocator,
-    io: std.Io,
-    workspace_path: []const u8,
-    endpoint: []const u8,
-) !void {
-    if (wire.probeHealthy(endpoint)) return;
-    var exe_buf: [std.fs.max_path_bytes]u8 = undefined;
-    const exe_len = try std.process.executablePath(io, &exe_buf);
-    const exe_dir = std.fs.path.dirname(exe_buf[0..exe_len]) orelse ".";
-    const configured = std.c.getenv("ZZZBENCH_PROBE_BIN");
-    const probe_path = if (configured) |path|
-        try gpa.dupe(u8, std.mem.span(path))
-    else
-        try std.fs.path.join(gpa, &.{ exe_dir, "zzzprobe" });
-    defer gpa.free(probe_path);
-    _ = workspace_path;
-    std.Io.Dir.cwd().access(io, probe_path, .{ .execute = true }) catch {
-        std.debug.print("zzzbench: supply a host probe beside zzzbench or set ZZZBENCH_PROBE_BIN ({s})\n", .{probe_path});
-        return error.HostProbeMissing;
-    };
-    // Spawn directly rather than through `sh ... &`: the run helper
-    // can reap the shell's process tree after returning. No inherited
-    // terminal descriptors and a fresh process group make this daemon
-    // independent of the bench TUI.
-    _ = try std.process.spawn(io, .{
-        .argv = &.{ probe_path, endpoint, "--allow-exec" },
-        .stdin = .ignore,
-        .stdout = .ignore,
-        .stderr = .ignore,
-        .pgid = 0,
-    });
-
-    var attempt: usize = 0;
-    while (attempt < 20) : (attempt += 1) {
-        std.Io.sleep(io, .fromMilliseconds(25), .awake) catch {};
-        if (wire.probeHealthy(endpoint)) return;
+/// Before anything is staged on an SSH host: one listed but never asked
+/// what it is (it sits behind a ProxyCommand) is asked now, here in the
+/// terminal; and one that wants a password or a new host key confirmed is
+/// logged in to (`ssh_login`), so everything after rides that login.
+fn readyForSsh(gpa: std.mem.Allocator, arena: std.mem.Allocator, io: std.Io, candidate: device.Candidate) !void {
+    const host = ssh_discovery.hostOf(candidate.id);
+    var state = candidate.transport_state;
+    if (candidate.unchecked() and ssh_login.state(host) != .live) {
+        const result = ssh_discovery.check(gpa, arena, io, host, .{});
+        state = result.state;
+        if (!result.selectable) {
+            var detail_buf: [256]u8 = undefined;
+            std.debug.print("zzzbench: {s}: {s}{s}{s}\n", .{
+                candidate.name,
+                state,
+                if (result.detail.len > 0) " — " else "",
+                tui.sanitize.into(&detail_buf, result.detail),
+            });
+            return error.DeviceUnavailable;
+        }
     }
-    return error.HostProbeBootstrapFailed;
+    if (ssh_transport.Failure.isLoginState(state)) try ssh_login.ensure(gpa, io, host, candidate.name, candidate.address);
+}
+
+/// A host typed as `ssh:HOST` or `ssh:HOST:DIR`, before anything uses it:
+/// asked what it is, and logged in to when it wants a password or a new host
+/// key confirmed. Any other answer is left to the staging or session that
+/// follows, which reports it as it always has.
+pub fn readyForTypedSsh(gpa: std.mem.Allocator, arena: std.mem.Allocator, io: std.Io, host: []const u8) !void {
+    if (ssh_login.state(host) == .live) return;
+    const result = ssh_discovery.check(gpa, arena, io, host, .{});
+    if (ssh_transport.Failure.isLoginState(result.state)) try ssh_login.ensure(gpa, io, host, host, "");
 }
 
 pub fn catalogFilter(filter: cli.PlatformFilter) catalog.Filter {
@@ -230,6 +288,7 @@ pub fn catalogFilter(filter: cli.PlatformFilter) catalog.Filter {
         .android => .android,
         .ios => .ios,
         .host => .host,
+        .linux => .linux,
     };
 }
 
@@ -365,4 +424,26 @@ test "composition rejects more targets than the dashboard can render" {
 test "preflight target count includes an explicit primary" {
     try std.testing.expectEqual(@as(usize, 5), targetCount(3, 1, true));
     try std.testing.expectEqual(@as(usize, 4), targetCount(3, 1, false));
+}
+
+/// `ssh:HOST` names a host and nothing staged on it yet: bootstrap it and
+/// return the `ssh:HOST:DIR` it produced. Any other endpoint is returned
+/// as it is.
+pub fn resolveSshEndpoint(
+    gpa: std.mem.Allocator,
+    arena: std.mem.Allocator,
+    io: std.Io,
+    workspace_path: []const u8,
+    endpoint: []const u8,
+) ![]const u8 {
+    // A typed host is asked nothing before here: log in first when it
+    // wants a password or a new host key confirmed (`ssh_login`).
+    if (ssh_transport.isSsh(endpoint)) {
+        const named = ssh_transport.bareHost(endpoint) orelse if (ssh_transport.parse(endpoint)) |ep| ep.host else |_| null;
+        if (named) |host| try readyForTypedSsh(gpa, arena, io, host);
+    }
+    const host = ssh_transport.bareHost(endpoint) orelse return endpoint;
+    std.debug.print("zzzbench: preparing {s} via ssh\n", .{host});
+    const prepared = try bootstrap_ssh.prepare(gpa, arena, io, workspace_path, host);
+    return prepared.endpoint;
 }

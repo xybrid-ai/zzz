@@ -83,8 +83,23 @@ pub const Plan = struct {
     model_path: []const u8,
     model_sha256: []const u8 = "",
     policy: Policy,
+    conditions: Conditions = .unjudged,
     /// `arms[0]` is the baseline every ratio is taken against.
     arms: []const ArmPlan,
+};
+
+/// Which device conditions void a repetition.
+pub const Conditions = enum {
+    /// None. Android keeps its long-standing behaviour: its probe reports
+    /// no throttle state, and swapping there is routine.
+    unjudged,
+    /// A Linux device, judged on what its probe sees: the firmware's
+    /// throttle bits where it can read them (a Raspberry Pi), and swap.
+    linux,
+
+    pub fn label(self: Conditions) []const u8 {
+        return @tagName(self);
+    }
 };
 
 pub const Failure = enum {
@@ -94,6 +109,10 @@ pub const Failure = enum {
     /// absence: the arm publishes no aggregate either way.
     not_run,
     rejected,
+    /// The run finished, but the device was in no state to measure:
+    /// throttled, swapping, or with a throttle state it would not show.
+    /// `reason` names each condition; the numbers stay in the receipt.
+    conditions,
     timeout,
     cancelled,
     nonzero_exit,
@@ -157,6 +176,7 @@ pub const Result = struct {
     model_path: []const u8,
     model_sha256: []const u8,
     policy: Policy,
+    conditions: Conditions = .unjudged,
     arms: []ArmResult,
 
     pub fn baseline(self: *const Result) *const ArmResult {
@@ -296,6 +316,7 @@ pub fn execute(
         .model_path = plan.model_path,
         .model_sha256 = plan.model_sha256,
         .policy = plan.policy,
+        .conditions = plan.conditions,
         .arms = arms,
     };
 }
@@ -369,7 +390,67 @@ fn runOnce(
         };
         return repetition;
     };
+    if (plan.conditions == .linux) {
+        if (try conditionsReason(arena, outcome.telemetry)) |reason| {
+            repetition.failure = .conditions;
+            repetition.reason = reason;
+        }
+    }
     return repetition;
+}
+
+/// Why a Linux device's state voids a run measured on it, or null. A run
+/// is void if any of these held:
+/// - a throttle bit was set at any sample;
+/// - a bit was set between samples, seen only as a new "since boot" bit;
+/// - pages were swapped out: memory pressure while it ran. Pages swapped
+///   in alone are recorded but void nothing; they are mostly what an
+///   earlier pressure pushed out, returning to processes that woke, and
+///   each run's engine is a fresh process none of whose pages were out;
+/// - the device has the firmware interface but would not show it, or a
+///   read of it failed, because unknown is never clean.
+pub fn conditionsReason(arena: std.mem.Allocator, seen: exec_client.Telemetry) !?[]const u8 {
+    var text: std.Io.Writer.Allocating = .init(arena);
+    const out = &text.writer;
+    if (seen.firmware_now != 0) {
+        try out.writeAll("firmware reported ");
+        try firmwareNames(out, seen.firmware_now);
+    }
+    const between = seen.firmwareNew() & ~seen.firmware_now;
+    if (between != 0) {
+        if (text.written().len > 0) try out.writeAll("; ");
+        try out.writeAll("firmware reported between samples ");
+        try firmwareNames(out, between);
+    }
+    if (seen.swapped_out) {
+        if (text.written().len > 0) try out.writeAll("; ");
+        try out.writeAll("pages swapped out");
+    }
+    if (seen.firmware_unreadable) {
+        if (text.written().len > 0) try out.writeAll("; ");
+        try out.writeAll("throttle state unknown: the probe's user cannot open the firmware (/dev/vcio_gencmd or /dev/vcio; on Raspberry Pi OS, add it to the video group)");
+    }
+    if (seen.firmware_read_failed) {
+        if (text.written().len > 0) try out.writeAll("; ");
+        try out.writeAll("throttle state unknown: a firmware read failed");
+    }
+    return if (text.written().len == 0) null else text.written();
+}
+
+fn firmwareNames(out: *std.Io.Writer, bits: u8) !void {
+    const names = [_]struct { bit: u8, name: []const u8 }{
+        .{ .bit = proto.firmware_under_voltage, .name = "under-voltage" },
+        .{ .bit = proto.firmware_arm_capped, .name = "ARM frequency capped" },
+        .{ .bit = proto.firmware_throttled, .name = "throttled" },
+        .{ .bit = proto.firmware_soft_temp_limit, .name = "soft temperature limit" },
+    };
+    var first = true;
+    for (names) |entry| {
+        if (bits & entry.bit == 0) continue;
+        if (!first) try out.writeAll(", ");
+        try out.writeAll(entry.name);
+        first = false;
+    }
 }
 
 /// Fans one run's bytes out to the parser and the recorder. stdout is
@@ -560,6 +641,9 @@ pub fn writeJson(writer: *std.Io.Writer, result: Result) !void {
     try json.write(result.policy.timeout_ms);
     try json.endObject();
 
+    try json.objectField("conditions");
+    try json.write(result.conditions.label());
+
     try json.objectField("baseline");
     try json.write(result.baseline().id);
 
@@ -645,6 +729,15 @@ pub fn writeJson(writer: *std.Io.Writer, result: Result) !void {
             }
             try json.objectField("throttled");
             try json.write(repetition.telemetry.throttled);
+            try writeFirmware(&json, repetition.telemetry);
+            try json.objectField("swap");
+            if (repetition.telemetry.swap_samples > 0) {
+                try json.write(.{
+                    .samples = repetition.telemetry.swap_samples,
+                    .swapped_out = repetition.telemetry.swapped_out,
+                    .swapped_in = repetition.telemetry.swapped_in,
+                });
+            } else try json.write(null);
             try json.endObject();
             try json.objectField("process_metrics");
             try writeProcessMetrics(&json, repetition.metrics);
@@ -656,6 +749,35 @@ pub fn writeJson(writer: *std.Io.Writer, result: Result) !void {
     try json.endArray();
     try json.endObject();
     try writer.writeByte('\n');
+}
+
+/// A Raspberry Pi firmware's view of the run, or null where no frame
+/// carried one. Bits are `proto.firmware_*`, written as hex.
+fn writeFirmware(json: *std.json.Stringify, seen: exec_client.Telemetry) !void {
+    try json.objectField("firmware");
+    if (seen.firmware_samples == 0 and !seen.firmware_unreadable and !seen.firmware_read_failed) return json.write(null);
+    try json.beginObject();
+    try json.objectField("samples");
+    try json.write(seen.firmware_samples);
+    try json.objectField("unreadable");
+    try json.write(seen.firmware_unreadable);
+    try json.objectField("read_failed");
+    try json.write(seen.firmware_read_failed);
+    var buf: [3][8]u8 = undefined;
+    try json.objectField("throttle_now");
+    try json.write(try std.fmt.bufPrint(&buf[0], "0x{x}", .{seen.firmware_now}));
+    try json.objectField("since_boot");
+    if (seen.firmware_since_boot_before) |before| {
+        try json.write([2][]const u8{
+            try std.fmt.bufPrint(&buf[1], "0x{x}", .{before}),
+            try std.fmt.bufPrint(&buf[2], "0x{x}", .{seen.firmware_since_boot_after}),
+        });
+    } else try json.write(null);
+    try json.objectField("arm_clock_mhz");
+    if (seen.sawArmClock()) {
+        try json.write([2]u16{ seen.arm_clock_mhz_min, seen.arm_clock_mhz_max });
+    } else try json.write(null);
+    try json.endObject();
 }
 
 fn writeProcessMetrics(json: *std.json.Stringify, metrics: ?proto.ExecMetrics) !void {
@@ -830,6 +952,11 @@ const FakeTransport = struct {
     /// Stands in for a streaming adapter: this arm answers with real
     /// `EngineReport` frames instead of a JSON summary.
     stream_binary_arm: ?usize = null,
+    /// Device conditions this arm reports on `conditions_round`; every
+    /// other repetition reports none.
+    conditions_arm: ?usize = null,
+    conditions_round: u8 = 0,
+    conditions: exec_client.Telemetry = .{},
     order: std.ArrayList([]const u8) = .empty,
 
     fn transport(self: *FakeTransport) Transport {
@@ -896,7 +1023,14 @@ const FakeTransport = struct {
         sink.write(sink.context, .stdout, body[0 .. body.len / 2]);
         sink.write(sink.context, .stdout, body[body.len / 2 ..]);
         sink.write(sink.context, .stderr, "loading\n");
-        return .{ .kind = .exited, .reason = .none, .exit_code = 0, .stdout_bytes = body.len };
+        const reported = self.conditions_arm == invocation.arm and self.conditions_round == invocation.round;
+        return .{
+            .kind = .exited,
+            .reason = .none,
+            .exit_code = 0,
+            .stdout_bytes = body.len,
+            .telemetry = if (reported) self.conditions else .{},
+        };
     }
 };
 
@@ -1012,6 +1146,122 @@ test "one failed repetition costs that arm its aggregate, not the run" {
     try testing.expectEqual(@as(?f64, null), result.arms[1].decode_tps);
     try testing.expectEqual(@as(?f64, null), result.arms[1].decode_ratio);
     try testing.expectEqual(Failure.nonzero_exit, result.arms[1].repetitions[2].failure);
+}
+
+test "on a Linux device a throttled repetition is void; its numbers stay in the receipt" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    var fake: FakeTransport = .{
+        .prefill = .{ &.{ 10, 90, 100, 110 }, &.{ 5, 45, 50, 55 } },
+        .decode = .{ &.{ 1, 9, 10, 11 }, &.{ 2, 4, 5, 6 } },
+        .conditions_arm = 1,
+        .conditions_round = 2,
+        .conditions = .{ .firmware_samples = 40, .firmware_now = proto.firmware_soft_temp_limit },
+    };
+    defer fake.deinit();
+
+    var plan = testPlan(.{ .reps = 3, .warmup = true, .stat = .mean });
+    plan.conditions = .linux;
+    const result = try execute(arena.allocator(), plan, fake.transport(), null);
+
+    try testing.expect(result.arms[0].complete);
+    try testing.expect(!result.arms[1].complete);
+    try testing.expectEqual(@as(?f64, null), result.arms[1].decode_tps);
+    const throttled = result.arms[1].repetitions[2];
+    try testing.expectEqual(Failure.conditions, throttled.failure);
+    try testing.expectEqualStrings("firmware reported soft temperature limit", throttled.reason);
+    // What the engine measured is kept, so the receipt shows the cost.
+    try testing.expectEqual(@as(?f64, 5), throttled.sample.decode_tps);
+
+    var output: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer output.deinit();
+    try writeJson(&output.writer, result);
+    const text = output.written();
+    try testing.expect(std.mem.indexOf(u8, text, "\"conditions\": \"linux\"") != null);
+    try testing.expect(std.mem.indexOf(u8, text, "\"failure\": \"conditions\"") != null);
+    try testing.expect(std.mem.indexOf(u8, text, "\"throttle_now\": \"0x8\"") != null);
+}
+
+test "a voided repetition does not upset the next one's streaming parse" {
+    // The reason is a string in the run's arena; the next repetition's
+    // parse buffer comes from the same arena right after it.
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    var fake: FakeTransport = .{
+        .prefill = .{ &.{ 10, 90, 100, 110 }, &.{ 5, 45, 50, 55 } },
+        .decode = .{ &.{ 1, 9, 10, 11 }, &.{ 2, 4, 5, 6 } },
+        .stream_binary_arm = 0,
+        .conditions_arm = 1,
+        .conditions_round = 1,
+        .conditions = .{ .swap_samples = 20, .swapped_out = true },
+    };
+    defer fake.deinit();
+
+    var plan = testPlan(.{ .n_generate = 2, .reps = 3, .warmup = true, .stat = .mean });
+    var arms = [_]ArmPlan{ plan.arms[0], plan.arms[1] };
+    arms[0].parser = .zzz_binary;
+    plan.arms = &arms;
+    plan.conditions = .linux;
+    const result = try execute(arena.allocator(), plan, fake.transport(), null);
+    try testing.expectEqualStrings("pages swapped out", result.arms[1].repetitions[1].reason);
+    try testing.expect(result.arms[0].complete);
+    try testing.expectEqual(@as(?f64, 10), result.arms[0].decode_tps);
+}
+
+test "an Android device's repetitions are not judged on the same conditions" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    var fake: FakeTransport = .{
+        .prefill = .{ &.{ 10, 90, 100, 110 }, &.{ 5, 45, 50, 55 } },
+        .decode = .{ &.{ 1, 9, 10, 11 }, &.{ 2, 4, 5, 6 } },
+        .conditions_arm = 1,
+        .conditions_round = 2,
+        .conditions = .{ .swap_samples = 40, .swapped_out = true },
+    };
+    defer fake.deinit();
+
+    const result = try execute(arena.allocator(), testPlan(.{ .reps = 3 }), fake.transport(), null);
+    try testing.expect(result.arms[1].complete);
+    try testing.expectEqual(Failure.none, result.arms[1].repetitions[2].failure);
+}
+
+test "each condition that voids a run is named, and a clean run has none" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    try testing.expectEqual(@as(?[]const u8, null), try conditionsReason(a, .{}));
+    // Clean, with the soft limit already hit some time before the run.
+    try testing.expectEqual(@as(?[]const u8, null), try conditionsReason(a, .{
+        .firmware_samples = 10,
+        .firmware_since_boot_before = 0x8,
+        .firmware_since_boot_after = 0x8,
+    }));
+    // Under-voltage came and went between samples: only "since boot"
+    // shows it, and it is named once, not again as "now".
+    try testing.expectEqualStrings("firmware reported between samples under-voltage", (try conditionsReason(a, .{
+        .firmware_samples = 10,
+        .firmware_since_boot_before = 0x8,
+        .firmware_since_boot_after = 0x9,
+    })).?);
+    try testing.expectEqualStrings(
+        "firmware reported ARM frequency capped, soft temperature limit; pages swapped out",
+        (try conditionsReason(a, .{
+            .firmware_samples = 10,
+            .firmware_now = proto.firmware_arm_capped | proto.firmware_soft_temp_limit,
+            .firmware_since_boot_before = 0,
+            .firmware_since_boot_after = 0xa,
+            .swap_samples = 10,
+            .swapped_out = true,
+        })).?,
+    );
+    // Pages coming back in, alone, are recorded and void nothing.
+    try testing.expectEqual(@as(?[]const u8, null), try conditionsReason(a, .{ .swap_samples = 10, .swapped_in = true }));
+    const unknown = (try conditionsReason(a, .{ .firmware_unreadable = true })).?;
+    try testing.expect(std.mem.indexOf(u8, unknown, "video group") != null);
+    try testing.expectEqualStrings(
+        "throttle state unknown: a firmware read failed",
+        (try conditionsReason(a, .{ .firmware_samples = 9, .firmware_read_failed = true })).?,
+    );
 }
 
 test "stat best takes the fastest repetition, mean takes all of them" {
