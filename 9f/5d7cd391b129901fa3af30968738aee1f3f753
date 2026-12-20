@@ -1,0 +1,19 @@
+.github/workflows/ci.yml
+  s_90bdaf01f12875::t_f25770998222a1 67
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.6.15",
+  "base_commit_sha": "9f5d7cd391b129901fa3af30968738aee1f3f753",
+  "prompts": {},
+  "sessions": {
+    "s_90bdaf01f12875": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "08480f8d-efdc-4eaa-a6c5-5bed17544e19",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "Glenn Sonna <3216616+theGlenn@users.noreply.github.com>"
+    }
+  }
+}
