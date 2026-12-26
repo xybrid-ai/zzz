@@ -163,7 +163,10 @@ fn bench(init: std.process.Init) !cli.ExitStatus {
         return .success;
     }
 
-    ssh_transport.setClient(ssh_client.Client.init(init.arena.allocator(), init.io, init.environ_map.get("PATH")));
+    ssh_transport.setClient(ssh_client.Client.init(init.arena.allocator(), init.io, init.environ_map.get("PATH")) catch |err| {
+        std.debug.print("zzzbench: ssh lookup failed: {s}\n", .{@errorName(err)});
+        return .setup;
+    });
 
     if (opts.command == .ssh_check) {
         // Exit 1 is reserved for a failed lifecycle assertion; a check that
