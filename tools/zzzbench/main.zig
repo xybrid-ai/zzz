@@ -514,7 +514,7 @@ fn listDevices(
     defer search_status.clear();
     const candidates = try catalog.scan(gpa, arena, io, discovery_setup.catalogFilter(opts.platform), ssh_hosts, config_hosts);
     // A listing has no group to open: the SSH config hosts ssh reaches by
-    // itself are asked now, all at once; those behind a ProxyCommand stay
+    // itself are asked now, a few at a time; those behind a ProxyCommand stay
     // unchecked, as they do until a launch.
     var checks = try ssh_checks.Checks.init(gpa, arena, io, candidates);
     defer checks.finish(candidates);

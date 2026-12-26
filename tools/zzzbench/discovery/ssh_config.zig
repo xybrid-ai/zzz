@@ -15,6 +15,7 @@ const device = @import("device.zig");
 const ssh_client = @import("../ssh_client.zig");
 const process = @import("../process.zig");
 const ssh_transport = @import("../ssh_transport.zig");
+const workers = @import("workers.zig");
 
 /// One alias, as `ssh -G` resolves it.
 pub const Host = struct {
@@ -378,34 +379,29 @@ fn classMatch(pattern: []const u8, c: u8) ?usize {
     return if (c == '[') 1 else null;
 }
 
-/// `ssh -G` for every host at once: a few milliseconds each, and a `Match
-/// exec` that hangs costs its own row two seconds, not the whole list.
+/// `ssh -G` for every host, several at a time (`workers`): a few
+/// milliseconds each, and a `Match exec` that hangs costs one worker two
+/// seconds, not the whole list.
 fn resolveAll(gpa: std.mem.Allocator, arena: std.mem.Allocator, io: std.Io, list: []Host) Error!void {
     const client = ssh_transport.clientInfo();
     if (client.failure != null) return;
-    var out_of_memory: std.atomic.Value(bool) = .init(false);
-    var group: std.Io.Group = .init;
-    for (list) |*host| group.async(io, resolveInto, .{ gpa, arena, io, client.path, host, &out_of_memory });
-    // Every task has ended by the time this returns, cancelled or not.
-    try group.await(io);
-    if (out_of_memory.load(.acquire)) return error.OutOfMemory;
+    const resolution: Resolution = .{ .gpa = gpa, .arena = arena, .io = io, .ssh_path = client.path, .list = list };
+    try workers.forEach(io, list.len, resolution, Resolution.fill);
 }
 
-/// `resolve` as a group's task, which can report nothing but its
-/// cancellation: `out_of_memory` carries the other failure to `resolveAll`.
-fn resolveInto(
+/// One `resolveAll`, as its workers share it: each writes only the host it
+/// was given.
+const Resolution = struct {
     gpa: std.mem.Allocator,
     arena: std.mem.Allocator,
     io: std.Io,
     ssh_path: []const u8,
-    host: *Host,
-    out_of_memory: *std.atomic.Value(bool),
-) error{Canceled}!void {
-    resolve(gpa, arena, io, ssh_path, host) catch |err| switch (err) {
-        error.OutOfMemory => out_of_memory.store(true, .release),
-        error.Canceled => return error.Canceled,
-    };
-}
+    list: []Host,
+
+    fn fill(self: Resolution, index: usize) workers.Error!void {
+        return resolve(self.gpa, self.arena, self.io, self.ssh_path, &self.list[index]);
+    }
+};
 
 /// Fill in what `ssh -G` says of `host.alias`; nothing when it says nothing.
 fn resolve(gpa: std.mem.Allocator, arena: std.mem.Allocator, io: std.Io, ssh_path: []const u8, host: *Host) Error!void {
@@ -616,6 +612,24 @@ test "resolving an alias that runs out of memory fails; one ssh cannot resolve k
     try resolveAll(gpa, arena, failing_io.spawn(error.AccessDenied), &list);
     try std.testing.expectEqualStrings("example-pi", list[0].alias);
     try std.testing.expectEqualStrings("", list[0].address);
+}
+
+test "aliases are resolved eight at a time and stay in order" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    ssh_transport.setClient(.{ .path = "/usr/bin/ssh", .failure = null });
+    defer ssh_transport.setClient(.{});
+    const names = [_][]const u8{ "pi-0", "pi-1", "pi-2", "pi-3", "pi-4", "pi-5", "pi-6", "pi-7", "pi-8", "pi-9", "pi-10", "pi-11" };
+    var list: [names.len]Host = undefined;
+    for (names, &list) |name, *host| host.* = .{ .alias = name };
+    var crowd: workers.TestCrowd = .{ .io = std.testing.io, .expected = names.len };
+    const io = crowd.launching("printf 'user bench\\nhostname %s.example\\nport 22\\n' \"$1\"");
+    try resolveAll(std.testing.allocator, arena_state.allocator(), io, &list);
+    try std.testing.expectEqual(@as(usize, 8), crowd.most_present);
+    for (names, list) |name, host| {
+        try std.testing.expectEqualStrings(name, host.alias);
+        try std.testing.expectEqualStrings(name, host.hostname[0 .. host.hostname.len - ".example".len]);
+    }
 }
 
 test "a cancelled read is not a missing config" {

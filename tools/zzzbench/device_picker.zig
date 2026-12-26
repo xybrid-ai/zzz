@@ -331,7 +331,7 @@ pub const Picker = struct {
         return null;
     }
 
-    /// Opening the group asks its hosts what they are, all at once.
+    /// Opening the group asks its hosts what they are, a few at a time.
     fn expand(self: *Picker) void {
         self.expanded = true;
         self.layout();

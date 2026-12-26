@@ -4,8 +4,8 @@
 //! Listing a host costs one SSH round trip — does it answer, and what is
 //! it (device-tree model and SoC, else its hostname). Nothing is uploaded
 //! or started; that is `bootstrap_ssh`, run only for the hosts the user
-//! selects. Hosts are queried concurrently, so a host that is down costs
-//! the scan its timeout once, not once per host.
+//! selects. Hosts are queried several at a time (`workers`), so a host that
+//! is down holds up one of them for its timeout, not the whole scan.
 
 const std = @import("std");
 const tui = @import("tuiz");
@@ -16,6 +16,7 @@ const ssh_config = @import("ssh_config.zig");
 const ssh_store = @import("../ssh_store.zig");
 const ssh_transport = @import("../ssh_transport.zig");
 const ssh_client = @import("../ssh_client.zig");
+const workers = @import("workers.zig");
 
 /// Long enough for a first connection over Wi-Fi with mDNS resolution;
 /// a host still silent after it is reported unreachable.
@@ -95,6 +96,8 @@ fn seen(hosts: []const []const u8, host: []const u8) bool {
     return false;
 }
 
+/// `gpa` and `arena` are used from several threads at once; the rows and
+/// their text are left to `arena`.
 pub fn scan(
     gpa: std.mem.Allocator,
     arena: std.mem.Allocator,
@@ -114,31 +117,23 @@ pub fn scan(
         .transport_state = "unreachable",
         .selectable = false,
     };
-    var out_of_memory: std.atomic.Value(bool) = .init(false);
-    var group: std.Io.Group = .init;
-    for (hosts, rows) |host, *row| group.async(io, describe, .{ gpa, arena, io, host, row, &out_of_memory });
-    // Every task has ended by the time this returns, cancelled or not.
-    try group.await(io);
-    if (out_of_memory.load(.acquire)) return error.OutOfMemory;
+    const listing: Listing = .{ .gpa = gpa, .arena = arena, .io = io, .hosts = hosts, .rows = rows };
+    try workers.forEach(io, hosts.len, listing, Listing.describe);
     return rows;
 }
 
-/// One host's row. A group's task can report nothing but its cancellation,
-/// so `out_of_memory` carries the other failure to `scan`.
-fn describe(
+/// One `scan`, as its workers share it: each writes only the row it was given.
+const Listing = struct {
     gpa: std.mem.Allocator,
     arena: std.mem.Allocator,
     io: std.Io,
-    host: []const u8,
-    row: *device.Candidate,
-    out_of_memory: *std.atomic.Value(bool),
-) error{Canceled}!void {
-    const found = check(gpa, arena, io, host, .{}) catch |err| switch (err) {
-        error.OutOfMemory => return out_of_memory.store(true, .release),
-        error.Canceled => return error.Canceled,
-    };
-    apply(row, found, .model);
-}
+    hosts: []const []const u8,
+    rows: []device.Candidate,
+
+    fn describe(self: Listing, index: usize) workers.Error!void {
+        apply(&self.rows[index], try check(self.gpa, self.arena, self.io, self.hosts[index], .{}), .model);
+    }
+};
 
 /// What one identity query found out about a host.
 pub const Check = struct {
@@ -444,6 +439,24 @@ test "running out of memory is not an unreachable host" {
     try std.testing.expectError(error.Canceled, check(gpa, arena, failing_io.spawn(error.Canceled), "example-pi", .{}));
     const rows = try scan(gpa, arena, failing_io.spawn(error.AccessDenied), &.{"example-pi"});
     try std.testing.expectEqualStrings("ssh-error", rows[0].transport_state);
+}
+
+test "a listing asks eight hosts at a time and keeps their order" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    ssh_transport.setClient(.{ .path = "/usr/bin/ssh", .failure = null });
+    defer ssh_transport.setClient(.{});
+    const hosts = [_][]const u8{ "pi-0", "pi-1", "pi-2", "pi-3", "pi-4", "pi-5", "pi-6", "pi-7", "pi-8", "pi-9", "pi-10", "pi-11" };
+    var crowd: workers.TestCrowd = .{ .io = std.testing.io, .expected = hosts.len };
+    const io = crowd.launching("printf '" ++ marker ++ "\\n\\n\\naarch64\\nboard-%s\\nLinux\\n' \"$1\"");
+    const rows = try scan(std.testing.allocator, arena_state.allocator(), io, &hosts);
+    try std.testing.expectEqual(@as(usize, 8), crowd.most_present);
+    // The last hosts asked answered first.
+    for (hosts, rows) |host, row| {
+        try std.testing.expectEqualStrings("ready", row.transport_state);
+        try std.testing.expectEqualStrings(host, hostOf(row.id));
+        try std.testing.expectEqualStrings(host, row.name["board-".len..]);
+    }
 }
 
 fn readConfiguredHosts(gpa: std.mem.Allocator, config_home: []const u8) !void {

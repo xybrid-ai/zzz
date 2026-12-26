@@ -35,6 +35,7 @@ test {
     _ = @import("ssh_login.zig");
     _ = @import("discovery/ssh_config.zig");
     _ = @import("discovery/ssh_checks.zig");
+    _ = @import("discovery/workers.zig");
     _ = @import("ssh_client.zig");
     _ = @import("ssh_check.zig");
     _ = @import("ssh_check_report.zig");

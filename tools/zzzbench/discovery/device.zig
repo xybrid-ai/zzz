@@ -78,9 +78,10 @@ pub const Candidate = struct {
     /// address, why the host cannot be used.
     detail: []const u8 = "",
 
-    /// Not asked anything yet, or being asked now.
+    /// Not asked anything yet, waiting to be, or being asked now.
     pub fn unchecked(self: Candidate) bool {
         return std.mem.eql(u8, self.transport_state, state_unchecked) or
+            std.mem.eql(u8, self.transport_state, state_queued) or
             std.mem.eql(u8, self.transport_state, state_checking);
     }
 
@@ -92,5 +93,7 @@ pub const Candidate = struct {
 
 /// An SSH config host nobody has asked anything yet.
 pub const state_unchecked = "unchecked";
+/// An SSH config host that will be asked once those before it have answered.
+pub const state_queued = "queued";
 /// An SSH config host being asked what it is.
 pub const state_checking = "checking…";
