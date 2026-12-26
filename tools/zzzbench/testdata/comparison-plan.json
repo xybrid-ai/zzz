@@ -1,0 +1,123 @@
+{
+  "run_id": 42,
+  "device": "test-device",
+  "model_path": "/tmp/test_model.gguf",
+  "model_sha256": "deadbeef",
+  "policy": {
+    "reps": 2,
+    "warmup": true,
+    "stat": "mean",
+    "threads": 4,
+    "n_prompt": 128,
+    "n_generate": 32,
+    "timeout_ms": 300000
+  },
+  "conditions": "linux",
+  "manifest_sources": [
+    "builtin:zzz.toml",
+    "builtin:llamacpp.toml",
+    "/etc/engines/other.toml"
+  ],
+  "baseline": "zzz",
+  "order": [
+    {
+      "round": 0,
+      "engine": "zzz",
+      "measured": false
+    },
+    {
+      "round": 0,
+      "engine": "llamacpp",
+      "measured": false
+    },
+    {
+      "round": 0,
+      "engine": "other",
+      "measured": false
+    },
+    {
+      "round": 1,
+      "engine": "zzz",
+      "measured": true
+    },
+    {
+      "round": 1,
+      "engine": "llamacpp",
+      "measured": true
+    },
+    {
+      "round": 1,
+      "engine": "other",
+      "measured": true
+    },
+    {
+      "round": 2,
+      "engine": "llamacpp",
+      "measured": true
+    },
+    {
+      "round": 2,
+      "engine": "other",
+      "measured": true
+    },
+    {
+      "round": 2,
+      "engine": "zzz",
+      "measured": true
+    }
+  ],
+  "engines": [
+    {
+      "id": "zzz",
+      "label": "zzz",
+      "parser": "zzz-binary",
+      "fidelity": "streaming",
+      "argv": [
+        "/bench/zzz",
+        "bench-run",
+        "/tmp/test_model.gguf"
+      ],
+      "environment": [],
+      "metrics": {
+        "prefill": null,
+        "decode": null
+      },
+      "binary_sha256": "cafe"
+    },
+    {
+      "id": "llamacpp",
+      "label": "llama.cpp",
+      "parser": "llama-bench-json",
+      "fidelity": "summary",
+      "argv": [
+        "/bench/llama-bench",
+        "-m",
+        "/tmp/test_model.gguf"
+      ],
+      "environment": [
+        "LD_LIBRARY_PATH=/bench/lib",
+        "HF_TOKEN=<redacted>"
+      ],
+      "metrics": {
+        "prefill": null,
+        "decode": null
+      },
+      "binary_sha256": ""
+    },
+    {
+      "id": "other",
+      "label": "Other | engine",
+      "parser": "json-object",
+      "fidelity": "summary",
+      "argv": [
+        "/bench/other"
+      ],
+      "environment": [],
+      "metrics": {
+        "prefill": "p",
+        "decode": "d"
+      },
+      "binary_sha256": ""
+    }
+  ]
+}

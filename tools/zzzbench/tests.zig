@@ -7,8 +7,16 @@
 test {
     _ = @import("ssh_check_test.zig");
     _ = @import("bundle.zig");
-    _ = @import("measurement_stats.zig");
-    _ = @import("comparison_report.zig");
+    _ = @import("comparison/aggregate.zig");
+    _ = @import("comparison/json.zig");
+    _ = @import("comparison/live.zig");
+    _ = @import("comparison/markdown.zig");
+    _ = @import("comparison/plan.zig");
+    _ = @import("comparison/prepare.zig");
+    _ = @import("comparison/receipt.zig");
+    _ = @import("comparison/result.zig");
+    _ = @import("comparison/run.zig");
+    _ = @import("comparison/table.zig");
     _ = @import("config_file.zig");
     _ = @import("main.zig");
     _ = @import("device_comparison.zig");
@@ -18,9 +26,7 @@ test {
     _ = @import("engine_manifest.zig");
     _ = @import("engine_registry.zig");
     _ = @import("output.zig");
-    _ = @import("comparison.zig");
     _ = @import("compare_command.zig");
-    _ = @import("comparison_receipt.zig");
     _ = @import("engine_parser.zig");
     _ = @import("exec_client.zig");
     _ = @import("failing_allocator.zig");

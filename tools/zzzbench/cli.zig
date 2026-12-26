@@ -7,7 +7,7 @@
 
 const std = @import("std");
 
-const comparison = @import("comparison.zig");
+const comparison = @import("comparison/plan.zig");
 const engine_mod = @import("engine.zig");
 const run_policy = @import("run_policy.zig");
 const logos = @import("ui/logos.zig");

@@ -54,7 +54,12 @@ local dashboard has a direct engine runner; these are distinct execution paths.
 | Location | Responsibility |
 |---|---|
 | `tools/zzzbench/main.zig`, `cli.zig` | Application setup, command parsing, event loop |
-| `tools/zzzbench/comparison.zig` | Comparison plans, ordering, repetitions, statistics, events |
+| `tools/zzzbench/compare_command.zig` | `zzzbench compare` and `--vs`: one comparison, run and printed |
+| `tools/zzzbench/comparison/plan.zig`, `run.zig`, `aggregate.zig` | Policy and ordering, repetitions and their events, rates and ratios |
+| `tools/zzzbench/comparison/result.zig` | The measured result, the only one every output reads |
+| `tools/zzzbench/comparison/json.zig`, `table.zig`, `markdown.zig` | `plan.json` and `result.json`, the terminal table, `SUMMARY.md` |
+| `tools/zzzbench/comparison/receipt.zig` | Saved run evidence, and what is said when part of it cannot be saved |
+| `tools/zzzbench/comparison/prepare.zig`, `probe_transport.zig`, `live.zig` | From command line to plan, repetitions on a probe, state shared with the screen |
 | `tools/zzzbench/engine_manifest.zig`, `engine_registry.zig` | Manifest validation, discovery, overrides |
 | `tools/zzzbench/engine_command.zig`, `engine_parser.zig` | Direct argument construction and output interpretation |
 | `tools/zzzbench/exec_client.zig`, `wire.zig` | Probe requests, responses, cancellation, connection handling |
@@ -62,7 +67,6 @@ local dashboard has a direct engine runner; these are distinct execution paths.
 | `tools/zzzbench/discovery/`, `bundle.zig`, `model_sync.zig` | Device discovery, supplied-binary setup, model transfer |
 | `tools/zzzbench/ssh_*.zig`, `remote_digest.zig` | SSH transport, logins, staging, lifecycle checks, on-device digests |
 | `tools/zzzbench/model_catalog.zig`, `shared/gguf_metadata.zig` | Model-file discovery and metadata-only inspection |
-| `tools/zzzbench/comparison_receipt.zig`, `comparison_report.zig` | Saved run evidence and reports |
 | `tools/zzzbench/ui/` | Terminal screens and application presentation |
 | `shared/proto.zig`, `engine_contract.zig` | Probe wire format and zzz executable identity contract |
 | `shared/net_compat.zig`, `time_compat.zig` | Platform utilities |

@@ -9,6 +9,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const net = @import("net_compat");
+const tui = @import("tuiz");
 
 /// Write every byte to stdout, tolerating short writes.
 pub fn write(bytes: []const u8) !void {
@@ -34,6 +35,16 @@ pub fn diagLine(comptime fmt: []const u8, args: anytype) !void {
     var buf: [1024]u8 = undefined;
     const s = try std.fmt.bufPrint(&buf, fmt, args);
     try writeFd(std.posix.STDERR_FILENO, s);
+}
+
+/// Text this program did not write, for `{f}` in a line for the terminal:
+/// bytes the terminal would act on come out as `?`. Borrows `text`.
+pub fn safe(text: []const u8) std.fmt.Alt([]const u8, writeSafe) {
+    return .{ .data = text };
+}
+
+fn writeSafe(text: []const u8, writer: *std.Io.Writer) std.Io.Writer.Error!void {
+    try tui.sanitize.write(writer, text);
 }
 
 fn writeFd(fd: std.posix.fd_t, bytes: []const u8) !void {

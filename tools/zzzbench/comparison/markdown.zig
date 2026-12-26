@@ -1,11 +1,14 @@
-//! Readable report from the same result used by JSON and the terminal.
-//! Formats recorded measurements without starting processes or accessing the network.
+//! `SUMMARY.md`: a readable report from the same result used by JSON and the
+//! terminal. Formats recorded measurements without starting processes or
+//! accessing the network.
+
 const std = @import("std");
-const comparison = @import("comparison.zig");
 const bars = @import("recap_bars");
 const proto = @import("proto");
 
-pub fn write(out: *std.Io.Writer, result: comparison.Result) !void {
+const result_mod = @import("result.zig");
+
+pub fn write(out: *std.Io.Writer, result: result_mod.Result) std.Io.Writer.Error!void {
     try out.writeAll("# Benchmark report\n\nDevice: ");
     try markdown(out, result.device);
     try out.writeAll("\n\nModel: ");
@@ -28,8 +31,7 @@ pub fn write(out: *std.Io.Writer, result: comparison.Result) !void {
     var complete: usize = 0;
     for (result.arms) |arm| {
         if (arm.complete) complete += 1;
-        try metricRow(out, arm.label, "Prompt processing", arm.prefill_tps, arm.prefill_ratio, arm.prefill_ratio_reason, arm.prefill_stats);
-        try metricRow(out, arm.label, "Generation", arm.decode_tps, arm.decode_ratio, arm.decode_ratio_reason, arm.decode_stats);
+        for (result_mod.phases) |phase| try metricRow(out, arm.label, phase, arm.metrics.get(phase));
     }
     try out.writeAll("\nSpread = (maximum − minimum) / mean × 100, over measured repetitions only. " ++
         "It describes observed variation, not a confidence interval or proof of a speed difference. " ++
@@ -38,15 +40,14 @@ pub fn write(out: *std.Io.Writer, result: comparison.Result) !void {
     try diagnostics(out, result);
     try out.print("## Recap\n\n{d}/{d} engines completed every measured repetition. ", .{ complete, result.arms.len });
     try out.writeAll("Review variability and matching workloads before interpreting ratios.\n\n");
-    try chart(out, result, true);
-    try chart(out, result, false);
+    for (result_mod.phases) |phase| try chart(out, result, phase);
     try out.writeAll("Next: repeat inconclusive measurements under comparable device conditions. " ++
         "This report is a run receipt; it does not certify a publication benchmark.\n");
 }
 
 /// Which device conditions voided repetitions, and what could not be
 /// judged. Silent for devices that are not judged.
-fn conditions(out: *std.Io.Writer, result: comparison.Result) !void {
+fn conditions(out: *std.Io.Writer, result: result_mod.Result) !void {
     if (result.conditions != .linux) return;
     var firmware = false;
     var swap = false;
@@ -64,7 +65,7 @@ fn conditions(out: *std.Io.Writer, result: comparison.Result) !void {
     try out.writeAll("\n\n");
 }
 
-fn diagnostics(out: *std.Io.Writer, result: comparison.Result) !void {
+fn diagnostics(out: *std.Io.Writer, result: result_mod.Result) !void {
     try out.writeAll("## Process and device conditions\n\n" ++
         "CPU time and memory faults cover the whole child process, including model loading and warm-up. " ++
         "CPU time sums all threads and can exceed elapsed wall time. These are not timings of an individual model phase. " ++
@@ -96,7 +97,7 @@ fn diagnostics(out: *std.Io.Writer, result: comparison.Result) !void {
     try frequencyRows(out, result);
 }
 
-fn frequencyRows(out: *std.Io.Writer, result: comparison.Result) !void {
+fn frequencyRows(out: *std.Io.Writer, result: result_mod.Result) !void {
     try out.writeAll("\nFrequency residency (time-weighted clock per policy; raw counter deltas in result.json):\n\n");
     for (result.arms) |arm| {
         for (arm.repetitions) |rep| {
@@ -130,25 +131,33 @@ fn frequencyRows(out: *std.Io.Writer, result: comparison.Result) !void {
     try out.writeByte('\n');
 }
 
-fn metricRow(out: *std.Io.Writer, label: []const u8, metric: []const u8, rate: ?f64, ratio: ?f64, reason: ?[]const u8, stats: ?comparison.measurement_stats.Summary) !void {
+/// A phase by the name readers of benchmark reports know it by.
+fn title(phase: result_mod.Phase) []const u8 {
+    return switch (phase) {
+        .prefill => "Prompt processing",
+        .decode => "Generation",
+    };
+}
+
+fn metricRow(out: *std.Io.Writer, label: []const u8, phase: result_mod.Phase, metric: result_mod.Metric) !void {
     try out.writeAll("| ");
     try markdown(out, label);
-    try out.print(" | {s} | ", .{metric});
-    if (rate) |value| try out.print("{d:.2}", .{value}) else try out.writeAll("—");
+    try out.print(" | {s} | ", .{title(phase)});
+    if (metric.tps) |value| try out.print("{d:.2}", .{value}) else try out.writeAll("—");
     try out.writeAll(" | ");
-    if (ratio) |value| {
+    if (metric.ratio) |value| {
         try out.print("{d:.3}×", .{value});
-    } else if (reason) |why| {
+    } else if (metric.ratio_reason) |why| {
         try markdown(out, why);
     } else try out.writeAll("—");
-    if (stats) |s| {
+    if (metric.stats) |s| {
         try out.print(" | {d} | {d:.2}–{d:.2} | ", .{ s.count, s.min, s.max });
         if (s.spread_pct) |spread| try out.print("{d:.2}%", .{spread}) else try out.writeAll("unknown");
         try out.writeAll(" |\n");
     } else try out.writeAll(" | — | — | unavailable |\n");
 }
 
-fn failures(out: *std.Io.Writer, result: comparison.Result) !void {
+fn failures(out: *std.Io.Writer, result: result_mod.Result) !void {
     for (result.arms) |arm| {
         for (arm.repetitions) |rep| {
             if (rep.failure == .none) continue;
@@ -164,16 +173,15 @@ fn failures(out: *std.Io.Writer, result: comparison.Result) !void {
     try out.writeByte('\n');
 }
 
-fn chart(out: *std.Io.Writer, result: comparison.Result, prompt: bool) !void {
+fn chart(out: *std.Io.Writer, result: result_mod.Result, phase: result_mod.Phase) !void {
     var maximum: f64 = 0;
     for (result.arms) |arm| {
-        const rate = if (prompt) arm.prefill_tps else arm.decode_tps;
-        if (rate) |value| maximum = @max(maximum, value);
+        if (arm.metrics.get(phase).tps) |rate| maximum = @max(maximum, rate);
     }
     if (maximum <= 0) return;
-    try out.print("{s} (raw tokens/s, see ratio column for comparability):\n\n```text\n", .{if (prompt) "Prompt processing" else "Generation"});
+    try out.print("{s} (raw tokens/s, see ratio column for comparability):\n\n```text\n", .{title(phase)});
     for (result.arms) |arm| {
-        const rate = (if (prompt) arm.prefill_tps else arm.decode_tps) orelse continue;
+        const rate = arm.metrics.get(phase).tps orelse continue;
         // Manifest IDs are restricted ASCII; labels can contain Markdown fences.
         try out.print("{s: <20} ", .{arm.id});
         try bars.renderBar(out, rate / maximum, 22);
@@ -197,14 +205,14 @@ fn markdown(out: *std.Io.Writer, text: []const u8) !void {
 }
 
 test "a Linux run's report says what voids a repetition and what it could not judge" {
-    var reps = [_]comparison.Repetition{.{
+    var reps = [_]result_mod.Repetition{.{
         .round = 1,
         .measured = true,
         .failure = .conditions,
         .reason = "pages swapped out",
         .telemetry = .{ .swap_samples = 4, .swapped_out = true },
     }};
-    var arms = [_]comparison.ArmResult{.{ .id = "zzz", .label = "zzz", .fidelity = .summary, .repetitions = &reps }};
+    var arms = [_]result_mod.ArmResult{.{ .id = "zzz", .label = "zzz", .fidelity = .summary, .repetitions = &reps }};
     var out = std.Io.Writer.Allocating.init(std.testing.allocator);
     defer out.deinit();
     try write(&out.writer, .{ .run_id = 1, .device = "pi", .model_path = "m", .model_sha256 = "", .policy = .{}, .conditions = .linux, .arms = &arms });
@@ -218,7 +226,7 @@ test "a Linux run's report says what voids a repetition and what it could not ju
 }
 
 test "report escapes metadata and preserves failed results without invented rates" {
-    var arms = [_]comparison.ArmResult{.{ .id = "zzz", .label = "bad|<script>\n```", .fidelity = .summary, .repetitions = &.{} }};
+    var arms = [_]result_mod.ArmResult{.{ .id = "zzz", .label = "bad|<script>\n```", .fidelity = .summary, .repetitions = &.{} }};
     var out = std.Io.Writer.Allocating.init(std.testing.allocator);
     defer out.deinit();
     try write(&out.writer, .{ .run_id = 1, .device = "phone", .model_path = "model", .model_sha256 = "", .policy = .{}, .arms = &arms });
@@ -226,4 +234,12 @@ test "report escapes metadata and preserves failed results without invented rate
     try std.testing.expect(std.mem.indexOf(u8, out.written(), "0/1 engines completed") != null);
     try std.testing.expect(std.mem.indexOf(u8, out.written(), "unavailable") != null);
     try std.testing.expect(std.mem.indexOf(u8, out.written(), "```text") == null);
+}
+
+test "a report is byte for byte what it has been" {
+    const fixture = @import("fixture.zig");
+    var out: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer out.deinit();
+    try write(&out.writer, fixture.result);
+    try std.testing.expectEqualStrings(@embedFile("../testdata/comparison-summary.md"), out.written());
 }

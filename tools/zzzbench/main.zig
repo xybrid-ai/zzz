@@ -34,7 +34,6 @@ const tui = @import("tuiz");
 
 const cli = @import("cli.zig");
 const compare_command = @import("compare_command.zig");
-const comparison = @import("comparison.zig");
 const device_picker = @import("device_picker.zig");
 const engine_mod = @import("engine.zig");
 const bundle = @import("bundle.zig");

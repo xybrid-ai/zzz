@@ -19,7 +19,9 @@
 const std = @import("std");
 const tui = @import("tuiz");
 
-const comparison = @import("../comparison.zig");
+const plan_mod = @import("../comparison/plan.zig");
+const result_mod = @import("../comparison/result.zig");
+const table = @import("../comparison/table.zig");
 const theme = @import("theme.zig");
 const title_bar = @import("title_bar.zig");
 const tty = @import("../tty.zig");
@@ -55,8 +57,8 @@ pub const Cell = enum {
     }
 };
 
-pub const max_arms: usize = comparison.arms_max;
-pub const max_cells: usize = comparison.reps_max + 1;
+pub const max_arms: usize = plan_mod.arms_max;
+pub const max_cells: usize = plan_mod.reps_max + 1;
 
 pub const Arm = struct {
     id: []const u8 = "",
@@ -65,12 +67,7 @@ pub const Arm = struct {
     cells: [max_cells]Cell = @splat(.pending),
     cell_count: usize = 0,
     /// Aggregates, once the run is over and the arm earned them.
-    prefill_tps: ?f64 = null,
-    decode_tps: ?f64 = null,
-    prefill_ratio: ?f64 = null,
-    decode_ratio: ?f64 = null,
-    prefill_stats: ?comparison.measurement_stats.Summary = null,
-    decode_stats: ?comparison.measurement_stats.Summary = null,
+    metrics: result_mod.Metrics = .initFill(.{}),
     failures: usize = 0,
 };
 
@@ -102,7 +99,11 @@ pub const View = struct {
     /// repetition in flight rather than mid-measurement.
     stopping: bool = false,
     done: bool = false,
+    /// The receipt's path, empty if there is none.
     receipt: []const u8 = "",
+    /// Some or all of the receipt could not be saved. Which part and why is
+    /// said on stderr, once this screen is gone.
+    receipt_incomplete: bool = false,
 };
 
 pub fn render(v: View) !void {
@@ -165,13 +166,14 @@ fn detailsFit(v: View, port: tui.Viewport) bool {
     // Seven header rows, a separator and the final key row. Receipt and
     // live progress rows must fit before spending any rows on detail.
     var rows: usize = 9 + v.arm_count;
-    if (v.done and v.receipt.len > 0) rows += 1;
+    if (v.done and (v.receipt.len > 0 or v.receipt_incomplete)) rows += 1;
     if (v.live) |live| {
         if (!v.done and live.arm < v.arm_count) rows += 1;
     }
     for (v.arms[0..v.arm_count]) |arm| {
-        if (arm.prefill_stats != null) rows += 1;
-        if (arm.decode_stats != null) rows += 1;
+        for (arm.metrics.values) |metric| {
+            if (metric.stats != null) rows += 1;
+        }
     }
     return rows <= port.rowsOr(24);
 }
@@ -195,14 +197,12 @@ fn armRow(canvas: *tui.Canvas, v: View, arm: Arm, index: usize, details_fit: boo
     if (v.done and !details_fit) {
         // Finished round glyphs give way to spread percentages on short
         // terminals; every engine still gets both metrics in one row.
-        try writeSpreadPercent(&lw, arm.prefill_stats);
-        try writeSpreadPercent(&lw, arm.decode_stats);
+        for (result_mod.phases) |phase| try writeSpreadPercent(&lw, arm.metrics.get(phase).stats);
     } else {
         try writeRounds(&lw, arm);
     }
 
-    try writeMetric(&lw, arm.prefill_tps, arm.prefill_ratio, is_baseline);
-    try writeMetric(&lw, arm.decode_tps, arm.decode_ratio, is_baseline);
+    for (result_mod.phases) |phase| try writeMetric(&lw, arm.metrics.get(phase), is_baseline);
     if (arm.failures > 0) {
         try lw.print("{s}{d} failed{s}", .{ theme.red, arm.failures, theme.reset });
     }
@@ -214,8 +214,9 @@ fn armRow(canvas: *tui.Canvas, v: View, arm: Arm, index: usize, details_fit: boo
         if (live.arm == index and !v.done) try liveRow(canvas, live);
     }
     if (details_fit) {
-        if (arm.prefill_stats) |stats| try spreadRow(canvas, "prefill", stats, content_w);
-        if (arm.decode_stats) |stats| try spreadRow(canvas, "decode", stats, content_w);
+        for (result_mod.phases) |phase| {
+            if (arm.metrics.get(phase).stats) |stats| try spreadRow(canvas, phase, stats, content_w);
+        }
     }
 }
 
@@ -227,7 +228,7 @@ fn writeRounds(out: *std.Io.Writer, arm: Arm) !void {
     while (pad < 14) : (pad += 1) try out.writeByte(' ');
 }
 
-fn writeSpreadPercent(out: *std.Io.Writer, stats: ?comparison.measurement_stats.Summary) !void {
+fn writeSpreadPercent(out: *std.Io.Writer, stats: ?result_mod.Stats) !void {
     if (stats) |s| {
         if (s.spread_pct) |spread| {
             try out.print("{d: >5.1}% ", .{spread});
@@ -235,10 +236,10 @@ fn writeSpreadPercent(out: *std.Io.Writer, stats: ?comparison.measurement_stats.
     } else try out.writeAll("     — ");
 }
 
-fn spreadRow(canvas: *tui.Canvas, metric: []const u8, stats: comparison.measurement_stats.Summary, content_w: usize) !void {
+fn spreadRow(canvas: *tui.Canvas, phase: result_mod.Phase, stats: result_mod.Stats, content_w: usize) !void {
     var lw: std.Io.Writer = .fixed(&canvas.scratch);
     try lw.writeAll(theme.margin_pad);
-    try comparison.writeSpread(&lw, metric, stats);
+    try table.writeSpread(&lw, phase, stats);
     const line = std.mem.trimEnd(u8, lw.buffered(), "\n");
     try canvas.row(tui.cell.truncate(line, theme.margin + content_w));
 }
@@ -267,11 +268,11 @@ fn liveRow(canvas: *tui.Canvas, live: Live) !void {
     try canvas.row(lw.buffered());
 }
 
-fn writeMetric(lw: *std.Io.Writer, value: ?f64, ratio: ?f64, is_baseline: bool) !void {
-    if (value) |number| {
+fn writeMetric(lw: *std.Io.Writer, metric: result_mod.Metric, is_baseline: bool) !void {
+    if (metric.tps) |number| {
         try lw.print("{s}{d: >7.2}{s}", .{ theme.text, number, theme.reset });
         if (!is_baseline) {
-            if (ratio) |r| {
+            if (metric.ratio) |r| {
                 try lw.print(" {s}{d:.2}x{s}  ", .{ theme.sub, r, theme.reset });
             } else {
                 try lw.writeAll("        ");
@@ -299,7 +300,11 @@ fn footerRunning(canvas: *tui.Canvas, v: View) !void {
 }
 
 fn footerDone(canvas: *tui.Canvas, v: View, compact_spread: bool) !void {
-    if (v.receipt.len > 0) try metaRow(canvas, "receipt", v.receipt);
+    if (v.receipt_incomplete) {
+        try notedRow(canvas, "receipt", if (v.receipt.len > 0) "incomplete, at " else "not saved", v.receipt);
+    } else if (v.receipt.len > 0) {
+        try metaRow(canvas, "receipt", v.receipt);
+    }
     var lw: std.Io.Writer = .fixed(&canvas.scratch);
     try lw.print("{s}{s}", .{ theme.margin_pad, theme.faint });
     try writeKey(&lw, "any key", "exit");
@@ -315,12 +320,18 @@ fn footerDone(canvas: *tui.Canvas, v: View, compact_spread: bool) !void {
 /// malice it breaks the layout, because an escape measures as zero
 /// cells. See `tui/sanitize.zig`.
 fn metaRow(canvas: *tui.Canvas, key: []const u8, value: []const u8) !void {
+    try notedRow(canvas, key, "", value);
+}
+
+/// `metaRow` with `note`, which is ours, ahead of the value.
+fn notedRow(canvas: *tui.Canvas, key: []const u8, note: []const u8, value: []const u8) !void {
     var lw: std.Io.Writer = .fixed(&canvas.scratch);
-    try lw.print("{s}{s}{s: <9}{s}", .{
+    try lw.print("{s}{s}{s: <9}{s}{s}", .{
         theme.margin_pad,
         theme.label,
         key,
         theme.sub,
+        note,
     });
     try tui.sanitize.write(&lw, value);
     try lw.writeAll(theme.reset);
@@ -415,14 +426,14 @@ test "the finished screen carries the ratios and the receipt path" {
     var v = testView();
     v.done = true;
     v.receipt = "zzzbench-runs/20260828-120631-abc";
-    v.arms[0].prefill_tps = 347.52;
-    v.arms[0].decode_tps = 87.08;
-    v.arms[0].prefill_ratio = 1;
-    v.arms[0].decode_ratio = 1;
-    v.arms[1].prefill_tps = 515.36;
-    v.arms[1].decode_tps = 98.99;
-    v.arms[1].prefill_ratio = 1.4829;
-    v.arms[1].decode_ratio = 1.1368;
+    v.arms[0].metrics.getPtr(.prefill).tps = 347.52;
+    v.arms[0].metrics.getPtr(.decode).tps = 87.08;
+    v.arms[0].metrics.getPtr(.prefill).ratio = 1;
+    v.arms[0].metrics.getPtr(.decode).ratio = 1;
+    v.arms[1].metrics.getPtr(.prefill).tps = 515.36;
+    v.arms[1].metrics.getPtr(.decode).tps = 98.99;
+    v.arms[1].metrics.getPtr(.prefill).ratio = 1.4829;
+    v.arms[1].metrics.getPtr(.decode).ratio = 1.1368;
 
     var buf: [16 * 1024]u8 = undefined;
     const frame = try drawToBuf(v, &buf);
@@ -438,10 +449,10 @@ test "the finished screen carries the ratios and the receipt path" {
 test "an arm that published nothing renders a dash, not a zero" {
     var v = testView();
     v.done = true;
-    v.arms[0].prefill_tps = 300;
-    v.arms[0].decode_tps = 80;
-    v.arms[1].decode_tps = null;
-    v.arms[1].prefill_tps = null;
+    v.arms[0].metrics.getPtr(.prefill).tps = 300;
+    v.arms[0].metrics.getPtr(.decode).tps = 80;
+    v.arms[1].metrics.getPtr(.decode).tps = null;
+    v.arms[1].metrics.getPtr(.prefill).tps = null;
     v.arms[1].failures = 2;
 
     var buf: [16 * 1024]u8 = undefined;
@@ -491,12 +502,10 @@ test "completed comparisons keep all engines and the footer within the viewport"
         arm.* = .{
             .label = label,
             .cell_count = 4,
-            .prefill_tps = 100,
-            .decode_tps = 50,
-            .prefill_ratio = 1,
-            .decode_ratio = 1,
-            .prefill_stats = comparison.measurement_stats.summarize(&.{ 90, 110 }),
-            .decode_stats = comparison.measurement_stats.summarize(&.{ 40, 60 }),
+            .metrics = .init(.{
+                .prefill = .{ .tps = 100, .ratio = 1, .stats = .{ .count = 2, .min = 90, .max = 110, .mean = 100, .spread_pct = 20 } },
+                .decode = .{ .tps = 50, .ratio = 1, .stats = .{ .count = 2, .min = 40, .max = 60, .mean = 50, .spread_pct = 40 } },
+            }),
         };
     }
     for ([_]usize{ 2, 6, 8 }) |count| {
@@ -535,10 +544,10 @@ test "compact comparisons keep unknown and missing spreads distinct" {
     v.done = true;
     v.arm_count = max_arms;
     for (&v.arms) |*arm| {
-        arm.prefill_stats = comparison.measurement_stats.summarize(&.{100});
-        arm.decode_stats = comparison.measurement_stats.summarize(&.{ 40, 60 });
+        arm.metrics.getPtr(.prefill).stats = .{ .count = 1, .min = 100, .max = 100, .mean = 100, .spread_pct = null };
+        arm.metrics.getPtr(.decode).stats = .{ .count = 2, .min = 40, .max = 60, .mean = 50, .spread_pct = 40 };
     }
-    v.arms[0].decode_stats = null;
+    v.arms[0].metrics.getPtr(.decode).stats = null;
     var buf: [frame_buf_size]u8 = undefined;
     var out: std.Io.Writer = .fixed(&buf);
     try draw(v, .{ .cols = 86, .rows = 24, .content_w = 81 }, &out);

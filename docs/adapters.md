@@ -176,6 +176,6 @@ semantics from a field called tokens-per-second.
 
 When adding a parser, place synthetic output under `tools/zzzbench/testdata/` and test
 incremental input, invalid output, and nonzero exits in `engine_parser.zig`. Use the
-fake transport in `comparison.zig` to check integration without a real engine.
+fake transport in `comparison/run.zig` to check integration without a real engine.
 Run the [contributor checks](../CONTRIBUTING.md#testing). New runtime formats
 may need an external wrapper that emits a supported schema, or a compiled parser.
