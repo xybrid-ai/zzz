@@ -1,0 +1,107 @@
+//! A stand-in for a program the bench finds on `PATH`: a shell script in a
+//! directory of its own, for tests of what the bench makes of a tool or
+//! device that hangs, floods or fails, and of what is left behind afterwards.
+
+const std = @import("std");
+
+const process = @import("process.zig");
+
+const io = std.testing.io;
+const gpa = std.testing.allocator;
+
+/// Before the script: every launch leaves its pid and its arguments behind,
+/// but for the one in `StandIn.init`.
+const prologue =
+    \\#!/bin/sh
+    \\[ -n "$STAND_IN" ] || exit 0
+    \\echo $$ >>"$STAND_IN/pids"
+    \\echo "$*" >>"$STAND_IN/calls"
+    \\
+;
+
+pub const StandIn = struct {
+    tmp: std.testing.TmpDir,
+    /// The directory it is in, and `$STAND_IN` to the script, which keeps
+    /// what it remembers between launches there.
+    dir: [:0]u8,
+    /// `PATH` with that directory first.
+    environ: std.process.Environ.Map,
+    /// Descriptors open before anything was launched.
+    descriptors: usize,
+
+    pub fn init(name: []const u8, script: []const u8) !StandIn {
+        var tmp = std.testing.tmpDir(.{});
+        errdefer tmp.cleanup();
+        const file = try tmp.dir.createFile(io, name, .{ .permissions = .fromMode(0o700) });
+        {
+            defer file.close(io);
+            try file.writeStreamingAll(io, prologue);
+            try file.writeStreamingAll(io, script);
+        }
+        const dir = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+        errdefer gpa.free(dir);
+        const path = try std.fmt.allocPrint(gpa, "{s}:/usr/bin:/bin", .{dir});
+        defer gpa.free(path);
+        var environ: std.process.Environ.Map = .init(gpa);
+        errdefer environ.deinit();
+        try environ.put("PATH", path);
+        // Launched once ahead of the test: Io opens descriptors of its own at
+        // its first launch, and a system may stop to check a new program at
+        // that program's first, which a test's short limits do not allow for.
+        const first = try process.capture(gpa, io, &.{name}, 5000, &environ);
+        defer first.deinit(gpa);
+        try std.testing.expect(first.succeeded());
+        try environ.put("STAND_IN", dir);
+        return .{ .tmp = tmp, .dir = dir, .environ = environ, .descriptors = try openDescriptors() };
+    }
+
+    pub fn deinit(self: *StandIn) void {
+        self.environ.deinit();
+        gpa.free(self.dir);
+        self.tmp.cleanup();
+    }
+
+    /// A file the script wrote in its directory; "" when there is none.
+    pub fn read(self: *StandIn, name: []const u8, buf: []u8) ![]const u8 {
+        return self.tmp.dir.readFile(io, name, buf) catch |err| switch (err) {
+            error.FileNotFound => "",
+            else => err,
+        };
+    }
+
+    /// How many launches had `argument` among their arguments.
+    pub fn calls(self: *StandIn, argument: []const u8) !usize {
+        var buf: [32 * 1024]u8 = undefined;
+        var lines = std.mem.tokenizeScalar(u8, try self.read("calls", &buf), '\n');
+        var count: usize = 0;
+        while (lines.next()) |line| count += @intFromBool(std.mem.indexOf(u8, line, argument) != null);
+        return count;
+    }
+
+    /// Every launch has been reaped, and no descriptor of one is still open.
+    /// One ended before its script began left no pid to ask about.
+    pub fn expectNothingLeft(self: *StandIn) !void {
+        var buf: [32 * 1024]u8 = undefined;
+        var pids = std.mem.tokenizeScalar(u8, try self.read("pids", &buf), '\n');
+        while (pids.next()) |pid| try expectReaped(try std.fmt.parseInt(std.posix.pid_t, pid, 10));
+        try std.testing.expectEqual(self.descriptors, try openDescriptors());
+    }
+};
+
+/// `pid` was this process's child and is no longer: neither running nor a
+/// zombie.
+pub fn expectReaped(pid: std.posix.pid_t) !void {
+    var status: c_int = 0;
+    const rc = std.c.waitpid(pid, &status, std.c.W.NOHANG);
+    try std.testing.expectEqual(@as(c_int, -1), rc);
+    try std.testing.expectEqual(std.posix.E.CHILD, std.posix.errno(rc));
+}
+
+pub fn openDescriptors() !usize {
+    var dir = try std.Io.Dir.openDirAbsolute(io, if (@import("builtin").os.tag == .linux) "/proc/self/fd" else "/dev/fd", .{ .iterate = true });
+    defer dir.close(io);
+    var iterator = dir.iterate();
+    var count: usize = 0;
+    while (try iterator.next(io)) |_| count += 1;
+    return count;
+}
