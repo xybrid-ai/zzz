@@ -46,10 +46,6 @@ pub const Output = struct {
         return self.buf[0..self.len];
     }
 
-    pub fn isEmpty(self: *const Output) bool {
-        return self.len == 0;
-    }
-
     /// Fold one wire chunk in. Returns true when something a reader
     /// would see changed.
     pub fn push(self: *Output, chunk: wire.TokenText) bool {
@@ -152,7 +148,7 @@ test "reset clears the run, not just the bytes" {
     _ = out.push(chunkOf(0, "old run", true));
     out.reset();
 
-    try std.testing.expect(out.isEmpty());
+    try std.testing.expectEqualStrings("", out.slice());
     try std.testing.expect(!out.complete);
     try std.testing.expectEqual(@as(u32, 0), out.next_seq);
 

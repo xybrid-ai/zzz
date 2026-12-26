@@ -260,26 +260,6 @@ pub fn renderCompareDevices(list: DeviceList) !bool {
 }
 
 /// A device list with no group: every candidate on its own line.
-pub fn drawDevices(
-    candidates: []const device.Candidate,
-    selected: anytype,
-    cursor: usize,
-    v: tui.Viewport,
-    out: *std.Io.Writer,
-) !void {
-    try drawFlat(candidates, selected, cursor, v, out, false);
-}
-
-pub fn drawCompareDevices(
-    candidates: []const device.Candidate,
-    selected: anytype,
-    cursor: usize,
-    v: tui.Viewport,
-    out: *std.Io.Writer,
-) !void {
-    try drawFlat(candidates, selected, cursor, v, out, true);
-}
-
 fn drawFlat(
     candidates: []const device.Candidate,
     selected: anytype,
@@ -991,7 +971,7 @@ test "a device frame keeps an unusable device visible with its reason" {
             return false;
         }
     }{};
-    try drawDevices(&candidates, nothing_selected, 1, v, &out);
+    try drawFlat(&candidates, nothing_selected, 1, v, &out, false);
 
     const frame = out.buffered();
     try std.testing.expect(std.mem.indexOf(u8, frame, "Pixel_8") != null);
@@ -1053,7 +1033,7 @@ test "comparison picker frame explains device selection and split view" {
     var buf: [frame_buf_size]u8 = undefined;
     var out: std.Io.Writer = .fixed(&buf);
     const v = tui.Viewport.fromWinsize(.{ .col = 86, .row = 24, .xpixel = 0, .ypixel = 0 }, theme.limits);
-    try drawCompareDevices(&candidates, TestDeviceSelection{ .indices = &.{ 0, 1 }, .len = 2 }, 1, v, &out);
+    try drawFlat(&candidates, TestDeviceSelection{ .indices = &.{ 0, 1 }, .len = 2 }, 1, v, &out, true);
     const frame = out.buffered();
     for ([_][]const u8{ "compare devices", "Choose 2–5 devices", "side-by-side view", "2/5 selected", "space", "toggle", "open split view", "q/esc" }) |text| {
         try std.testing.expect(std.mem.indexOf(u8, frame, text) != null);
@@ -1069,16 +1049,16 @@ test "comparison picker frame explains one-device and unavailable states" {
     var buf: [frame_buf_size]u8 = undefined;
     var out: std.Io.Writer = .fixed(&buf);
     const v = tui.Viewport.fromWinsize(.{ .col = 56, .row = 20, .xpixel = 0, .ypixel = 0 }, theme.limits);
-    try drawCompareDevices(&candidates, TestDeviceSelection{ .indices = &.{1}, .len = 1 }, 0, v, &out);
+    try drawFlat(&candidates, TestDeviceSelection{ .indices = &.{1}, .len = 1 }, 0, v, &out, true);
     for ([_][]const u8{ "Connect another device", "Pixel", "unauthorized", "1/5 selected", "choose at least 2", "needs 2 devices" }) |text| {
         try std.testing.expect(std.mem.indexOf(u8, out.buffered(), text) != null);
     }
     try std.testing.expect(std.mem.indexOf(u8, out.buffered(), theme.accent ++ "enter") == null);
     out = .fixed(&buf);
-    try drawCompareDevices(candidates[1..], TestDeviceSelection{ .indices = &.{0}, .len = 1 }, 0, v, &out);
+    try drawFlat(candidates[1..], TestDeviceSelection{ .indices = &.{0}, .len = 1 }, 0, v, &out, true);
     try std.testing.expect(std.mem.indexOf(u8, out.buffered(), "Connect another device") != null);
     out = .fixed(&buf);
-    try drawCompareDevices(&.{}, TestDeviceSelection{ .indices = &.{}, .len = 0 }, 0, v, &out);
+    try drawFlat(&.{}, TestDeviceSelection{ .indices = &.{}, .len = 0 }, 0, v, &out, true);
     try std.testing.expect(std.mem.indexOf(u8, out.buffered(), "No devices found.") != null);
 }
 
@@ -1096,7 +1076,7 @@ test "comparison picker frame scrolls without wrapping narrow or short terminals
         var buf: [frame_buf_size]u8 = undefined;
         var out: std.Io.Writer = .fixed(&buf);
         const v = tui.Viewport.fromWinsize(.{ .col = size[0], .row = size[1], .xpixel = 0, .ypixel = 0 }, theme.limits);
-        try drawCompareDevices(&candidates, TestDeviceSelection{ .indices = &.{}, .len = 0 }, 29, v, &out);
+        try drawFlat(&candidates, TestDeviceSelection{ .indices = &.{}, .len = 0 }, 29, v, &out, true);
         var rows = std.mem.splitScalar(u8, out.buffered(), '\n');
         var count: usize = 0;
         while (rows.next()) |row| {

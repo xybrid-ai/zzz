@@ -1,6 +1,6 @@
-//! `--auto-ios`: discover paired physical iOS devices via CoreDevice
-//! (`xcrun devicectl`) and connect to a zzzprobe-compatible app on
-//! each over its CoreDevice hostname.
+//! Paired physical iOS devices, listed by CoreDevice (`xcrun devicectl`).
+//! A zzzprobe-compatible app on each is reached over its CoreDevice
+//! hostname.
 //!
 //! Unlike Android there is no adb-style port forward here: the iOS
 //! probe app must already be installed, launched, and listening.
@@ -9,7 +9,6 @@ const std = @import("std");
 const tui = @import("tuiz");
 
 const device = @import("device.zig");
-const Peer = @import("../peer.zig").Peer;
 const process = @import("../process.zig");
 const stand_in = @import("../stand_in.zig");
 
@@ -20,19 +19,15 @@ const TimeoutReport = stand_in.TimeoutReport;
 /// Deliberately matches zzzprobe's default and Android's device port.
 pub const device_port: u16 = 7779;
 
-pub const Setup = struct {
-    primary_endpoint: []const u8,
-    peer_count: usize,
-};
-
 const Device = struct {
     label: []const u8,
     hostname: []const u8,
     identifier: []const u8,
 };
 
-/// Inventory-only iOS discovery. The probe app is never launched here;
-/// CoreDevice discovery is read-only and selection remains side-effect free.
+/// Every paired device that is in reach. The probe app is never launched
+/// here; CoreDevice discovery is read-only and selection remains side-effect
+/// free. The rows and their text are `arena`'s.
 pub fn scan(
     gpa: std.mem.Allocator,
     arena: std.mem.Allocator,
@@ -91,48 +86,6 @@ const DevicectlList = struct {
         reality: []const u8 = "",
     };
 };
-
-pub fn discover(
-    gpa: std.mem.Allocator,
-    arena: std.mem.Allocator,
-    io: std.Io,
-    peer_buf: []Peer,
-) !Setup {
-    const devices_stdout = try listDevicesJson(gpa, io, .{});
-    defer gpa.free(devices_stdout);
-
-    const discovered = try parseDevices(gpa, devices_stdout);
-    defer freeDevices(gpa, discovered);
-    if (discovered.len == 0) {
-        std.debug.print("zzzbench: --auto-ios: no paired physical iOS devices found (try `xcrun devicectl list devices` directly)\n", .{});
-        return error.NoDevices;
-    }
-
-    const max_devices = peer_buf.len + 1;
-    const used = @min(discovered.len, max_devices);
-    if (discovered.len > max_devices) {
-        std.debug.print("zzzbench: --auto-ios: {d} devices found, capping at {d} (bench's per-window peer limit)\n", .{ discovered.len, max_devices });
-    }
-    std.debug.print("zzzbench: discovered {d} iOS device{s} via devicectl\n", .{ used, if (used == 1) @as([]const u8, "") else @as([]const u8, "s") });
-    std.debug.print("zzzbench: --auto-ios expects a zzzprobe-compatible iOS app already listening on device port {d}\n", .{device_port});
-
-    var primary_endpoint: []const u8 = "";
-    var peers_used: usize = 0;
-    for (discovered[0..used]) |dev| {
-        const endpoint = try std.fmt.allocPrint(arena, "tcp:{s}:{d}", .{ dev.hostname, device_port });
-        const label = try arena.dupe(u8, dev.label);
-        if (primary_endpoint.len == 0) {
-            primary_endpoint = endpoint;
-            std.debug.print("zzzbench:   primary  {s}  -> {s}\n", .{ label, endpoint });
-        } else if (peers_used < peer_buf.len) {
-            peer_buf[peers_used] = .{ .label = label, .endpoint = endpoint };
-            peers_used += 1;
-            std.debug.print("zzzbench:   peer     {s}  -> {s}\n", .{ label, endpoint });
-        }
-    }
-
-    return .{ .primary_endpoint = primary_endpoint, .peer_count = peers_used };
-}
 
 fn freeDevices(allocator: std.mem.Allocator, devices: []Device) void {
     for (devices) |dev| {
@@ -418,11 +371,9 @@ test "running out of memory is not a missing devicectl" {
     var arena_state = std.heap.ArenaAllocator.init(gpa);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    var peers: [1]Peer = undefined;
     inline for (.{ error.OutOfMemory, error.Canceled }) |failure| {
         const io = failing_io.spawn(failure);
         try std.testing.expectError(failure, scan(gpa, arena, io));
-        try std.testing.expectError(failure, discover(gpa, arena, io, &peers));
     }
     try std.testing.expectError(error.DevicectlMissing, scan(gpa, arena, failing_io.spawn(error.FileNotFound)));
 }

@@ -55,8 +55,6 @@ const name_w_min: usize = 8;
 
 /// Cells the rate and its unit take: `999.99 avg`.
 const rate_w: usize = 10;
-/// Cells the widest status chip takes: `● decoding`.
-const status_w: usize = 10;
 /// Narrowest sparkline worth drawing in a band.
 const spark_min: usize = 8;
 /// Blank cells between the segments of the row.

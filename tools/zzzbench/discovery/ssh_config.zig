@@ -16,7 +16,6 @@ const std = @import("std");
 
 const config_file = @import("../config_file.zig");
 const device = @import("device.zig");
-const ssh_client = @import("../ssh_client.zig");
 const process = @import("../process.zig");
 const ssh_transport = @import("../ssh_transport.zig");
 const workers = @import("workers.zig");

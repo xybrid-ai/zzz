@@ -46,9 +46,6 @@ const big_font_left_w: usize = 64;
 const big_font_chart_rows: usize = 12;
 const big_font_term_rows: usize = 30;
 
-/// Minimum chart width worth spending a row on the caption.
-const chart_caption_min_w: usize = 34;
-
 /// Narrowest chart still worth drawing. Below this the left column
 /// takes the width instead — a six-cell chart reads as noise.
 const chart_w_min: usize = 24;

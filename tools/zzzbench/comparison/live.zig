@@ -132,17 +132,12 @@ pub const LiveComparison = struct {
         }
     }
 
-    fn cellIndex(self: *LiveComparison, invocation: run.Invocation) usize {
-        _ = self;
-        return invocation.round;
-    }
-
     fn started(context: *anyopaque, invocation: run.Invocation) void {
         const self: *LiveComparison = @ptrCast(@alignCast(context));
         self.receipt.recorder().started(self.receipt, invocation);
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
-        const cell = self.cellIndex(invocation);
+        const cell = invocation.round;
         if (invocation.arm < self.view.arm_count and cell < comparison_screen.max_cells) {
             self.view.arms[invocation.arm].cells[cell] = .running;
         }
@@ -187,7 +182,7 @@ pub const LiveComparison = struct {
         self.receipt.recorder().finished(self.receipt, invocation, repetition);
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
-        const cell = self.cellIndex(invocation);
+        const cell = invocation.round;
         if (invocation.arm >= self.view.arm_count or cell >= comparison_screen.max_cells) return;
         self.view.arms[invocation.arm].cells[cell] =
             if (repetition.failure == .none) .done else .failed;

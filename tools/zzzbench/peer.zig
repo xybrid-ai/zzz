@@ -66,11 +66,6 @@ pub const Peer = struct {
         return @ptrCast(@alignCast(&self.hello_buf));
     }
 
-    /// This peer's probe can spawn an engine on `r`.
-    pub fn canRunEngine(self: *const Peer) bool {
-        return self.have_hello and self.helloPtr().has_engine == 1;
-    }
-
     /// Clear per-run state ahead of a new benchmark, so the visual
     /// fresh start lines up with the first inbound report.
     pub fn resetRun(self: *Peer) void {

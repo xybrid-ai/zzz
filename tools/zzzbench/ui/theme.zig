@@ -96,9 +96,6 @@ pub const heat_ramp = tui.Ramp{ .stops = &.{
 pub const memory_fill = tui.Rgb.hex("#38bdf8");
 pub const memory_fill_idle = tui.Rgb.hex("#1f5561");
 
-/// Ink for synthetic monochrome renderer fixtures.
-pub const logo_ink = tui.Rgb.hex("#a855f7");
-
 /// Unfilled meter remainder: faint dots, so a near-zero reading still
 /// shows the slot it could fill.
 pub const meter_track = tui.meter.Track{ .glyph = "·", .sgr = faint };

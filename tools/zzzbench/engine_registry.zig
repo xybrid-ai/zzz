@@ -54,21 +54,6 @@ pub fn loadBuiltins(
     return manifests.toOwnedSlice(arena);
 }
 
-pub fn merge(
-    arena: std.mem.Allocator,
-    earlier: []const Manifest,
-    later: []const Manifest,
-) ![]const Manifest {
-    var manifests = try std.ArrayListUnmanaged(Manifest).initCapacity(
-        arena,
-        earlier.len + later.len,
-    );
-    try manifests.appendSlice(arena, earlier);
-    for (later) |manifest| try put(arena, &manifests, manifest);
-    sort(manifests.items);
-    return manifests.toOwnedSlice(arena);
-}
-
 fn loadDirectory(
     gpa: std.mem.Allocator,
     arena: std.mem.Allocator,
@@ -241,7 +226,6 @@ test "a later manifest replaces an earlier id without changing sort order" {
     const arena = arena_state.allocator();
     var diagnostic: manifest_mod.Diagnostic = .{};
 
-    const builtins = try loadBuiltins(arena, &diagnostic);
     const override = try manifest_mod.parse(arena, "/override/zzz.toml",
         \\schema = 1
         \\id = "zzz"
@@ -251,15 +235,18 @@ test "a later manifest replaces an earlier id without changing sort order" {
         \\bin.host = "/tmp/zzz"
         \\argv = ["{bin}", "bench-run", "{model}", "--protocol", "1", "--report-binary"]
     , &diagnostic);
-    const merged = try merge(arena, builtins, &.{override});
+    var manifests: std.ArrayListUnmanaged(Manifest) = .empty;
+    try manifests.appendSlice(arena, try loadBuiltins(arena, &diagnostic));
+    try put(arena, &manifests, override);
+    sort(manifests.items);
 
     // An override replaces its id in place; it never adds a row.
-    try std.testing.expectEqual(builtin_files.len, merged.len);
-    try std.testing.expectEqualStrings("llamacpp", merged[0].id);
+    try std.testing.expectEqual(builtin_files.len, manifests.items.len);
+    try std.testing.expectEqualStrings("llamacpp", manifests.items[0].id);
     // `zzz` sorts last among the builtins, and an override keeps that
     // position rather than jumping the list.
-    try std.testing.expectEqualStrings("zzz local", merged[merged.len - 1].label);
-    try std.testing.expectEqualStrings("/override/zzz.toml", merged[merged.len - 1].source);
+    try std.testing.expectEqualStrings("zzz local", manifests.items[manifests.items.len - 1].label);
+    try std.testing.expectEqualStrings("/override/zzz.toml", manifests.items[manifests.items.len - 1].source);
 }
 
 test "JSON listing exposes parser platform availability and source" {

@@ -159,12 +159,7 @@ pub const Progress = struct {
         return @as(f64, @floatFromInt(self.elapsed_ns)) / std.time.ns_per_s;
     }
 
-    /// The run's target token count, for a progress bar's denominator.
-    pub fn tokenCount(self: Progress) u32 {
-        return if (self.tokens_total > 0) self.tokens_total else self.token_index;
-    }
-
-    /// Tokens actually produced. Distinct from `tokenCount`, which is
+    /// Tokens actually produced. Distinct from `tokens_total`, which is
     /// the target: mid-run they differ by everything still to come,
     /// and even at the end they differ if the engine stopped on EOS.
     /// This is the numerator behind `decode_tok_s`, so it is the one

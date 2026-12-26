@@ -426,14 +426,6 @@ fn sleepMs(ms: u32) void {
     _ = std.posix.poll(&none, @intCast(@min(ms, std.math.maxInt(i32)))) catch {};
 }
 
-/// Ask the probe to end a run early. Harmless for a run that is already
-/// over, which is what makes it safe to send on any abort path.
-pub fn cancel(fd: net.fd_t, run_id: u64) Error!void {
-    const frame = proto.ExecCancel{ .run_id = run_id };
-    const bytes: *const [@sizeOf(proto.ExecCancel)]u8 = @ptrCast(&frame);
-    try writeAll(fd, bytes);
-}
-
 const sock_err_mask: i16 = std.posix.POLL.ERR | std.posix.POLL.HUP | std.posix.POLL.NVAL;
 
 /// Unlike the bench's telemetry writes, an exec request can be several
@@ -1352,13 +1344,6 @@ test "an exec run is spoken in known bytes" {
     try testing.expectEqual(-1, outcome.exit_code);
     try testing.expectEqual(9, outcome.signal);
     try testing.expectEqual(0, outcome.out_of_order);
-
-    try cancel(probe.client.fd, 42);
-    try testing.expectEqualSlices(
-        u8,
-        "Czzz" ++ "\x01\x00" ++ "\x00\x00" ++ run_id ++ "\x00" ** 8,
-        sent[0..try std.posix.read(probe.fd, &sent)],
-    );
 }
 
 fn expectDesync(frame: []const u8) !void {
