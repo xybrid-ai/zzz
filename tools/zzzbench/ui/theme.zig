@@ -113,3 +113,4 @@ comptime {
 pub const canvas_style = tui.Style{ .rule = rule, .label = label };
 
 pub const limits = viewport.limits;
+pub const rowWidth = viewport.rowWidth;

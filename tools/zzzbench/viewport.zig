@@ -21,3 +21,13 @@ pub const limits = tui.Limits{
     .max_cols = 200,
     .margin = margin,
 };
+
+/// Cells a row may take between the gutters, also on a terminal below
+/// `limits`. For the screens drawn there all the same, because what they show
+/// goes on for minutes and is said nowhere else.
+pub fn rowWidth(port: tui.Viewport) usize {
+    if (!port.too_small) return port.content_w;
+    // A terminal that does not say how wide it is, is taken for the narrowest.
+    const cols: usize = if (port.cols == 0) limits.min_cols else port.cols;
+    return @min(cols - 1, limits.max_cols) -| 2 * margin;
+}

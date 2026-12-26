@@ -783,15 +783,16 @@ pub fn drawSync(status: model_sync.Status, v: tui.Viewport, out: *std.Io.Writer)
 
     var name: std.Io.Writer = .fixed(&canvas.scratch);
     try name.print("{s}{s}{s}", .{ theme.margin_pad, theme.text, theme.bold });
+    const content_w = theme.rowWidth(v);
     var text_buf: [512]u8 = undefined;
-    try name.writeAll(tty.fitted(&text_buf, status.model, v.content_w));
+    try name.writeAll(tty.fitted(&text_buf, status.model, content_w));
     try name.writeAll(theme.reset);
     if (status.device.len > 0) {
         try name.print(" {s}→ {s}", .{ theme.sep, theme.sub });
-        try name.writeAll(tty.fitted(&text_buf, status.device, v.content_w));
+        try name.writeAll(tty.fitted(&text_buf, status.device, content_w));
         try name.writeAll(theme.reset);
     }
-    try canvas.row(tui.cell.truncate(name.buffered(), theme.margin + v.content_w));
+    try canvas.row(tui.cell.truncate(name.buffered(), theme.margin + content_w));
     try canvas.blank();
 
     var phase: std.Io.Writer = .fixed(&canvas.scratch);
@@ -1171,11 +1172,23 @@ test "a sync frame names the phase, the model, and the device" {
     try std.testing.expect(std.mem.indexOf(u8, frame, "50%") != null);
 }
 
-test "a model and a host of any length are cut to a sync frame's row" {
-    var buf: [frame_buf_size]u8 = undefined;
-    var out: std.Io.Writer = .fixed(&buf);
-    const v = tui.Viewport.fromWinsize(.{ .col = 86, .row = 24, .xpixel = 0, .ypixel = 0 }, theme.limits);
-    try drawSync(.{ .phase = .uploading, .model = "m" ** 255, .device = "h\x1b[31m" ++ "h" ** 1000 }, v, &out);
-    var lines = std.mem.splitScalar(u8, out.buffered(), '\n');
-    while (lines.next()) |line| try std.testing.expect(tui.cell.width(line) <= theme.margin + v.content_w);
+test "a sync frame's names are cut to its row, and shown on a terminal of any size" {
+    for ([_][2]u16{ .{ 86, 24 }, .{ 56, 20 }, .{ 400, 19 }, .{ 40, 24 }, .{ 0, 0 } }) |size| {
+        var buf: [frame_buf_size]u8 = undefined;
+        var out: std.Io.Writer = .fixed(&buf);
+        const v = tui.Viewport.fromWinsize(.{ .col = size[0], .row = size[1], .xpixel = 0, .ypixel = 0 }, theme.limits);
+        try drawSync(.{ .phase = .uploading, .model = "example-model", .device = "h\x1b[31m" }, v, &out);
+        try std.testing.expect(std.mem.indexOf(u8, out.buffered(), "example-model") != null);
+        try std.testing.expect(std.mem.indexOf(u8, out.buffered(), "h?[31m") != null);
+
+        out = .fixed(&buf);
+        try drawSync(.{ .phase = .uploading, .model = "m" ** 255, .device = "h" ** 1000 }, v, &out);
+        try std.testing.expect(std.mem.indexOf(u8, out.buffered(), "mmmm") != null);
+        const cols = if (size[0] == 0) theme.limits.min_cols else size[0];
+        var lines = std.mem.splitScalar(u8, out.buffered(), '\n');
+        while (lines.next()) |line| {
+            if (std.mem.indexOf(u8, line, "mmmm") == null) continue;
+            try std.testing.expect(tui.cell.width(line) < cols);
+        }
+    }
 }
