@@ -361,7 +361,7 @@ test "a host from the SSH config cannot reach the terminal as a command" {
     const Stderr = @import("../stand_in.zig").Stderr;
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
-    const id = "ssh:example-pi\u{9b}2J";
+    const id = "ssh:example-pi\u{202e}2J";
     var candidates = [_]device.Candidate{
         .{ .platform = .linux, .id = id, .name = "example-pi", .transport = "ssh", .transport_state = device.state_unchecked, .source = .ssh_config },
     };

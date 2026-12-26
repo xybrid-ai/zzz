@@ -911,6 +911,9 @@ test "SSH check parses before endpoints and refuses unrelated flags" {
         &.{ "zzzbench", "ssh", "pi" },
         &.{ "zzzbench", "ssh", "check", "pi", "other" },
         &.{ "zzzbench", "ssh", "check", "pi:2222" },
+        &.{ "zzzbench", "ssh", "check", "pi\u{9b}2J" },
+        &.{ "zzzbench", "ssh", "check", "pi\x9b2J" },
+        &.{ "zzzbench", "ssh", "check", "@pi" },
     }) |args| {
         try std.testing.expectEqual(Diagnostic.bad_ssh_check, try refusalOf(args));
     }

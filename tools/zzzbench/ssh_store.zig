@@ -63,11 +63,9 @@ pub const Mode = enum {
 const stage_io_failed = 2;
 const stage_digest_mismatch = 3;
 
-/// A model upload is minutes of Wi-Fi, which nothing bounds as a whole. This
-/// bounds each wait for the host to take more of it, as it does for an upload
-/// over adb, and then what follows the last byte: the host hashing the file,
-/// with room for a slow SD card.
-pub const stage_timeout_s = @divExact(process.transfer_idle_ms, std.time.ms_per_s);
+/// How long the host may take to hash a file, after an upload too. It is what
+/// a phone gets: either may read gigabytes off an SD card.
+const hash_timeout_s = @divExact(remote_digest.timeout_ms, std.time.ms_per_s);
 
 /// Put `local_path` at `dir/name` on `host`, verified against `expected`.
 /// `limits` caps the whole upload; ordinary uploads pass none and keep only
@@ -90,7 +88,7 @@ pub fn stage(
     const local = try std.Io.Dir.cwd().openFile(io, local_path, .{});
     defer local.close(io);
     const result = try runReported(gpa, io, host, command, .{
-        .timeout_s = stage_timeout_s,
+        .timeout_s = hash_timeout_s,
         .input = .{ .file = local, .progress = progress },
         .limits = limits,
     });
@@ -206,7 +204,7 @@ pub fn sha256(gpa: std.mem.Allocator, io: std.Io, host: []const u8, path: []cons
     var writer: std.Io.Writer = .fixed(&command_buf);
     try writer.writeAll("sha256sum -- ");
     try ssh_transport.writeQuoted(&writer, path);
-    const result = try runReported(gpa, io, host, writer.buffered(), .{ .timeout_s = stage_timeout_s });
+    const result = try runReported(gpa, io, host, writer.buffered(), .{ .timeout_s = hash_timeout_s });
     defer result.deinit(gpa);
     if (!result.succeeded()) return null;
     return parseDigest(result.stdout);
@@ -230,7 +228,7 @@ pub fn sha256Paths(
         error.WriteFailed => return error.OutOfMemory,
     };
     if (asked == 0) return remote_digest.digestsFor(arena, "", paths);
-    const result = try runReported(gpa, io, host, command.written(), .{ .timeout_s = stage_timeout_s });
+    const result = try runReported(gpa, io, host, command.written(), .{ .timeout_s = hash_timeout_s });
     defer result.deinit(gpa);
     // Any exit status: sha256sum hashes what it can read and names the rest.
     return remote_digest.digestsFor(arena, result.stdout, paths);
@@ -271,7 +269,7 @@ pub fn runReported(
         switch (err) {
             error.SshMissing, error.SshUnusable => tty.diag("zzzbench: {f}: {s}\n", .{ tty.safe(host), ssh_client.hint(err).? }),
             error.Timeout => tty.diag("zzzbench: {f}: no answer within {d}s\n", .{ tty.safe(host), options.timeout_s }),
-            error.UploadStalled => tty.diag("zzzbench: {f}: the upload stalled; nothing was taken for {d}s\n", .{ tty.safe(host), options.timeout_s }),
+            error.UploadStalled => tty.diag("zzzbench: {f}: the upload stalled; nothing was taken for {d}s\n", .{ tty.safe(host), options.input.?.stall_ms / std.time.ms_per_s }),
             else => {},
         }
         return err;
@@ -352,6 +350,29 @@ test "a sha256sum line yields its digest" {
     try std.testing.expectEqual(@as(?[32]u8, null), parseDigest("sha256sum: /srv/model.gguf: No such file"));
 }
 
+test "a checksum has the same limit on a host as on a phone, and an upload its own" {
+    const adb: @import("discovery/android.zig").Adb = .{};
+    try std.testing.expectEqual(adb.hash_ms, hash_timeout_s * std.time.ms_per_s);
+
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    // More than a pipe holds, for a host that takes none of it.
+    try tmp.dir.writeFile(io, .{ .sub_path = "model.gguf", .data = "x" ** (1 << 20) });
+    const file = try tmp.dir.openFile(io, "model.gguf", .{});
+    defer file.close(io);
+    ssh_transport.setClient(.{ .path = "/usr/bin/ssh", .failure = null });
+    defer ssh_transport.setClient(.{});
+    const stalled = @import("failing_io.zig").spawnAfter(&.{"exec sleep 30"}, error.OutOfMemory);
+    var stderr: Stderr = try .begin();
+    defer stderr.deinit();
+    try std.testing.expectError(error.UploadStalled, runReported(std.testing.allocator, stalled, "example-pi", "cat", .{
+        .timeout_s = hash_timeout_s,
+        .input = .{ .file = file, .stall_ms = 50 },
+    }));
+    try std.testing.expectEqualStrings("zzzbench: example-pi: the upload stalled; nothing was taken for 0s\n", try stderr.take());
+}
+
 test "a digest query that cannot be built for want of memory says so" {
     var no_memory = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 0 });
     try std.testing.expectError(error.OutOfMemory, sha256Paths(
@@ -363,9 +384,9 @@ test "a digest query that cannot be built for want of memory says so" {
     ));
 }
 
-/// A host the config accepts and a terminal would act on: U+009B begins a
-/// control sequence, as ESC [ does.
-const hostile_host = "example-pi\u{9b}2J";
+/// A host the config accepts and a terminal would act on: U+202E turns the
+/// text after it around.
+const hostile_host = "example-pi\u{202e}2J";
 
 test "a host's name cannot reach the terminal as a command, whatever is said of it" {
     try std.testing.expect(ssh_transport.validHost(hostile_host));

@@ -50,7 +50,8 @@ zig build zzzbench -Doptimize=ReleaseFast -- --devices DEVICE_ID
 Each `adb` command that finds or sets up a phone has 10 seconds to answer, and
 one that does not is named on stderr. Uploads to a phone or an
 [SSH host](#ssh-hosts) take as long as they need, but zzzbench stops one that
-makes no progress for five minutes. Checksums of files on a phone have 10 minutes.
+makes no progress for five minutes. Checksums of files on a phone or an SSH
+host have 10 minutes.
 
 When `adb` or `devicectl` is installed but fails to list its devices, the picker
 opens and says so, even if your Mac is the only device found. Without a terminal,
