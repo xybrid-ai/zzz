@@ -131,8 +131,8 @@ pub const ProbeTest = struct {
     discovery: ?Discovery = null,
 };
 
-/// Which devices to look for, and which of those found to open. With
-/// neither `devices` nor `select_all` the picker asks.
+/// Which devices to look for, and which of those found to open: with neither
+/// `devices` nor `select_all` the picker asks, and `parse` refuses both.
 pub const Discovery = struct {
     platform: PlatformFilter = .all,
     devices: []const u8 = "",
@@ -388,6 +388,7 @@ pub const Diagnostic = union(enum) {
     second_endpoint: struct { first: []const u8, second: []const u8, command: CommandName },
     /// A command word that is not the first argument. `first` is one that is.
     late_command: struct { late: CommandName, first: ?CommandName },
+    devices_and_all,
     model_required,
     comparators_required,
     bad_platform: []const u8,
@@ -491,6 +492,7 @@ pub const Diagnostic = union(enum) {
                 // No word names these.
                 .help, .logos, .dashboard, .comparison_screen, .probe_test => unreachable,
             }}),
+            .devices_and_all => try w.writeAll("zzzbench: --devices names the devices to open and --all opens every one; use one of them\n"),
             .model_required => try w.writeAll("zzzbench compare: --model PATH is required (the path on the device)\n"),
             .comparators_required => try w.writeAll("zzzbench compare: --vs ID is required, e.g. --vs llamacpp\n"),
             .bad_platform => |s| try w.print("zzzbench: bad --platform '{f}', expected all, android, ios, host, or linux\n", .{tty.safe(s)}),
@@ -820,6 +822,7 @@ const Given = struct {
 
     fn command(self: *const Given, name: CommandName, diag: *Diagnostic) Refused!Command {
         const shared = &self.dashboard;
+        if (shared.discovery) |wanted| if (wanted.devices.len > 0 and wanted.select_all) return refuse(diag, .devices_and_all);
         return switch (name) {
             .help => .help,
             .logos => .logos,
@@ -1254,6 +1257,7 @@ test "a refusal names the flag and what takes it, or what to type instead" {
         .{ .args = &.{ "zzzbench", "compare" }, .line = "zzzbench compare: --model PATH is required (the path on the device)\n" },
         .{ .args = &.{ "zzzbench", "compare", "--model", "m" }, .line = "zzzbench compare: --vs ID is required, e.g. --vs llamacpp\n" },
         .{ .args = &.{ "zzzbench", "compare", "--reps", "17" }, .line = "zzzbench: --reps takes a number from 1 to 16 (got '17')\n" },
+        .{ .args = &.{ "zzzbench", "--devices", "pixel", "--all" }, .line = "zzzbench: --devices names the devices to open and --all opens every one; use one of them\n" },
         .{ .args = &.{ "zzzbench", "--threads", "0" }, .line = "zzzbench: --threads requires a positive integer (got '0')\n" },
     }) |case| {
         try std.testing.expectEqualStrings(case.line, try std.fmt.bufPrint(&buf, "{f}", .{try refusalOf(case.args)}));
@@ -1421,6 +1425,15 @@ test "devices subcommand and selectors parse without becoming endpoints" {
 
     const all = try dashboardFor(&.{ "zzzbench", "--all" });
     try std.testing.expect(all.discovery.?.select_all);
+
+    // Either order, and wherever both are taken.
+    for ([_][]const []const u8{
+        &.{ "zzzbench", "--devices", "pixel", "--all" },
+        &.{ "zzzbench", "--all", "tcp:9000", "--devices", "pixel" },
+        &.{ "zzzbench", "--probe-test", "--all", "--devices", "pixel" },
+    }) |args| {
+        try std.testing.expectEqual(Diagnostic.devices_and_all, try refusalOf(args));
+    }
 }
 
 test "--replace-probe opts in to stopping a foreign probe and keeps discovery on" {
@@ -1777,6 +1790,7 @@ test "a command line that is refused says why on one line and contacts nothing" 
         // Endpoints that no device could be at.
         .{ .args = &.{ "--platform", "android", "--all", "tcp:99999" }, .reason = "bad endpoint 'tcp:99999'" },
         .{ .args = &.{ probe, "--probe", "tcp:17880" }, .reason = "bad --probe spec 'tcp:17880'" },
+        .{ .args = &.{ "--platform", "android", "--devices", "TESTANDROID001", "--all" }, .reason = "--devices names the devices to open" },
     }) |case| {
         const argv = try std.mem.concat(gpa, []const u8, &.{ &.{ExitTest.exe}, case.args });
         defer gpa.free(argv);

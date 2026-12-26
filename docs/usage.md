@@ -382,6 +382,7 @@ with exit status `2`, and a few other command lines have changed:
 | `zzzbench --probe phone:probe.sock` did the same | `zzzbench --probe phone:./probe.sock` |
 | `zzzbench tcp:17879 --probe tcp:17880` added a device called `tcp` that never connected | Give it a label: `zzzbench tcp:17879 --probe phone:tcp:17880` |
 | `zzzbench tcp:17879 tcp:17880` connected to the last one | `zzzbench tcp:17879 --probe phone:tcp:17880` |
+| `zzzbench --devices DEVICE_ID --all` opened only the devices named | Leave out `--all`: `zzzbench --devices DEVICE_ID` |
 | `zzzbench devices help` listed the devices | Prints the help, as `--help` does wherever it stands |
 | `zzzbench ssh check --json my-pi` was refused | Runs, as `zzzbench ssh check my-pi --json` does |
 | `ZZZBENCH_RUNS_DIR=DIR zzzbench compare ...` exited with `2` and ran nothing when it could not create its receipt in `DIR` | Runs, prints its numbers, and exits with `0`; a script that needs the receipt checks for it: `ls DIR/*/result.json` |
