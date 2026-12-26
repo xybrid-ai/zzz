@@ -736,7 +736,7 @@ fn compareOnce(arena: std.mem.Allocator, conn: *Connection, recorder: ?compariso
             }, sink, .{ .retry_ms = 1, .limit_ms = 1 });
         }
     };
-    return comparison.execute(arena, .{
+    return comparison.execute(testing.allocator, arena, .{
         .run_id = 7,
         .device = "test",
         .model_path = "/model",

@@ -255,7 +255,13 @@ pub fn armForSlot(arm_count: usize, round: u8, slot: usize) usize {
     return (slot + rotation) % arm_count;
 }
 
+/// Run every repetition of `plan`, in order, on the calling thread.
+///
+/// The result is allocated in `arena` and borrows its names from `plan`.
+/// `gpa` holds what only running needs, and gets all of it back before this
+/// returns, whether with a result or an error.
 pub fn execute(
+    gpa: std.mem.Allocator,
     arena: std.mem.Allocator,
     plan: Plan,
     transport: Transport,
@@ -292,6 +298,12 @@ pub fn execute(
     var written = try arena.alloc(usize, plan.arms.len);
     @memset(written, 0);
 
+    // Each repetition's output overwrites the last one's, and the final one's
+    // is freed here. So nothing a repetition keeps may point into it: a sample
+    // is numbers, and a reason is static or built in `arena`.
+    const parse_buffer = try gpa.alloc(u8, parse_buffer_bytes);
+    defer gpa.free(parse_buffer);
+
     var round: u8 = first_round;
     rounds: while (round <= plan.policy.reps) : (round += 1) {
         for (0..plan.arms.len) |slot| {
@@ -308,7 +320,7 @@ pub fn execute(
                 if (watch.stopRequested(watch.context)) break :rounds;
                 watch.started(watch.context, invocation);
             }
-            const repetition = try runOnce(arena, plan, arm, invocation, transport, recorder);
+            const repetition = try runOnce(gpa, arena, parse_buffer, plan, arm, invocation, transport, recorder);
             arms[index].repetitions[written[index]] = repetition;
             written[index] += 1;
             if (recorder) |watch| watch.finished(watch.context, invocation, repetition);
@@ -329,19 +341,20 @@ pub fn execute(
 }
 
 fn runOnce(
+    gpa: std.mem.Allocator,
     arena: std.mem.Allocator,
+    parse_buffer: []u8,
     plan: Plan,
     arm: ArmPlan,
     invocation: Invocation,
     transport: Transport,
     recorder: ?Recorder,
 ) !Repetition {
-    const buffer = try arena.alloc(u8, parse_buffer_bytes);
     var parser: parser_mod.Parser = .init(arm.parser, arm.metrics, .{
         .n_prompt = plan.policy.n_prompt,
         .n_generate = plan.policy.n_generate,
         .depth = requestedDepth(arm, plan.policy),
-    }, buffer);
+    }, parse_buffer);
 
     var feed: ParserSink = .{
         .parser = &parser,
@@ -390,7 +403,11 @@ fn runOnce(
         return repetition;
     }
 
-    repetition.sample = parser.finish(outcome.exit_code, arena) catch |e| {
+    // Freed with the repetition, keeping nothing for the next one: a parsed
+    // document can take over a hundred times the memory of its text.
+    var document: std.heap.ArenaAllocator = .init(gpa);
+    defer document.deinit();
+    repetition.sample = parser.finish(outcome.exit_code, document.allocator()) catch |e| {
         repetition.failure = switch (e) {
             error.OutOfMemory => return error.OutOfMemory,
             error.NonZeroExit => .nonzero_exit,
@@ -1123,6 +1140,7 @@ test "the warm-up runs, is recorded, and is never aggregated" {
     defer fake.deinit();
 
     const result = try execute(
+        testing.allocator,
         arena.allocator(),
         testPlan(.{ .reps = 3, .warmup = true, .stat = .mean }),
         fake.transport(),
@@ -1165,6 +1183,7 @@ test "one failed repetition costs that arm its aggregate, not the run" {
     defer fake.deinit();
 
     const result = try execute(
+        testing.allocator,
         arena.allocator(),
         testPlan(.{ .reps = 3, .warmup = true, .stat = .mean }),
         fake.transport(),
@@ -1196,7 +1215,7 @@ test "on a Linux device a throttled repetition is void; its numbers stay in the 
 
     var plan = testPlan(.{ .reps = 3, .warmup = true, .stat = .mean });
     plan.conditions = .linux;
-    const result = try execute(arena.allocator(), plan, fake.transport(), null);
+    const result = try execute(testing.allocator, arena.allocator(), plan, fake.transport(), null);
 
     try testing.expect(result.arms[0].complete);
     try testing.expect(!result.arms[1].complete);
@@ -1217,8 +1236,8 @@ test "on a Linux device a throttled repetition is void; its numbers stay in the 
 }
 
 test "a voided repetition does not upset the next one's streaming parse" {
-    // The reason is a string in the run's arena; the next repetition's
-    // parse buffer comes from the same arena right after it.
+    // Both arms parse in one buffer, and the void repetition's reason is
+    // built between two uses of it.
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
     var fake: FakeTransport = .{
@@ -1236,7 +1255,7 @@ test "a voided repetition does not upset the next one's streaming parse" {
     arms[0].parser = .zzz_binary;
     plan.arms = &arms;
     plan.conditions = .linux;
-    const result = try execute(arena.allocator(), plan, fake.transport(), null);
+    const result = try execute(testing.allocator, arena.allocator(), plan, fake.transport(), null);
     try testing.expectEqualStrings("pages swapped out", result.arms[1].repetitions[1].reason);
     try testing.expect(result.arms[0].complete);
     try testing.expectEqual(@as(?f64, 10), result.arms[0].decode_tps);
@@ -1254,7 +1273,7 @@ test "an Android device's repetitions are not judged on the same conditions" {
     };
     defer fake.deinit();
 
-    const result = try execute(arena.allocator(), testPlan(.{ .reps = 3 }), fake.transport(), null);
+    const result = try execute(testing.allocator, arena.allocator(), testPlan(.{ .reps = 3 }), fake.transport(), null);
     try testing.expect(result.arms[1].complete);
     try testing.expectEqual(Failure.none, result.arms[1].repetitions[2].failure);
 }
@@ -1308,6 +1327,7 @@ test "stat best takes the fastest repetition, mean takes all of them" {
     defer fake.deinit();
 
     const result = try execute(
+        testing.allocator,
         arena.allocator(),
         testPlan(.{ .reps = 3, .warmup = true, .stat = .best }),
         fake.transport(),
@@ -1327,6 +1347,7 @@ test "result json names the statistic and keeps every repetition" {
     defer fake.deinit();
 
     const result = try execute(
+        testing.allocator,
         arena.allocator(),
         testPlan(.{ .reps = 3, .warmup = true, .stat = .mean }),
         fake.transport(),
@@ -1357,6 +1378,7 @@ test "a decode-only JSON measurement survives without a verified workload" {
     defer fake.deinit();
 
     const result = try execute(
+        testing.allocator,
         arena.allocator(),
         testPlan(.{ .reps = 3, .warmup = true, .stat = .mean }),
         fake.transport(),
@@ -1384,6 +1406,7 @@ test "a stopped run leaves holes, not a shorter sample" {
     // Stop after the warm-up and the first measured round.
     var stopper: Stopper = .{ .after = 4 };
     const result = try execute(
+        testing.allocator,
         arena.allocator(),
         testPlan(.{ .reps = 3, .warmup = true, .stat = .mean }),
         fake.transport(),
@@ -1440,7 +1463,7 @@ test "a streaming adapter's progress reaches the recorder" {
     arms[0].parser = .zzz_binary;
     plan.arms = &arms;
 
-    _ = try execute(arena.allocator(), plan, fake.transport(), watcher.recorder());
+    _ = try execute(testing.allocator, arena.allocator(), plan, fake.transport(), watcher.recorder());
 
     // One update per distinct report, and none at all from the summary
     // arm — which is the difference the UI labels.
@@ -1485,7 +1508,7 @@ const BinaryFixture = struct {
         var arms = [_]ArmPlan{ plan.arms[0], plan.arms[1] };
         arms[0].parser = .zzz_binary;
         plan.arms = arms[0..1];
-        return execute(a, plan, .{ .context = self, .execute = send }, null);
+        return execute(testing.allocator, a, plan, .{ .context = self, .execute = send }, null);
     }
 
     const done: proto.EngineReport = .{ .phase = 2, .ts_ns = std.time.ns_per_s, .token_index = 32, .tokens_total = 32, .decode_tok_s = 32, .prefill_tok_s = 128 };
@@ -1556,14 +1579,14 @@ test "comparison retains unverified raw phases without a ratio" {
         start ++ "\"n_depth\":128,\"n_threads\":6,\"n_gpu_layers\":1}]",
     }) |rows| {
         fixture.rows = rows;
-        const arm = (try execute(arena.allocator(), plan, transport, null)).arms[1];
+        const arm = (try execute(testing.allocator, arena.allocator(), plan, transport, null)).arms[1];
         try testing.expectEqual(40, arm.decode_tps.?);
         try testing.expect(arm.decode_ratio == null and arm.decode_ratio_reason != null);
     }
 
     fixture.rows = matched;
     report.token_index = 7;
-    const early = try execute(arena.allocator(), plan, transport, null);
+    const early = try execute(testing.allocator, arena.allocator(), plan, transport, null);
     try testing.expectEqual(32, early.arms[0].decode_tps.?);
     try testing.expect(early.arms[1].decode_ratio == null);
     try testing.expectEqualStrings("early stop", early.arms[1].decode_ratio_reason.?);
@@ -1575,7 +1598,7 @@ test "comparison retains unverified raw phases without a ratio" {
         \\[{"n_gen":32,"n_prompt":0,"n_depth":12,"n_threads":6,"avg_ts":50},
         \\ {"n_gen":32,"n_prompt":0,"n_depth":128,"n_threads":6,"avg_ts":40}]
     ;
-    const custom = (try execute(arena.allocator(), plan, transport, null)).arms[1];
+    const custom = (try execute(testing.allocator, arena.allocator(), plan, transport, null)).arms[1];
     try testing.expectEqual(50, custom.decode_tps.?);
     try testing.expect(custom.decode_ratio == null);
 }
@@ -1602,7 +1625,7 @@ test "a repetition whose output did not arrive whole is void and says so in the 
     };
     defer fake.deinit();
 
-    const result = try execute(arena.allocator(), testPlan(.{ .reps = 3 }), fake.transport(), null);
+    const result = try execute(testing.allocator, arena.allocator(), testPlan(.{ .reps = 3 }), fake.transport(), null);
     try testing.expect(result.arms[0].complete);
     try testing.expect(!result.arms[1].complete);
     try testing.expectEqual(@as(?f64, null), result.arms[1].decode_tps);
@@ -1678,14 +1701,14 @@ test "running out of memory ends the comparison; a lost probe only fails its rep
     const plan = testPlan(.{ .reps = 1, .warmup = false });
     var err: anyerror = error.OutOfMemory;
     const transport: Transport = .{ .context = @ptrCast(&err), .execute = Broken.execute };
-    try testing.expectError(error.OutOfMemory, execute(arena.allocator(), plan, transport, null));
+    try testing.expectError(error.OutOfMemory, execute(testing.allocator, arena.allocator(), plan, transport, null));
     err = error.ProbeGone;
-    const lost = try execute(arena.allocator(), plan, transport, null);
+    const lost = try execute(testing.allocator, arena.allocator(), plan, transport, null);
     try testing.expectEqual(Failure.transport, lost.arms[0].repetitions[0].failure);
 }
 
 /// Both arms of one round, the second on a device that throttled.
-fn compareOnce(arena: std.mem.Allocator) !void {
+fn compareOnce(gpa: std.mem.Allocator, arena: std.mem.Allocator) !void {
     var fake: FakeTransport = .{
         .prefill = .{ &.{ 0, 90 }, &.{ 0, 45 } },
         .decode = .{ &.{ 0, 9 }, &.{ 0, 4 } },
@@ -1696,12 +1719,228 @@ fn compareOnce(arena: std.mem.Allocator) !void {
     defer fake.deinit();
     var plan = testPlan(.{ .reps = 1, .warmup = false });
     plan.conditions = .linux;
-    const result = try execute(arena, plan, fake.transport(), null);
+    const result = try execute(gpa, arena, plan, fake.transport(), null);
     try testing.expectEqual(Failure.none, result.arms[0].repetitions[0].failure);
     try testing.expectEqual(Failure.conditions, result.arms[1].repetitions[0].failure);
 }
 
+fn compareOnceInArena(arena: std.mem.Allocator) !void {
+    return compareOnce(arena, arena);
+}
+
 test "running out of memory is never recorded as an engine's failure" {
     const failing_allocator = @import("failing_allocator.zig");
-    try failing_allocator.checkEachInArena(compareOnce, .{});
+    try failing_allocator.checkEachInArena(compareOnceInArena, .{});
+    // What came from `gpa` is given back wherever the comparison ends.
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    try failing_allocator.checkEach(compareOnce, .{arena.allocator()});
+}
+
+/// The final report of a streaming run that generated 32 tokens.
+fn finalReport(prefill_tps: f32, decode_tps: f32) proto.EngineReport {
+    return .{
+        .phase = 2,
+        .ts_ns = 1,
+        .token_index = 32,
+        .tokens_total = 32,
+        .prefill_tok_s = prefill_tps,
+        .decode_tok_s = decode_tps,
+    };
+}
+
+/// A JSON summary that fills `out`: two rates, then a log.
+fn longSummary(out: []u8, prefill_tps: f32, decode_tps: f32) !void {
+    const head = try std.fmt.bufPrint(out, "{{\"prefill_tps\": {d}, \"decode_tps\": {d}, \"log\": \"", .{ prefill_tps, decode_tps });
+    const tail = "\"}";
+    @memset(out[head.len..], 'x');
+    @memcpy(out[out.len - tail.len ..], tail);
+}
+
+/// An arm whose output `parser` reads, for tests that run one engine.
+fn testArm(parser: manifest_mod.Parser) ArmPlan {
+    return .{
+        .id = "fixture",
+        .label = "fixture",
+        .parser = parser,
+        .fidelity = .summary,
+        .metrics = .{ .prefill = "prefill_tps", .decode = "decode_tps" },
+        .argv = &.{"fixture"},
+    };
+}
+
+/// Every repetition of the largest comparison, at rates that follow from its
+/// arm and round.
+const LargestRun = struct {
+    parser: manifest_mod.Parser,
+    /// Counts what both of the comparison's allocators hold.
+    memory: *const testing.FailingAllocator,
+    summary: []u8,
+    held_max_bytes: usize = 0,
+
+    fn prefill(arm: usize, round: u8) f32 {
+        return @floatFromInt(100 * (arm + 1) + round);
+    }
+
+    fn decode(arm: usize, round: u8) f32 {
+        return @floatFromInt(10 * (arm + 1) + round);
+    }
+
+    fn send(context: *anyopaque, invocation: Invocation, sink: exec_client.Sink) anyerror!exec_client.Outcome {
+        const self: *LargestRun = @ptrCast(@alignCast(context));
+        self.held_max_bytes = @max(self.held_max_bytes, self.heldBytes());
+        const prefill_tps = prefill(invocation.arm, invocation.round);
+        const decode_tps = decode(invocation.arm, invocation.round);
+        if (self.parser == .zzz_binary) {
+            sink.write(sink.context, .stdout, std.mem.asBytes(&finalReport(prefill_tps, decode_tps)));
+        } else {
+            try longSummary(self.summary, prefill_tps, decode_tps);
+            sink.write(sink.context, .stdout, self.summary);
+        }
+        return .{ .kind = .exited, .reason = .none };
+    }
+
+    fn heldBytes(self: *const LargestRun) usize {
+        return self.memory.allocated_bytes - self.memory.freed_bytes;
+    }
+};
+
+test "the largest comparison holds its results, not its output" {
+    const summary = try testing.allocator.alloc(u8, parse_buffer_bytes);
+    defer testing.allocator.free(summary);
+    for ([_]manifest_mod.Parser{ .zzz_binary, .json_object }) |parser| {
+        var memory: testing.FailingAllocator = .init(testing.allocator, .{});
+        var arena: std.heap.ArenaAllocator = .init(memory.allocator());
+        defer arena.deinit();
+        var fixture: LargestRun = .{ .parser = parser, .memory = &memory, .summary = summary };
+        var plan = testPlan(.{ .reps = reps_max, .warmup = true });
+        plan.arms = &@as([arms_max]ArmPlan, @splat(testArm(parser)));
+
+        const result = try execute(memory.allocator(), arena.allocator(), plan, .{ .context = &fixture, .execute = LargestRun.send }, null);
+
+        // The 136 repetitions take 600 KiB. A parse buffer kept for each
+        // would take 34 MiB.
+        const limit_bytes = 2 * 1024 * 1024;
+        try testing.expect(fixture.held_max_bytes <= limit_bytes);
+        try testing.expect(fixture.heldBytes() <= limit_bytes);
+
+        for (result.arms, 1..) |arm, position| {
+            // Rounds 1 to 16 average 8.5; the warm-up is left out.
+            const base: f64 = @floatFromInt(position);
+            try testing.expectEqual(100 * base + 8.5, arm.prefill_tps.?);
+            try testing.expectEqual(10 * base + 8.5, arm.decode_tps.?);
+            try testing.expectEqual(17, arm.repetitions.len);
+            for (arm.repetitions, 0..) |repetition, round| {
+                try testing.expectEqual(Failure.none, repetition.failure);
+                try testing.expectEqual(round, repetition.round);
+                try testing.expectEqual(LargestRun.prefill(position - 1, repetition.round), repetition.sample.prefill_tps.?);
+                try testing.expectEqual(LargestRun.decode(position - 1, repetition.round), repetition.sample.decode_tps.?);
+            }
+        }
+    }
+}
+
+/// Answers each repetition with the next of `runs`.
+const Replay = struct {
+    runs: []const Run,
+    next: usize = 0,
+
+    const Run = struct {
+        stdout: []const u8,
+        telemetry: exec_client.Telemetry = .{},
+        /// What the repetition must come to.
+        failure: Failure = .none,
+        prefill_tps: ?f64 = null,
+        decode_tps: ?f64 = null,
+    };
+
+    fn send(context: *anyopaque, _: Invocation, sink: exec_client.Sink) anyerror!exec_client.Outcome {
+        const self: *Replay = @ptrCast(@alignCast(context));
+        const run = self.runs[self.next];
+        self.next += 1;
+        sink.write(sink.context, .stdout, run.stdout);
+        return .{ .kind = .exited, .reason = .none, .telemetry = run.telemetry };
+    }
+
+    /// Runs one arm once per entry of `runs` and checks what each came to.
+    fn check(self: *Replay, arena: std.mem.Allocator, parser: manifest_mod.Parser) !void {
+        var plan = testPlan(.{ .reps = @intCast(self.runs.len), .warmup = false });
+        plan.arms = &.{testArm(parser)};
+        const result = try execute(testing.allocator, arena, plan, .{ .context = self, .execute = send }, null);
+        for (self.runs, result.arms[0].repetitions, 1..) |run, repetition, round| {
+            errdefer std.debug.print("{s}, round {d}\n", .{ parser.label(), round });
+            try testing.expectEqual(run.failure, repetition.failure);
+            try testing.expectEqual(run.prefill_tps, repetition.sample.prefill_tps);
+            try testing.expectEqual(run.decode_tps, repetition.sample.decode_tps);
+        }
+    }
+};
+
+test "no repetition reads what an earlier one printed" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+
+    // One space past the limit: without it the document is whole.
+    const oversized = try testing.allocator.alloc(u8, parse_buffer_bytes + 1);
+    defer testing.allocator.free(oversized);
+    try longSummary(oversized[0..parse_buffer_bytes], 80, 40);
+    oversized[parse_buffer_bytes] = ' ';
+    const summary = "{\"prefill_tps\": 100, \"decode_tps\": 50}";
+    var json: Replay = .{
+        .runs = &.{
+            .{ .stdout = oversized[0..parse_buffer_bytes], .prefill_tps = 80, .decode_tps = 40 },
+            .{ .stdout = summary, .prefill_tps = 100, .decode_tps = 50 },
+            // The two bytes it lacks are where the last run left them.
+            .{ .stdout = summary[0 .. summary.len - 2], .failure = .malformed },
+            .{ .stdout = summary, .prefill_tps = 100, .decode_tps = 50 },
+            .{ .stdout = "", .failure = .malformed },
+            .{ .stdout = oversized, .failure = .output_too_large },
+            .{ .stdout = "{\"decode_tps\": 7}", .decode_tps = 7 },
+        },
+    };
+    try json.check(arena.allocator(), .json_object);
+
+    const report = std.mem.asBytes(&finalReport(100, 50));
+    const text: proto.TokenText = .{ .seq = 0, .byte_len = 0, .flags = proto.TokenText.flag_final };
+    const long = std.mem.asBytes(&text).* ++ std.mem.asBytes(&text).* ++ std.mem.asBytes(&finalReport(80, 40)).*;
+    var binary: Replay = .{ .runs = &.{
+        .{ .stdout = &long, .prefill_tps = 80, .decode_tps = 40 },
+        .{ .stdout = report, .prefill_tps = 100, .decode_tps = 50 },
+        .{ .stdout = report[0 .. report.len - 1], .failure = .no_result },
+        .{ .stdout = report, .prefill_tps = 100, .decode_tps = 50 },
+        .{ .stdout = "", .failure = .no_result },
+        .{ .stdout = "decode 50 tok/s\n", .failure = .malformed },
+        .{ .stdout = report, .prefill_tps = 100, .decode_tps = 50 },
+    } };
+    try binary.check(arena.allocator(), .zzz_binary);
+}
+
+test "a result holds no memory that running used, and its JSON is exact" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    var replay: Replay = .{ .runs = &.{
+        .{ .stdout = std.mem.asBytes(&finalReport(100, 20)) },
+        .{
+            .stdout = "{\"prefill_tps\": \"50.5\", \"decode_tps\": 10}",
+            .telemetry = .{ .swap_samples = 20, .swapped_out = true },
+        },
+    } };
+    var plan = testPlan(.{ .reps = 1, .warmup = false });
+    var arms = [_]ArmPlan{ plan.arms[0], plan.arms[1] };
+    arms[0].parser = .zzz_binary;
+    arms[0].profile = .zzz;
+    plan.arms = &arms;
+    plan.conditions = .linux;
+
+    // Written over before the result is read, so a slice into it would show.
+    const working = try testing.allocator.alloc(u8, 2 * parse_buffer_bytes);
+    defer testing.allocator.free(working);
+    var gpa: std.heap.FixedBufferAllocator = .init(working);
+    const result = try execute(gpa.allocator(), arena.allocator(), plan, .{ .context = &replay, .execute = Replay.send }, null);
+    @memset(working, 'x');
+
+    var output: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer output.deinit();
+    try writeJson(&output.writer, result);
+    try testing.expectEqualStrings(@embedFile("testdata/comparison-result.json"), output.written());
 }

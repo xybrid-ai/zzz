@@ -28,6 +28,8 @@ pub const Work = struct {
     ambiguous: bool = false,
 };
 
+/// Refers to no memory outside itself: a sample outlives the buffer and the
+/// document it was read from.
 pub const Sample = struct {
     prefill_work: Work = .{},
     decode_work: Work = .{},
@@ -45,6 +47,21 @@ pub const Sample = struct {
         return self.prefill_tps != null and self.decode_tps != null;
     }
 };
+
+comptime {
+    std.debug.assert(!holdsPointer(Sample));
+}
+
+fn holdsPointer(comptime T: type) bool {
+    return switch (@typeInfo(T)) {
+        .bool, .int, .float => false,
+        .optional => |optional| holdsPointer(optional.child),
+        .@"struct" => |info| for (info.fields) |field| {
+            if (holdsPointer(field.type)) break true;
+        } else false,
+        else => true,
+    };
+}
 
 /// What a streaming adapter knows mid-run. Summary adapters never
 /// produce one, which is exactly the distinction the UI labels.
@@ -88,7 +105,8 @@ pub const Parser = struct {
     expect: Expect,
     /// Caller-owned scratch. Must hold a whole `proto` frame for the
     /// streaming parser, and the engine's whole summary output for the
-    /// others.
+    /// others. What it held before does not matter, as only bytes pushed to
+    /// this parser are read, and it can be reused once `finish` returns.
     buffer: []u8,
     len: usize = 0,
     overflow: bool = false,
@@ -138,6 +156,8 @@ pub const Parser = struct {
         }
     }
 
+    /// `arena` takes what parsing a summary allocates. The sample refers to
+    /// none of it, so it can be freed as soon as this returns.
     pub fn finish(self: *Parser, exit_code: i32, arena: std.mem.Allocator) Error!Sample {
         if (exit_code != 0) return error.NonZeroExit;
         if (self.overflow) return error.OutputTooLarge;
@@ -418,8 +438,8 @@ test "zzz-binary reports progress and takes its result from the final report" {
 }
 
 test "zzz-binary reads frames from a buffer at any alignment" {
-    // A run's arena hands out byte-aligned buffers: one odd-sized string
-    // allocated before it, and every frame in it sits off its alignment.
+    // The buffer is plain bytes: nothing promises that a frame in it sits
+    // at its alignment.
     var storage: [proto.max_frame_bytes + 1]u8 align(8) = undefined;
     var parser = testParser(.zzz_binary, storage[1..]);
     const final = reportBytes(2, 236.75, 48.5);

@@ -406,7 +406,7 @@ pub fn runComparison(
         .busy_notice = ProbeTransport.waitingNotice(&plan.device),
         .busy_waited_ms = prepared.busy_waited_ms,
     };
-    const result = try comparison.execute(arena, plan, transport.transport(), receipt.recorder());
+    const result = try comparison.execute(gpa, arena, plan, transport.transport(), receipt.recorder());
     // The measurements are done; losing the receipt is diagnostic loss,
     // not a reason to throw away the only remaining copy of the numbers.
     receipt.writeResult(result) catch |err| {
@@ -474,6 +474,7 @@ pub fn runComparisonScreen(
     if (raw_tty.enabled) tui.terminal.drainStdin();
 
     var worker: ComparisonWorker = .{
+        .gpa = gpa,
         .arena = arena,
         .plan = prepared.plan,
         .connection = &prepared.connection,
@@ -554,6 +555,7 @@ fn waitForKey() void {
 /// Runs the coordinator off the render loop. Owns nothing the UI thread
 /// touches except through `LiveComparison`'s mutex.
 const ComparisonWorker = struct {
+    gpa: std.mem.Allocator,
     arena: std.mem.Allocator,
     plan: comparison.Plan,
     connection: *exec_client.Connection,
@@ -572,6 +574,7 @@ const ComparisonWorker = struct {
             .busy_stop = .{ .context = self.live, .requested = LiveComparison.stopRequested },
         };
         self.result = comparison.execute(
+            self.gpa,
             self.arena,
             self.plan,
             transport.transport(),
@@ -1069,7 +1072,7 @@ test "comparison headless output, live view and receipt agree on depth and inval
         var live: LiveComparison = .{ .io = testing.io, .receipt = &receipt };
         live.seed(plan);
         var fixture: Fixture = .{ .truncate = truncate };
-        const result = try comparison.execute(a, plan, .{ .context = &fixture, .execute = Fixture.send }, live.recorder());
+        const result = try comparison.execute(testing.allocator, a, plan, .{ .context = &fixture, .execute = Fixture.send }, live.recorder());
         live.markDone(result, receipt.root);
         const view = live.snapshot();
         try receipt.writeResult(result);
