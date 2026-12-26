@@ -974,7 +974,7 @@ test "a phone that stops answering is neither free of probes nor sent a file" {
     try tool.tmp.dir.writeFile(io, .{ .sub_path = "zzzprobe", .data = "example" });
     const local = try tool.tmp.dir.realPathFileAlloc(io, "zzzprobe", gpa);
     defer gpa.free(local);
-    var adb: android.Adb = .{ .query_ms = 100, .hash_ms = 100, .environ_map = &tool.environ, .quiet = true };
+    var adb: android.Adb = .{ .query_ms = 100, .hash_ms = 100, .environ_map = &tool.environ, .on_timeout = null };
     const running: RunningProbe = .{ .pid = "4830", .path = "/data/local/tmp/zzzprobe", .engine = "/data/local/tmp/zzz" };
     try std.testing.expectError(error.AdbTimeout, portHeld(gpa, io, adb, "test0001", "tcp:1"));
     try std.testing.expectError(error.AdbTimeout, reuseDecisionFor(gpa, io, adb, "test0001", running, local, local));
@@ -1005,7 +1005,7 @@ test "a binary replaces the phone's only once all of it is there" {
     try tool.tmp.dir.writeFile(io, .{ .sub_path = "zzzprobe", .data = "example" });
     const local = try tool.tmp.dir.realPathFileAlloc(io, "zzzprobe", gpa);
     defer gpa.free(local);
-    const adb: android.Adb = .{ .query_ms = 5000, .hash_ms = 5000, .upload_idle_ms = 100, .upload_look_ms = 10, .environ_map = &tool.environ, .quiet = true };
+    const adb: android.Adb = .{ .query_ms = 5000, .hash_ms = 5000, .upload_idle_ms = 100, .upload_look_ms = 10, .environ_map = &tool.environ, .on_timeout = null };
     try std.testing.expectError(error.UploadStalled, pushVerified(gpa, io, adb, "test0001", local, "/data/local/tmp/stalls"));
     try std.testing.expectEqual(@as(usize, 0), try tool.calls("shell mv"));
     try std.testing.expectEqual(@as(usize, 0), try tool.calls("shell chmod"));

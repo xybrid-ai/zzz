@@ -12,7 +12,10 @@ const device = @import("device.zig");
 const Peer = @import("../peer.zig").Peer;
 const process = @import("../process.zig");
 const remote_digest = @import("../remote_digest.zig");
-const StandIn = @import("../stand_in.zig").StandIn;
+const stand_in = @import("../stand_in.zig");
+
+const StandIn = stand_in.StandIn;
+const TimeoutReport = stand_in.TimeoutReport;
 
 /// On-device port the probe is expected to listen on. Matches
 /// zzzprobe's default. A per-device override would be a flag if
@@ -38,12 +41,11 @@ pub const Adb = struct {
     /// Between two looks at how much of an upload has arrived.
     upload_look_ms: u32 = 250,
     environ_map: ?*const std.process.Environ.Map = null,
-    /// Leaves a command that runs out of time to its caller to report.
-    quiet: bool = false,
+    on_timeout: ?process.OnTimeout = process.reportTimeout,
 };
 
 /// One adb command to its exit; the caller frees the output. `AdbTimeout`,
-/// reported here, says the device or adb itself has stopped answering, which
+/// which `adb.on_timeout` is told of first, says the device or adb itself has stopped answering, which
 /// is not the device saying no.
 pub fn run(
     gpa: std.mem.Allocator,
@@ -60,7 +62,7 @@ pub fn run(
     }) catch |err| switch (err) {
         error.ProgramMissing => error.AdbMissing,
         error.Timeout => {
-            if (!adb.quiet) process.reportTimeout(argv, timeout_ms);
+            if (adb.on_timeout) |report| report(argv, timeout_ms);
             return error.AdbTimeout;
         },
         else => |e| e,
@@ -419,7 +421,7 @@ const Arriving = struct {
         // is no news: the upload's own end says more.
         var adb = self.adb;
         adb.query_ms = @min(adb.query_ms, left_ms);
-        adb.quiet = true;
+        adb.on_timeout = null;
         const size = fileSize(self.gpa, self.io, adb, self.serial, self.path) catch |err| switch (err) {
             error.OutOfMemory, error.Canceled => |e| return e,
             // Not there yet, or no answer: the last size stands.
@@ -547,7 +549,7 @@ test "running out of memory is not a missing adb, nor a phone without a probe" {
 /// `tool` for adb, with time for an answer and none to spare for an upload
 /// that stops.
 fn standInAdb(tool: *const StandIn) Adb {
-    return .{ .query_ms = 5000, .hash_ms = 5000, .upload_idle_ms = 100, .upload_look_ms = 10, .environ_map = &tool.environ, .quiet = true };
+    return .{ .query_ms = 5000, .hash_ms = 5000, .upload_idle_ms = 100, .upload_look_ms = 10, .environ_map = &tool.environ, .on_timeout = TimeoutReport.keep };
 }
 
 test "a wedged adb is a failure of adb, not a desk without phones" {
@@ -569,6 +571,8 @@ test "a wedged adb is a failure of adb, not a desk without phones" {
     const started = process.now();
     try std.testing.expectError(error.AdbDevicesFailed, scanWith(gpa, arena, io, adb));
     try std.testing.expect(process.now() - started < 2 * std.time.ns_per_s);
+    // It fails like any other failed list, so what went wrong is said here.
+    try std.testing.expectEqualStrings("zzzbench: `adb devices -l` did not answer within 0 s\n", TimeoutReport.take());
     adb.query_ms = 5000;
     for ([_][]const u8{ "flood", "fail" }) |does| {
         try tool.environ.put("STAND_IN_DOES", does);
@@ -628,6 +632,7 @@ test "a phone that stops answering stays listed, with nothing known about it" {
     adb.query_ms = 5000;
     adb.hash_ms = 50;
     try std.testing.expectError(error.AdbTimeout, sha256(gpa, std.testing.io, adb, "test0001", "/data/example"));
+    try std.testing.expectEqualStrings("zzzbench: `adb -s test0001 shell sha256sum /data/example` did not answer within 0 s\n", TimeoutReport.take());
     try tool.expectNothingLeft();
 }
 
@@ -635,8 +640,6 @@ test "a phone that stops answering stays listed, with nothing known about it" {
 const Arrivals = struct {
     count: usize = 0,
     last: u64 = 0,
-    /// Fewer bytes than the look before.
-    fell: bool = false,
 
     fn sink(self: *Arrivals) UploadProgress {
         return .{ .context = self, .arrived = arrived };
@@ -644,7 +647,6 @@ const Arrivals = struct {
 
     fn arrived(context: *anyopaque, bytes: u64) void {
         const self: *Arrivals = @ptrCast(@alignCast(context));
-        self.fell = self.fell or bytes < self.last;
         self.last = bytes;
         self.count += 1;
     }
@@ -671,39 +673,39 @@ test "an upload that stops arriving is ended, also when the phone stops answerin
         try std.testing.expect(elapsed >= 100 * std.time.ns_per_ms and elapsed < 2 * std.time.ns_per_s);
         try std.testing.expect(arrivals.count > 0);
         try std.testing.expect(arrivals.last == 0 or std.mem.endsWith(u8, remote, "stopped"));
+        // A look without an answer is not news to anyone.
+        try std.testing.expectEqualStrings("", TimeoutReport.take());
     }
     try tool.expectNothingLeft();
 }
 
-test "an upload that keeps arriving outlasts its idle limit" {
-    const gpa = std.testing.allocator;
-    const io = std.testing.io;
-    // A larger file from an earlier upload is there at first. Then each look
-    // finds one byte more, and at the twelfth the upload is done.
+test "a look at an upload has news only when more of it has arrived" {
+    // A larger file from an earlier upload is there at first, and once the
+    // phone does not say.
     var tool: StandIn = try .init("adb",
-        \\looks=0
-        \\looked() { [ ! -e "$STAND_IN/looks" ] || read looks <"$STAND_IN/looks"; }
-        \\case "$*" in
-        \\  *" stat "*)
-        \\    looked; looks=$((looks+1)); echo $looks >"$STAND_IN/looks.new"
-        \\    mv "$STAND_IN/looks.new" "$STAND_IN/looks"
-        \\    [ $looks -gt 1 ] || looks=1000
-        \\    echo $looks ;;
-        \\  *)
-        \\    until [ $looks -ge 12 ]; do sleep 0.02; looked; done
-        \\    echo '/example: 1 file pushed' ;;
+        \\echo >>"$STAND_IN/looks"; looks=0
+        \\while read -r _; do looks=$((looks+1)); done <"$STAND_IN/looks"
+        \\case $looks in
+        \\  1) echo 1000 ;;
+        \\  2 | 3) echo 2 ;;
+        \\  5) exit 1 ;;
+        \\  *) echo 3 ;;
         \\esac
     );
     defer tool.deinit();
-    var adb = standInAdb(&tool);
-    adb.upload_idle_ms = 400;
-    adb.upload_look_ms = 40;
     var arrivals: Arrivals = .{};
-    const started = process.now();
-    try push(gpa, io, adb, "test0001", "/example", "/data/example.upload", arrivals.sink());
-    try std.testing.expect(process.now() - started >= 400 * std.time.ns_per_ms);
-    try std.testing.expect(arrivals.fell);
-    try std.testing.expect(arrivals.count >= 11 and arrivals.last >= 11);
+    var arriving: Arriving = .{
+        .gpa = std.testing.allocator,
+        .io = std.testing.io,
+        .adb = standInAdb(&tool),
+        .serial = "test0001",
+        .path = "/data/example.upload",
+        .progress = arrivals.sink(),
+    };
+    for ([_]bool{ true, false, false, true, false, false }, [_]u64{ 1000, 2, 2, 3, 3, 3 }) |news, size| {
+        try std.testing.expectEqual(news, try Arriving.look(&arriving, 5000));
+        try std.testing.expectEqual(size, arrivals.last);
+    }
     try tool.expectNothingLeft();
 }
 

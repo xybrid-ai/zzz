@@ -11,7 +11,10 @@ const catalog = @import("model_catalog.zig");
 const device_picker = @import("device_picker.zig");
 const ssh_store = @import("ssh_store.zig");
 const ssh_transport = @import("ssh_transport.zig");
-const StandIn = @import("stand_in.zig").StandIn;
+const stand_in = @import("stand_in.zig");
+
+const StandIn = stand_in.StandIn;
+const TimeoutReport = stand_in.TimeoutReport;
 
 /// One entry per device the dashboard can drive, so this array and the
 /// device selection can never disagree about the cap.
@@ -715,6 +718,17 @@ const sample_model: catalog.Model = .{
     .source = .workspace,
 };
 
+/// Record in the cache under `cache_root` that test0001 already has
+/// `sample_model`, with a digest of 0xab bytes, from the workspace
+/// `/workspace`.
+fn writeSampleUpload(arena: std.mem.Allocator, cache_root: []const u8) !void {
+    var root_buf: [96]u8 = undefined;
+    const remote_path = try std.fmt.allocPrint(arena, "{s}/models/abababababab/Demo-1B-Q4_0.gguf", .{bootstrap_android.remoteWorkspacePath("/workspace", &root_buf)});
+    try writeCache(std.testing.allocator, std.testing.io, try cachePath(arena, cache_root), &.{
+        .{ .serial = "test0001", .sha256 = "ab" ** 32, .remote_path = remote_path, .size_bytes = sample_model.size_bytes },
+    });
+}
+
 test "running out of memory while asking a device what it has uploads nothing" {
     const failing_io = @import("failing_io.zig");
     const gpa = std.testing.allocator;
@@ -724,14 +738,10 @@ test "running out of memory while asking a device what it has uploads nothing" {
     const digest: [32]u8 = @splat(0xab);
 
     // An earlier upload the cache records: its size is asked, not its digest.
-    var root_buf: [96]u8 = undefined;
-    const recorded = try std.fmt.allocPrint(arena, "{s}/models/abababababab/Demo-1B-Q4_0.gguf", .{bootstrap_android.remoteWorkspacePath("/workspace", &root_buf)});
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     const cached_root = try tmp.dir.realPathFileAlloc(std.testing.io, ".", arena);
-    try writeCache(gpa, std.testing.io, try cachePath(arena, cached_root), &.{
-        .{ .serial = "test0001", .sha256 = "ab" ** 32, .remote_path = recorded, .size_bytes = sample_model.size_bytes },
-    });
+    try writeSampleUpload(arena, cached_root);
 
     ssh_transport.setClient(.{ .path = "/usr/bin/ssh", .failure = null });
     defer ssh_transport.setClient(.{});
@@ -769,14 +779,22 @@ test "a phone that stops answering is not sent the model" {
     const io = std.testing.io;
     var arena_state = std.heap.ArenaAllocator.init(gpa);
     defer arena_state.deinit();
+    const arena = arena_state.allocator();
     var tool: StandIn = try .init("adb", "case \"$*\" in *mkdir*) ;; *) exec sleep 30 ;; esac");
     defer tool.deinit();
-    const adb: android.Adb = .{ .query_ms = 5000, .hash_ms = 100, .environ_map = &tool.environ, .quiet = true };
     const started = process.now();
-    try std.testing.expectError(error.AdbTimeout, prepareAndroid(gpa, arena_state.allocator(), io, adb, "/workspace", tool.dir, "test0001", sample_model, @splat(0xab), null));
-    try std.testing.expect(process.now() - started < 2 * std.time.ns_per_s);
-    try std.testing.expectEqual(@as(usize, 1), try tool.calls("sha256sum"));
+    // Nothing is known of the phone, so it is asked for the file's digest.
+    var adb: android.Adb = .{ .query_ms = 5000, .hash_ms = 100, .environ_map = &tool.environ, .on_timeout = TimeoutReport.keep };
+    try std.testing.expectError(error.AdbTimeout, prepareAndroid(gpa, arena, io, adb, "/workspace", tool.dir, "test0001", sample_model, @splat(0xab), null));
+    try std.testing.expect(std.mem.indexOf(u8, TimeoutReport.take(), " shell sha256sum ") != null);
+    // The cache has an earlier upload, so the file's size is enough.
+    try writeSampleUpload(arena, tool.dir);
+    adb.query_ms = 300;
+    adb.hash_ms = 5000;
+    try std.testing.expectError(error.AdbTimeout, prepareAndroid(gpa, arena, io, adb, "/workspace", tool.dir, "test0001", sample_model, @splat(0xab), null));
+    try std.testing.expect(std.mem.indexOf(u8, TimeoutReport.take(), " shell stat ") != null);
     try std.testing.expectEqual(@as(usize, 0), try tool.calls(" push "));
+    try std.testing.expect(process.now() - started < 3 * std.time.ns_per_s);
     try tool.expectNothingLeft();
 }
 

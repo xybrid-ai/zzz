@@ -11,7 +11,10 @@ const tui = @import("tuiz");
 const device = @import("device.zig");
 const Peer = @import("../peer.zig").Peer;
 const process = @import("../process.zig");
-const StandIn = @import("../stand_in.zig").StandIn;
+const stand_in = @import("../stand_in.zig");
+
+const StandIn = stand_in.StandIn;
+const TimeoutReport = stand_in.TimeoutReport;
 
 /// On-device port the iOS probe app is expected to listen on.
 /// Deliberately matches zzzprobe's default and Android's device port.
@@ -219,7 +222,7 @@ fn listDevicesJson(gpa: std.mem.Allocator, io: std.Io, query: process.Query) ![]
                 return error.DevicectlMissing;
             },
             error.Timeout => {
-                process.reportTimeout(&argv, query.timeout_ms);
+                if (query.on_timeout) |report| report(&argv, query.timeout_ms);
                 continue;
             },
             error.StreamTooLong => {
@@ -417,15 +420,16 @@ test "a wedged devicectl is asked again, and is a failure in the end" {
     var wedged: StandIn = try .init("xcrun", "echo '{'; exec sleep 30");
     defer wedged.deinit();
     const started = process.now();
-    try std.testing.expectError(error.DevicectlDevicesFailed, listDevicesJson(gpa, io, .{ .timeout_ms = 100, .environ_map = &wedged.environ }));
+    try std.testing.expectError(error.DevicectlDevicesFailed, listDevicesJson(gpa, io, .{ .timeout_ms = 100, .environ_map = &wedged.environ, .on_timeout = TimeoutReport.keep }));
     try std.testing.expect(process.now() - started < 2 * std.time.ns_per_s);
-    try std.testing.expectEqual(@as(usize, 3), try wedged.calls("devicectl -q list devices"));
+    try std.testing.expectEqual(@as(usize, 3), TimeoutReport.count);
+    try std.testing.expectEqualStrings("zzzbench: `xcrun devicectl -q list devices --json-output -` did not answer within 0 s\n", TimeoutReport.take());
     try wedged.expectNothingLeft();
 
     // It answers once it has been asked before.
     var waking: StandIn = try .init("xcrun", "[ $(wc -l <\"$STAND_IN/calls\") -gt 1 ] || exec sleep 30; printf '{}'");
     defer waking.deinit();
-    const list = try listDevicesJson(gpa, io, .{ .timeout_ms = 200, .environ_map = &waking.environ });
+    const list = try listDevicesJson(gpa, io, .{ .timeout_ms = 200, .environ_map = &waking.environ, .on_timeout = null });
     defer gpa.free(list);
     try std.testing.expectEqualStrings("{}", list);
     try waking.expectNothingLeft();

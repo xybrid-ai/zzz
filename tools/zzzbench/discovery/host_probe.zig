@@ -264,7 +264,7 @@ fn portHolders(gpa: std.mem.Allocator, arena: std.mem.Allocator, io: std.Io, end
     const result = process.capture(gpa, io, &argv, query.timeout_ms, query.environ_map) catch |err| switch (err) {
         error.OutOfMemory, error.Canceled => |e| return e,
         error.Timeout => {
-            process.reportTimeout(&argv, query.timeout_ms);
+            if (query.on_timeout) |tell| tell(&argv, query.timeout_ms);
             return null;
         },
         else => return null,
@@ -308,6 +308,10 @@ fn describe(
     const argv = [_][]const u8{ "env", "-u", "LC_ALL", "LC_TIME=C", "ps", "-o", "lstart=,args=", "-p", pid_text };
     const result = process.capture(gpa, io, &argv, query.timeout_ms, query.environ_map) catch |err| switch (err) {
         error.OutOfMemory, error.Canceled => |e| return e,
+        error.Timeout => {
+            if (query.on_timeout) |tell| tell(&argv, query.timeout_ms);
+            return null;
+        },
         else => return null,
     };
     defer result.deinit(gpa);
@@ -720,7 +724,7 @@ test "a probe that cannot be run is one that exited, and is reaped" {
     try stand_in.expectReaped(failure.started_pid);
 }
 
-test "a wedged lsof or ps leaves the reason unknown, and is ended" {
+test "a wedged lsof or ps leaves the reason unknown, is ended, and is named" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
     var arena_state = std.heap.ArenaAllocator.init(gpa);
@@ -729,11 +733,13 @@ test "a wedged lsof or ps leaves the reason unknown, and is ended" {
     var lsof: stand_in.StandIn = try .init("lsof", "echo p4830; exec sleep 30");
     defer lsof.deinit();
     const started = process.now();
-    try std.testing.expectEqual(@as(?Holders, null), try portHolders(gpa, arena, io, "tcp:7779", .{ .timeout_ms = 100, .environ_map = &lsof.environ }));
+    try std.testing.expectEqual(@as(?Holders, null), try portHolders(gpa, arena, io, "tcp:7779", .{ .timeout_ms = 100, .environ_map = &lsof.environ, .on_timeout = stand_in.TimeoutReport.keep }));
+    try std.testing.expectEqualStrings("zzzbench: `lsof -nP -iTCP:7779 -FpcnT` did not answer within 0 s\n", stand_in.TimeoutReport.take());
     try lsof.expectNothingLeft();
     var ps: stand_in.StandIn = try .init("ps", "exec sleep 30");
     defer ps.deinit();
-    try std.testing.expectEqual(@as(?Detail, null), try describe(gpa, arena, io, 4830, .{ .timeout_ms = 100, .environ_map = &ps.environ }));
+    try std.testing.expectEqual(@as(?Detail, null), try describe(gpa, arena, io, 4830, .{ .timeout_ms = 100, .environ_map = &ps.environ, .on_timeout = stand_in.TimeoutReport.keep }));
+    try std.testing.expectEqualStrings("zzzbench: `env -u LC_ALL LC_TIME=C ps -o lstart=,args= -p 4830` did not answer within 0 s\n", stand_in.TimeoutReport.take());
     try ps.expectNothingLeft();
     try std.testing.expect(process.now() - started < 2 * std.time.ns_per_s);
 }

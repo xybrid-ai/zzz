@@ -183,7 +183,12 @@ pub const RunOptions = struct {
 pub const Query = struct {
     timeout_ms: u32 = query_timeout_ms,
     environ_map: ?*const std.process.Environ.Map = null,
+    on_timeout: ?OnTimeout = reportTimeout,
 };
+
+/// Told of a command that ran out of time. Null, where one is expected, leaves
+/// it to the caller to say so.
+pub const OnTimeout = *const fn (argv: []const []const u8, timeout_ms: u32) void;
 
 /// `argv` to its exit, both streams collected; the caller frees them. However
 /// this returns, the child has been ended and reaped. Its limits are errors of
@@ -246,10 +251,19 @@ fn nanoseconds(ms: u32) i128 {
 }
 
 /// Say on stderr that `argv` ran out of time, for a caller whose own error
-/// cannot. A device chose part of it, so it is sanitized.
+/// cannot.
 pub fn reportTimeout(argv: []const []const u8, timeout_ms: u32) void {
+    var buf: [512]u8 = undefined;
+    var line: std.Io.Writer = .fixed(&buf);
+    writeTimeout(&line, argv, timeout_ms) catch {};
+    std.debug.print("{s}", .{line.buffered()});
+}
+
+/// The line `reportTimeout` prints. A device chose part of `argv`, so it is
+/// sanitized.
+pub fn writeTimeout(writer: *std.Io.Writer, argv: []const []const u8, timeout_ms: u32) std.Io.Writer.Error!void {
     var buf: [256]u8 = undefined;
-    std.debug.print("zzzbench: `{s}` did not answer within {d} s\n", .{ commandLine(&buf, argv), timeout_ms / std.time.ms_per_s });
+    try writer.print("zzzbench: `{s}` did not answer within {d} s\n", .{ commandLine(&buf, argv), timeout_ms / std.time.ms_per_s });
 }
 
 /// `argv` joined by spaces, sanitized, as much of it as fits.
@@ -821,6 +835,10 @@ test "a command that ran out of time is named without what a device put in it" {
     // As much as fits, and no more.
     const long: [300]u8 = @splat('x');
     try std.testing.expectEqual(@as(usize, 256), commandLine(&buf, &.{ "tool", &long }).len);
+    var line_buf: [512]u8 = undefined;
+    var line: std.Io.Writer = .fixed(&line_buf);
+    try writeTimeout(&line, &.{ "adb", "devices", "-l" }, query_timeout_ms);
+    try std.testing.expectEqualStrings("zzzbench: `adb devices -l` did not answer within 10 s\n", line.buffered());
 }
 
 test "100 bad executable launches leave no owned zombies or descriptors" {

@@ -88,6 +88,32 @@ pub const StandIn = struct {
     }
 };
 
+/// `keep` stands in for `process.reportTimeout`, and keeps what that would
+/// have said.
+pub const TimeoutReport = struct {
+    /// How many there have been since the last `take`.
+    pub var count: usize = 0;
+    var buf: [512]u8 = undefined;
+    var len: usize = 0;
+
+    pub fn keep(argv: []const []const u8, timeout_ms: u32) void {
+        var line: std.Io.Writer = .fixed(&buf);
+        process.writeTimeout(&line, argv, timeout_ms) catch {};
+        len = line.end;
+        count += 1;
+    }
+
+    /// The last line kept, and only once; "" when there is none. Valid until
+    /// the next is.
+    pub fn take() []const u8 {
+        defer {
+            len = 0;
+            count = 0;
+        }
+        return buf[0..len];
+    }
+};
+
 /// `pid` was this process's child and is no longer: neither running nor a
 /// zombie.
 pub fn expectReaped(pid: std.posix.pid_t) !void {
