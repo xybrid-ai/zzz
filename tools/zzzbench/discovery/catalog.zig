@@ -1,5 +1,5 @@
-//! Unified, best-effort device inventory. A missing transport tool does
-//! not hide devices from the other transports.
+//! Unified, best-effort device inventory. A missing or failing transport
+//! tool does not hide devices from the other transports.
 
 const std = @import("std");
 
@@ -11,6 +11,27 @@ const ssh_config = @import("ssh_config.zig");
 const wire = @import("../wire.zig");
 
 pub const Filter = enum { all, android, ios, host, linux };
+
+/// What a scan found.
+pub const Inventory = struct {
+    candidates: []device.Candidate,
+    unlisted: Unlisted = .{},
+};
+
+/// The platforms whose tool is installed but failed to list its devices: some
+/// may be attached all the same.
+pub const Unlisted = struct {
+    android: bool = false,
+    ios: bool = false,
+
+    /// What to tell whoever chooses among the devices that were found.
+    pub fn notice(self: Unlisted) ?[]const u8 {
+        if (self.android and self.ios) return "adb and devicectl both failed — Android phones, iPhones and iPads are not listed";
+        if (self.android) return "adb failed — Android phones are not listed";
+        if (self.ios) return "devicectl failed — iPhones and iPads are not listed";
+        return null;
+    }
+};
 
 /// `ssh_hosts` are the configured Linux hosts (`ssh.configuredHosts`).
 /// They are listed but never contacted beyond one identity query.
@@ -24,13 +45,15 @@ pub fn scan(
     filter: Filter,
     ssh_hosts: []const []const u8,
     config_hosts: []const ssh_config.Host,
-) ![]device.Candidate {
+) !Inventory {
     var candidates: std.ArrayListUnmanaged(device.Candidate) = .empty;
     defer candidates.deinit(gpa);
+    var unlisted: Unlisted = .{};
 
     if (filter == .all or filter == .android) {
         const found = android.scan(gpa, arena, io) catch |err| android_failure: {
             try handleScannerFailure(filter, .android, err);
+            unlisted.android = err != error.AdbMissing;
             break :android_failure &.{};
         };
         try candidates.appendSlice(gpa, found);
@@ -38,6 +61,7 @@ pub fn scan(
     if (filter == .all or filter == .ios) {
         const found = ios.scan(gpa, arena, io) catch |err| ios_failure: {
             try handleScannerFailure(filter, .ios, err);
+            unlisted.ios = err != error.DevicectlMissing;
             break :ios_failure null;
         };
         if (found) |slice| {
@@ -62,7 +86,7 @@ pub fn scan(
     if (filter == .all or filter == .linux) {
         for (config_hosts) |host| try candidates.append(gpa, try ssh.configRow(arena, host));
     }
-    return try arena.dupe(device.Candidate, candidates.items);
+    return .{ .candidates = try arena.dupe(device.Candidate, candidates.items), .unlisted = unlisted };
 }
 
 /// The SSH config rows among `candidates`, by index.
@@ -165,6 +189,34 @@ test "all-platform discovery tolerates one scanner failure" {
     try handleScannerFailure(.all, .ios, error.DevicectlMissing);
     try std.testing.expectError(error.OutOfMemory, handleScannerFailure(.all, .android, error.OutOfMemory));
     try std.testing.expectError(error.Canceled, handleScannerFailure(.all, .ios, error.Canceled));
+}
+
+test "a listing says which tools failed, and nothing of those not installed" {
+    const failing_io = @import("../failing_io.zig");
+    const gpa = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    // adb lists no phone, or fails, or is missing; devicectl is missing, too.
+    const no_phone = try scan(gpa, arena, failing_io.spawnAfter(&.{"echo 'List of devices attached'"}, error.FileNotFound), .all, &.{}, &.{});
+    try std.testing.expectEqual(Unlisted{}, no_phone.unlisted);
+    const failed = try scan(gpa, arena, failing_io.spawnAfter(&.{"exit 1"}, error.FileNotFound), .all, &.{}, &.{});
+    try std.testing.expectEqual(Unlisted{ .android = true }, failed.unlisted);
+    const missing = try scan(gpa, arena, failing_io.spawn(error.FileNotFound), .all, &.{}, &.{});
+    try std.testing.expectEqual(Unlisted{}, missing.unlisted);
+    // This Mac is found whatever becomes of the others.
+    for ([_]Inventory{ no_phone, failed, missing }) |inventory| {
+        try std.testing.expectEqual(@as(usize, 1), inventory.candidates.len);
+        try std.testing.expectEqualStrings("localhost", inventory.candidates[0].id);
+    }
+    // adb is fine, and devicectl fails at each of its three attempts.
+    const no_iphone = try scan(gpa, arena, failing_io.spawnAfter(&.{ "echo 'List of devices attached'", "exit 1", "exit 1", "exit 1" }, error.FileNotFound), .all, &.{}, &.{});
+    try std.testing.expectEqual(Unlisted{ .ios = true }, no_iphone.unlisted);
+
+    try std.testing.expectEqual(@as(?[]const u8, null), (Unlisted{}).notice());
+    try std.testing.expectEqualStrings("adb failed — Android phones are not listed", failed.unlisted.notice().?);
+    try std.testing.expectEqualStrings("devicectl failed — iPhones and iPads are not listed", no_iphone.unlisted.notice().?);
+    try std.testing.expectEqualStrings("adb and devicectl both failed — Android phones, iPhones and iPads are not listed", (Unlisted{ .android = true, .ios = true }).notice().?);
 }
 
 test "an inventory that runs out of memory fails rather than list fewer devices" {

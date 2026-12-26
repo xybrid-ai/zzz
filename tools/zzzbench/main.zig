@@ -513,7 +513,8 @@ fn listDevices(
     const config_hosts = try ssh_config.hosts(gpa, arena, io, environ.get("HOME"), environ.get("XDG_CONFIG_HOME"), ssh_hosts);
     var search_status = device_picker.SearchStatus.begin(discovery_setup.searchScope(opts.platform, ssh_hosts.len + config_hosts.len > 0));
     defer search_status.clear();
-    const candidates = try catalog.scan(gpa, arena, io, discovery_setup.catalogFilter(opts.platform), ssh_hosts, config_hosts);
+    const inventory = try catalog.scan(gpa, arena, io, discovery_setup.catalogFilter(opts.platform), ssh_hosts, config_hosts);
+    const candidates = inventory.candidates;
     // A listing has no group to open: the SSH config hosts ssh reaches by
     // itself are asked now, a few at a time; those behind a ProxyCommand stay
     // unchecked, as they do until a launch.
@@ -529,6 +530,7 @@ fn listDevices(
         try catalog.writeTable(&stdout.interface, candidates);
     }
     try stdout.interface.flush();
+    if (inventory.unlisted.notice()) |notice| std.debug.print("zzzbench: {s}\n", .{notice});
 }
 
 /// A typed `ssh:` endpoint, set up as discovery sets up a host it finds.
@@ -1353,13 +1355,13 @@ const Session = struct {
         const ssh_hosts = try ssh_discovery.configuredHosts(self.allocator, scratch, self.io, self.home, self.config_home);
         const config_hosts = try ssh_config.hosts(self.allocator, scratch, self.io, self.home, self.config_home, ssh_hosts);
         const discovered = try catalog.scan(self.allocator, scratch, self.io, filter, ssh_hosts, config_hosts);
-        const candidates = try device_comparison.merge(scratch, current, discovered);
+        const candidates = try device_comparison.merge(scratch, current, discovered.candidates);
         var initial: device_picker.Selection = .{};
         for (0..current.len) |index| try initial.append(index);
         var checks = try ssh_checks.Checks.init(self.allocator, scratch, self.io, candidates);
         // Before `scratch` goes: no check may outlive the rows it reports into.
         defer checks.finish(candidates);
-        const picked = try device_picker.compare(scratch, candidates, initial, .{ .checks = &checks });
+        const picked = try device_picker.compare(scratch, candidates, initial, .{ .checks = &checks, .notice = discovered.unlisted.notice() });
         checks.finish(candidates);
         const selected = device_comparison.hostFirst(candidates, picked);
         try self.installComparisonDevices(current, candidates, selected);

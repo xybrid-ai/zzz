@@ -199,6 +199,14 @@ fn parseDevices(allocator: std.mem.Allocator, output: []const u8) ![]Device {
     return try devices.toOwnedSlice(allocator);
 }
 
+/// How xcrun exits when the selected developer tools have no devicectl: those
+/// of Xcode do, the Command Line Tools alone do not.
+const xcrun_no_such_tool = 72;
+
+fn reportMissing() void {
+    std.debug.print("zzzbench: --auto-ios requires Xcode's `xcrun devicectl`\n", .{});
+}
+
 /// CoreDevice sometimes needs a retry right after the phone is
 /// reconnected or unlocked, so this retries before reporting failure. Each
 /// attempt has the whole of `query`'s limit. The caller frees the list.
@@ -218,7 +226,7 @@ fn listDevicesJson(gpa: std.mem.Allocator, io: std.Io, query: process.Query) ![]
             .environ_map = query.environ_map,
         }) catch |err| switch (err) {
             error.ProgramMissing => {
-                std.debug.print("zzzbench: --auto-ios requires Xcode's `xcrun devicectl`\n", .{});
+                reportMissing();
                 return error.DevicectlMissing;
             },
             error.Timeout => {
@@ -243,6 +251,11 @@ fn listDevicesJson(gpa: std.mem.Allocator, io: std.Io, query: process.Query) ![]
             }
             gpa.free(devices_res.stderr);
             return devices_res.stdout;
+        }
+        if (devices_res.term == .exited and devices_res.term.exited == xcrun_no_such_tool) {
+            devices_res.deinit(gpa);
+            reportMissing();
+            return error.DevicectlMissing;
         }
 
         if (last_stdout) |s| gpa.free(s);
@@ -445,4 +458,9 @@ test "a list past any number of devices is a failure, and no xcrun is a missing 
     try tool.expectNothingLeft();
     try tool.environ.put("PATH", "/nonexistent-zzzbench");
     try std.testing.expectError(error.DevicectlMissing, listDevicesJson(gpa, io, .{ .environ_map = &tool.environ }));
+    // So is an xcrun that has no devicectl to run, and asking again is no use.
+    var bare: StandIn = try .init("xcrun", "echo 'xcrun: error: unable to find utility' >&2; exit 72");
+    defer bare.deinit();
+    try std.testing.expectError(error.DevicectlMissing, listDevicesJson(gpa, io, .{ .environ_map = &bare.environ }));
+    try std.testing.expectEqual(@as(usize, 1), try bare.calls("devicectl"));
 }
