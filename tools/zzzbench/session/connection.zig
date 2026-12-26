@@ -13,6 +13,7 @@ const net = @import("net_compat");
 const proto = @import("proto");
 const time_compat = @import("time_compat");
 
+const stand_in = @import("../stand_in.zig");
 const wire = @import("../wire.zig");
 
 /// The part of a connection that is the same for every probe. It owns no
@@ -34,13 +35,16 @@ pub const Link = struct {
 
     /// Connect to `endpoint`, read its Hello into `hello_buf` and ask for its
     /// hardware. The caller owns the socket and gives it back to `drop`. On
-    /// failure `hello_buf` may hold part of a Hello.
+    /// failure `hello_buf` is as it was: the last Hello stays on screen, and
+    /// slices of it stay in use, until another has arrived whole.
     pub fn open(
         self: *Link,
         endpoint: []const u8,
         hello_buf: *align(@alignOf(proto.Hello)) [@sizeOf(proto.Hello)]u8,
     ) !std.posix.fd_t {
-        const fd = try wire.connectAndReadHello(endpoint, hello_buf);
+        var latest: [@sizeOf(proto.Hello)]u8 align(@alignOf(proto.Hello)) = undefined;
+        const fd = try wire.connectAndReadHello(endpoint, &latest);
+        hello_buf.* = latest;
         wire.requestHardwareInfo(fd) catch {};
         // After the connect, which over SSH can take seconds.
         self.last_heard_ns = time_compat.nanoTimestamp();
@@ -141,7 +145,8 @@ pub const Link = struct {
 ///
 /// It must not move once `connect` has been called. The session's
 /// `engine.model` and everything else read out of `hello()` point into
-/// `hello_buf`, and stay valid until the next Hello or `deinit`.
+/// `hello_buf`. They stay valid until another Hello has arrived whole, or
+/// `deinit`: losing the connection, or failing to get it back, changes nothing.
 pub const Connection = struct {
     /// Borrowed: from the command line, or from the device set it is in.
     endpoint: []const u8,
@@ -305,58 +310,32 @@ test "a lost link waits twice as long after each failure, up to the limit" {
     try std.testing.expectEqual(2 * wire.reconnect_min_ms, link.backoff_ms);
 }
 
-/// A probe that takes one connection, sends `greeting` and reads what the
-/// bench says to that until it hangs up.
-const TestProbe = struct {
-    listener: net.fd_t,
-    greeting: []const u8,
-    received: [2 * @sizeOf(proto.HardwareInfoRequest)]u8 = undefined,
-    received_len: usize = 0,
-    failure: ?anyerror = null,
+/// `connect` or `tryReconnect` against `probe`, for as long as `connection` is
+/// open; the caller drops it, then joins the thread.
+fn greet(probe: *stand_in.Probe, greeting: []const u8) !std.Thread {
+    probe.greeting = greeting;
+    return std.Thread.spawn(.{}, stand_in.Probe.serve, .{probe});
+}
 
-    fn work(self: *TestProbe) void {
-        self.serve() catch |err| {
-            self.failure = err;
-        };
-    }
-
-    fn serve(self: *TestProbe) !void {
-        var pending = [_]std.posix.pollfd{.{ .fd = self.listener, .events = std.posix.POLL.IN, .revents = 0 }};
-        if (try std.posix.poll(&pending, 10_000) == 0) return error.NobodyConnected;
-        const fd = try net.accept(self.listener, null, null, 0);
-        defer net.close(fd);
-        if (try net.write(fd, self.greeting) != self.greeting.len) return error.ShortWrite;
-        while (self.received_len < self.received.len) {
-            const n = try std.posix.read(fd, self.received[self.received_len..]);
-            if (n == 0) return;
-            self.received_len += n;
-        }
-    }
-};
+fn testHello(device_name: []const u8, model_name: []const u8) proto.Hello {
+    var hello: proto.Hello = .{ .has_engine = 1 };
+    @memcpy(hello.device_name[0..device_name.len], device_name);
+    @memcpy(hello.model_name[0..model_name.len], model_name);
+    return hello;
+}
 
 test "a connection reads a Hello, asks for the hardware once, and is empty without one" {
-    var hello: proto.Hello = .{ .has_engine = 1 };
-    @memcpy(hello.device_name[0.."test-device".len], "test-device");
+    const hello = testHello("test-device", "");
     var foreign = hello;
     foreign.magic ^= 1;
+    var probe: stand_in.Probe = try .init();
+    defer probe.deinit();
     for ([_]struct { sent: *const proto.Hello, failure: ?anyerror }{
         .{ .sent = &hello, .failure = null },
         .{ .sent = &foreign, .failure = error.BadHelloMagic },
     }) |case| {
-        var tmp = std.testing.tmpDir(.{});
-        defer tmp.cleanup();
-        // Relative: a socket's path has little room.
-        var path_buf: [64]u8 = undefined;
-        const path = try std.fmt.bufPrint(&path_buf, ".zig-cache/tmp/{s}/probe.sock", .{tmp.sub_path});
-        const address: net.Address = try .initUnix(path);
-        const listener = try net.socket(std.posix.AF.UNIX, std.posix.SOCK.STREAM, 0);
-        defer net.close(listener);
-        try net.bind(listener, address.ptr(), address.len());
-        try net.listen(listener, 1);
-
-        var probe: TestProbe = .{ .listener = listener, .greeting = std.mem.asBytes(case.sent) };
-        const thread = try std.Thread.spawn(.{}, TestProbe.work, .{&probe});
-        var connection: Connection = .{ .endpoint = path };
+        const thread = try greet(&probe, std.mem.asBytes(case.sent));
+        var connection: Connection = .{ .endpoint = probe.endpoint };
         connection.link.read_pos = 8;
         connection.link.backoff_ms = wire.reconnect_max_ms;
         const failure: ?anyerror = if (connection.connect()) |_| null else |err| err;
@@ -369,13 +348,60 @@ test "a connection reads a Hello, asks for the hardware once, and is empty witho
         try std.testing.expectEqual(case.failure == null, connected);
         try std.testing.expectEqual(null, connection.sock_opt);
         if (case.failure != null) {
-            try std.testing.expectEqual(@as(usize, 0), probe.received_len);
+            try std.testing.expectEqualStrings("", probe.received());
+            try std.testing.expectEqualStrings("", proto.Hello.nameSlice(&connection.hello().device_name));
             continue;
         }
         const request: proto.HardwareInfoRequest = .{};
-        try std.testing.expectEqualSlices(u8, std.mem.asBytes(&request), probe.received[0..probe.received_len]);
+        try std.testing.expectEqualSlices(u8, std.mem.asBytes(&request), probe.received());
         try std.testing.expectEqualStrings("test-device", proto.Hello.nameSlice(&connection.hello().device_name));
         try std.testing.expectEqual(@as(usize, 0), connection.link.read_pos);
         try std.testing.expectEqual(wire.reconnect_min_ms, connection.link.backoff_ms);
     }
+}
+
+test "what was read out of the last Hello outlasts an attempt to connect that gets no other" {
+    const last = testHello("phone one", "Delta-4B");
+    const next = testHello("phone two", "Half-9B");
+    var foreign = next;
+    foreign.magic ^= 1;
+    var newer = next;
+    newer.version += 1;
+    var probe: stand_in.Probe = try .init();
+    defer probe.deinit();
+    var connection: Connection = .{ .endpoint = probe.endpoint };
+    defer connection.deinit();
+
+    const first = try greet(&probe, std.mem.asBytes(&last));
+    const connected = connection.connect();
+    connection.drop();
+    first.join();
+    try connected;
+    // As the session's `engine.model` keeps it.
+    const model = proto.Hello.nameSlice(&connection.hello().model_name);
+
+    for ([_][]const u8{
+        "",
+        std.mem.asBytes(&next)[0 .. @sizeOf(proto.Hello) - 1],
+        std.mem.asBytes(&foreign),
+        std.mem.asBytes(&newer),
+    }) |greeting| {
+        connection.link.retryNow();
+        const thread = try greet(&probe, greeting);
+        const reconnected = connection.tryReconnect();
+        connection.drop();
+        thread.join();
+        try std.testing.expectEqual(null, probe.failure);
+        try std.testing.expect(!reconnected);
+        try std.testing.expectEqualStrings("Delta-4B", model);
+        try std.testing.expectEqualSlices(u8, std.mem.asBytes(&last), std.mem.asBytes(connection.hello()));
+    }
+
+    connection.link.retryNow();
+    const thread = try greet(&probe, std.mem.asBytes(&next));
+    const reconnected = connection.tryReconnect();
+    connection.drop();
+    thread.join();
+    try std.testing.expect(reconnected);
+    try std.testing.expectEqualSlices(u8, std.mem.asBytes(&next), std.mem.asBytes(connection.hello()));
 }
