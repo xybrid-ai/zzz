@@ -104,6 +104,9 @@ zig build zzzbench -Doptimize=ReleaseFast -- --platform linux
 zig build zzzbench -Doptimize=ReleaseFast -- --devices ssh:my-pi
 ```
 
+Past 1024 aliases, or an unusually large set of included files, the rest of
+`~/.ssh/config` is left out and a message on stderr says so.
+
 An SSH host's ID is `ssh:` followed by its `ssh_hosts` entry or alias. Each host
 is asked once what it is, without prompting. A host that cannot be used stays
 listed with its reason:

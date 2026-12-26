@@ -7,6 +7,9 @@
 //! `/etc/ssh`, at most 16 deep). What an alias means, its address and how it
 //! is reached, comes from `ssh -G`: OpenSSH evaluates its own config, `Match`
 //! blocks and all, and nothing is guessed. Nothing is contacted.
+//!
+//! Reading is bounded (`Limits`). A config past a limit still lists what was
+//! read within it, and says once that hosts are missing.
 
 const std = @import("std");
 
@@ -32,7 +35,27 @@ pub const Error = error{ OutOfMemory, Canceled };
 
 /// OpenSSH's own include depth limit (`READCONF_MAX_DEPTH`).
 const max_depth = 16;
-const max_file_bytes = 1024 * 1024;
+
+/// Where reading stops, far past any config a person keeps: includes that
+/// fan out, or a glob over the wrong directory, end here. Each limit leaves
+/// out only what is past it.
+pub const Limits = struct {
+    /// Files read. Those past it are skipped.
+    files: usize = 1024,
+    /// Bytes of one file. A longer one is skipped whole: a host cut out of
+    /// its middle could be half a name.
+    file_bytes: usize = 1024 * 1024,
+    /// Bytes read in all, those of a file given up on included. A file that
+    /// does not fit in what is left is skipped.
+    total_bytes: usize = 4 * 1024 * 1024,
+    /// Paths one `Include` pattern stands for: the first in lexical order.
+    glob_matches: usize = 512,
+    /// Aliases listed, each of them an `ssh -G`: the first in file order.
+    aliases: usize = 1024,
+};
+
+pub const Limit = std.meta.FieldEnum(Limits);
+
 /// `ssh -G` reads config only, but a `Match exec` line runs a command.
 const resolve_timeout_ms = 2000;
 
@@ -55,25 +78,57 @@ pub fn hosts(
     configured: []const []const u8,
 ) Error![]const Host {
     const exclude = try excludePatterns(gpa, arena, io, home, config_home);
+    // Nothing would be listed, so nothing can be missing from the list.
+    if (contains(exclude, "*")) return &.{};
     var user_config_buf: [std.fs.max_path_bytes]u8 = undefined;
     const user_config: ?[]const u8 = if (home) |h|
         std.fmt.bufPrint(&user_config_buf, "{s}/.ssh/config", .{h}) catch null
     else
         null;
-    const aliases = try readAliases(arena, io, .{ .home = home, .user_config = user_config });
-    var kept: std.ArrayListUnmanaged(Host) = .empty;
-    for (aliases) |alias| {
-        if (contains(configured, alias) or excluded(exclude, alias)) continue;
-        try kept.append(arena, .{ .alias = alias });
+    const aliases = try readAliases(gpa, arena, io, .{
+        .home = home,
+        .user_config = user_config,
+        .configured = configured,
+        .exclude = exclude,
+    });
+    if (aliases.exceeded) |limit| {
+        var notice_buf: [256]u8 = undefined;
+        if (incompleteNotice(&notice_buf, limit)) |notice| std.debug.print("{s}", .{notice});
     }
-    try resolveAll(gpa, arena, io, kept.items);
+    const found = try arena.alloc(Host, aliases.names.len);
+    for (aliases.names, found) |alias, *host| host.* = .{ .alias = alias };
+    try resolveAll(gpa, arena, io, found);
     var listed: usize = 0;
-    for (kept.items) |host| {
+    for (found) |host| {
         if (isForge(host.alias) or isForge(host.hostname)) continue;
-        kept.items[listed] = host;
+        found[listed] = host;
         listed += 1;
     }
-    return kept.items[0..listed];
+    return found[0..listed];
+}
+
+/// Set once a listing has said that it is incomplete.
+var incomplete_said: std.atomic.Value(bool) = .init(false);
+
+/// The line that says hosts are missing and why, in `buf`; null when an
+/// earlier listing said so. The dashboard lists the hosts again each time
+/// its device picker opens.
+fn incompleteNotice(buf: []u8, limit: Limit) ?[]const u8 {
+    if (incomplete_said.swap(true, .acq_rel)) return null;
+    var writer: std.Io.Writer = .fixed(buf);
+    writeIncomplete(&writer, limit, .{}) catch {};
+    return writer.buffered();
+}
+
+fn writeIncomplete(writer: *std.Io.Writer, limit: Limit, limits: Limits) std.Io.Writer.Error!void {
+    try writer.writeAll("zzzbench: not every SSH config host is listed: ");
+    switch (limit) {
+        .files => try writer.print("more than {d} files are included\n", .{limits.files}),
+        .file_bytes => try writer.print("a file is larger than {d} KiB\n", .{limits.file_bytes / 1024}),
+        .total_bytes => try writer.print("the files are larger than {d} KiB together\n", .{limits.total_bytes / 1024}),
+        .glob_matches => try writer.print("an Include matches more than {d} files\n", .{limits.glob_matches}),
+        .aliases => try writer.print("there are more than {d} (ssh_config_exclude in config.toml hides some)\n", .{limits.aliases}),
+    }
 }
 
 /// `ssh_config_exclude` in config.toml: globs on the alias. `["*"]` lists
@@ -126,14 +181,28 @@ pub const Sources = struct {
     /// `~/.ssh/config`; null reads only the system file.
     user_config: ?[]const u8,
     system_config: []const u8 = "/etc/ssh/ssh_config",
+    /// Aliases listed elsewhere, and globs on those to hide: neither is
+    /// listed, nor counts as an alias.
+    configured: []const []const u8 = &.{},
+    exclude: []const []const u8 = &.{},
+    limits: Limits = .{},
 };
 
-/// Every concrete alias, in file order, each once.
-pub fn readAliases(arena: std.mem.Allocator, io: std.Io, sources: Sources) Error![]const []const u8 {
-    var reader: Reader = .{ .arena = arena, .io = io, .home = sources.home };
+pub const Aliases = struct {
+    names: []const []const u8,
+    /// The first limit something was left out for; null when nothing was.
+    exceeded: ?Limit = null,
+};
+
+/// Every concrete alias, in file order, each once. The names are left to
+/// `arena`; everything else read is freed before this returns.
+pub fn readAliases(gpa: std.mem.Allocator, arena: std.mem.Allocator, io: std.Io, sources: Sources) Error!Aliases {
+    var scratch = std.heap.ArenaAllocator.init(gpa);
+    defer scratch.deinit();
+    var reader: Reader = .{ .gpa = gpa, .arena = arena, .scratch = scratch.allocator(), .io = io, .sources = sources };
     if (sources.user_config) |path| try reader.readFile(path, .user, 0);
     try reader.readFile(sources.system_config, .system, 0);
-    return reader.aliases.items;
+    return .{ .names = reader.aliases.items, .exceeded = reader.exceeded };
 }
 
 const Scope = enum {
@@ -150,29 +219,89 @@ const Scope = enum {
 };
 
 const Reader = struct {
+    /// Freed by whoever takes from it: file texts, paths, matches.
+    gpa: std.mem.Allocator,
+    /// Owns `aliases`, the result.
     arena: std.mem.Allocator,
+    /// Owns what is remembered from file to file: `known` and `nearest`.
+    scratch: std.mem.Allocator,
     io: std.Io,
-    home: ?[]const u8,
+    sources: Sources,
     aliases: std.ArrayListUnmanaged([]const u8) = .empty,
-    /// Files being read, outermost first: an include of one of them is a cycle.
-    stack: [max_depth + 1][]const u8 = undefined,
-    stack_len: usize = 0,
+    /// The names in `aliases`, which owns them.
+    known: std.StringHashMapUnmanaged(void) = .empty,
+    /// The least depth each file was read at, by its resolved path. A
+    /// relative include in it depends on the scope, so each has its own.
+    nearest: std.EnumArray(Scope, std.StringHashMapUnmanaged(usize)) = .initFill(.empty),
+    files_read: usize = 0,
+    bytes_read: usize = 0,
+    exceeded: ?Limit = null,
+
+    /// Something was left out for `limit`. The first one is reported.
+    fn exceed(self: *Reader, limit: Limit) void {
+        if (self.exceeded == null) self.exceeded = limit;
+    }
 
     fn readFile(self: *Reader, path: []const u8, scope: Scope, depth: usize) Error!void {
         if (depth > max_depth) return;
-        for (self.stack[0..self.stack_len]) |open| {
-            if (std.mem.eql(u8, open, path)) return;
-        }
-        // A missing or unreadable file is skipped, as OpenSSH skips one.
-        const text = std.Io.Dir.cwd().readFileAlloc(self.io, path, self.arena, .limited(max_file_bytes)) catch |err| switch (err) {
-            error.OutOfMemory, error.Canceled => |e| return e,
-            else => return,
-        };
-        self.stack[self.stack_len] = path;
-        self.stack_len += 1;
-        defer self.stack_len -= 1;
+        const text = try self.readText(path, scope, depth) orelse return;
+        defer self.gpa.free(text);
         var lines = std.mem.splitScalar(u8, text, '\n');
         while (lines.next()) |line| try self.readLine(line, scope, depth);
+    }
+
+    /// The text of the file at `path`, owned by `gpa`; null when it has
+    /// nothing to add or is past a limit. A missing or unreadable file is
+    /// skipped, as OpenSSH skips one.
+    fn readText(self: *Reader, path: []const u8, scope: Scope, depth: usize) Error!?[]u8 {
+        const limits = self.sources.limits;
+        const file = std.Io.Dir.cwd().openFile(self.io, path, .{}) catch |err| switch (err) {
+            error.Canceled => return error.Canceled,
+            else => return null,
+        };
+        defer file.close(self.io);
+        if (!try self.adds(file, path, scope, depth)) return null;
+        if (self.files_read == limits.files) {
+            self.exceed(.files);
+            return null;
+        }
+        self.files_read += 1;
+        const room = @min(limits.file_bytes, limits.total_bytes - self.bytes_read);
+        var reader = file.reader(self.io, &.{});
+        // A read that reaches its limit fails, so one more byte is allowed
+        // for a file that fills its room exactly.
+        const text = reader.interface.allocRemaining(self.gpa, .limited(room + 1)) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.ReadFailed => return if (reader.err.? == error.Canceled) error.Canceled else null,
+            error.StreamTooLong => {
+                self.bytes_read += room;
+                self.exceed(if (room == limits.file_bytes) .file_bytes else .total_bytes);
+                return null;
+            },
+        };
+        self.bytes_read += text.len;
+        return text;
+    }
+
+    /// Whether reading `file` at `depth` can add an alias. Once read at that
+    /// depth or nearer the top it cannot: it listed its own, and followed
+    /// its includes at least as deep. A file still being read is always
+    /// nearer the top, so this also ends a cycle.
+    fn adds(self: *Reader, file: std.Io.File, path: []const u8, scope: Scope, depth: usize) Error!bool {
+        var resolved_buf: [std.fs.max_path_bytes]u8 = undefined;
+        const resolved = if (file.realPath(self.io, &resolved_buf)) |len| resolved_buf[0..len] else |err| switch (err) {
+            error.Canceled => return error.Canceled,
+            // Known by the name it was given, it is at worst read again.
+            else => path,
+        };
+        const nearest = self.nearest.getPtr(scope);
+        if (nearest.getPtr(resolved)) |least| {
+            if (least.* <= depth) return false;
+            least.* = depth;
+        } else {
+            try nearest.put(self.scratch, try self.scratch.dupe(u8, resolved), depth);
+        }
+        return true;
     }
 
     fn readLine(self: *Reader, raw: []const u8, scope: Scope, depth: usize) Error!void {
@@ -192,18 +321,25 @@ const Reader = struct {
         // machine and its containers through a local socket.
         if (pattern[0] == '.' or std.mem.indexOfScalar(u8, pattern, '/') != null) return;
         if (!ssh_transport.validHost(pattern)) return;
-        if (contains(self.aliases.items, pattern)) return;
-        try self.aliases.append(self.arena, try self.arena.dupe(u8, pattern));
+        if (self.known.contains(pattern)) return;
+        if (contains(self.sources.configured, pattern) or excluded(self.sources.exclude, pattern)) return;
+        if (self.aliases.items.len == self.sources.limits.aliases) return self.exceed(.aliases);
+        const alias = try self.arena.dupe(u8, pattern);
+        try self.aliases.append(self.arena, alias);
+        try self.known.put(self.scratch, alias, {});
     }
 
     fn include(self: *Reader, arg: []const u8, scope: Scope, depth: usize) Error!void {
         var base_buf: [std.fs.max_path_bytes]u8 = undefined;
-        const path = expandPath(self.arena, arg, self.home, scope.base(self.home, &base_buf)) catch |err| switch (err) {
+        const path = expandPath(self.gpa, arg, self.sources.home, scope.base(self.sources.home, &base_buf)) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
-            else => return,
+            error.NoHome => return,
         };
-        const files = try globPaths(self.arena, self.io, path);
-        for (files) |file| try self.readFile(file, scope, depth + 1);
+        defer self.gpa.free(path);
+        var files = try globPaths(self.gpa, self.io, path, self.sources.limits.glob_matches);
+        defer files.deinit();
+        if (files.dropped) self.exceed(.glob_matches);
+        for (files.paths.items) |file| try self.readFile(file, scope, depth + 1);
     }
 };
 
@@ -227,62 +363,101 @@ const Args = struct {
     pos: usize = 0,
     buf: [std.fs.max_path_bytes]u8 = undefined,
 
+    /// The next word, valid until the next call. An empty one (`""`) and one
+    /// longer than any path name neither a host nor a file, and are skipped.
     fn next(self: *Args) ?[]const u8 {
-        while (self.pos < self.text.len and (self.text[self.pos] == ' ' or self.text[self.pos] == '\t')) self.pos += 1;
-        if (self.pos >= self.text.len or self.text[self.pos] == '#') return null;
+        while (true) {
+            while (self.pos < self.text.len and (self.text[self.pos] == ' ' or self.text[self.pos] == '\t')) self.pos += 1;
+            if (self.pos >= self.text.len or self.text[self.pos] == '#') return null;
+            const len = self.unquote();
+            if (len > 0 and len <= self.buf.len) return self.buf[0..len];
+        }
+    }
+
+    /// Copy the word at `pos` to `buf`, as much of it as fits, without its
+    /// quotes. Returns its whole length.
+    fn unquote(self: *Args) usize {
         var len: usize = 0;
         var quote: ?u8 = null;
         while (self.pos < self.text.len) : (self.pos += 1) {
             const c = self.text[self.pos];
             if (quote) |q| {
-                if (c == q) quote = null else if (len < self.buf.len) {
-                    self.buf[len] = c;
-                    len += 1;
+                if (c == q) {
+                    quote = null;
+                    continue;
                 }
-                continue;
+            } else {
+                if (c == ' ' or c == '\t') break;
+                if (c == '"' or c == '\'') {
+                    quote = c;
+                    continue;
+                }
             }
-            if (c == ' ' or c == '\t') break;
-            if (c == '"' or c == '\'') {
-                quote = c;
-                continue;
-            }
-            if (len < self.buf.len) {
-                self.buf[len] = c;
-                len += 1;
-            }
+            if (len < self.buf.len) self.buf[len] = c;
+            len += 1;
         }
-        if (len == 0) return self.next();
-        return self.buf[0..len];
+        return len;
     }
 };
 
-/// `~/x` under the home directory; a relative path under `base`.
-fn expandPath(arena: std.mem.Allocator, arg: []const u8, home: ?[]const u8, base: ?[]const u8) ![]const u8 {
-    if (std.mem.eql(u8, arg, "~")) return arena.dupe(u8, home orelse return error.NoHome);
-    if (std.mem.startsWith(u8, arg, "~/")) return std.fmt.allocPrint(arena, "{s}/{s}", .{ home orelse return error.NoHome, arg[2..] });
-    if (std.fs.path.isAbsolute(arg)) return arena.dupe(u8, arg);
-    return std.fmt.allocPrint(arena, "{s}/{s}", .{ base orelse return error.NoHome, arg });
+/// `~/x` under the home directory; a relative path under `base`. The caller
+/// frees it.
+fn expandPath(gpa: std.mem.Allocator, arg: []const u8, home: ?[]const u8, base: ?[]const u8) error{ OutOfMemory, NoHome }![]const u8 {
+    if (std.mem.eql(u8, arg, "~")) return gpa.dupe(u8, home orelse return error.NoHome);
+    if (std.mem.startsWith(u8, arg, "~/")) return std.fmt.allocPrint(gpa, "{s}/{s}", .{ home orelse return error.NoHome, arg[2..] });
+    if (std.fs.path.isAbsolute(arg)) return gpa.dupe(u8, arg);
+    return std.fmt.allocPrint(gpa, "{s}/{s}", .{ base orelse return error.NoHome, arg });
 }
+
+/// The lexically first `max` of the paths added, whatever order a directory
+/// lists them in. Owns them.
+const FirstPaths = struct {
+    gpa: std.mem.Allocator,
+    max: usize,
+    paths: std.ArrayListUnmanaged([]const u8) = .empty,
+    /// More than `max` were added.
+    dropped: bool = false,
+
+    fn deinit(self: *FirstPaths) void {
+        for (self.paths.items) |path| self.gpa.free(path);
+        self.paths.deinit(self.gpa);
+    }
+
+    /// Takes ownership of `path`, also when it fails.
+    fn add(self: *FirstPaths, path: []const u8) error{OutOfMemory}!void {
+        errdefer self.gpa.free(path);
+        const at = std.sort.upperBound([]const u8, self.paths.items, path, order);
+        if (self.paths.items.len < self.max) return self.paths.insert(self.gpa, at, path);
+        self.dropped = true;
+        if (at == self.max) return self.gpa.free(path);
+        self.gpa.free(self.paths.pop().?);
+        self.paths.insertAssumeCapacity(at, path);
+    }
+
+    fn order(a: []const u8, b: []const u8) std.math.Order {
+        return std.mem.order(u8, a, b);
+    }
+};
 
 /// The files an absolute pattern names, in lexical order, as glob(3) gives
 /// them: `*`, `?` and `[...]` in any component, never matching a leading
-/// dot unless the pattern has one. A path without wildcards is itself.
-fn globPaths(arena: std.mem.Allocator, io: std.Io, pattern: []const u8) Error![]const []const u8 {
+/// dot unless the pattern has one. A path without wildcards is itself. At
+/// most `max` are kept after each component. The caller frees them.
+fn globPaths(gpa: std.mem.Allocator, io: std.Io, pattern: []const u8, max: usize) Error!FirstPaths {
+    var found: FirstPaths = .{ .gpa = gpa, .max = max };
+    errdefer found.deinit();
     if (std.mem.indexOfAny(u8, pattern, "*?[") == null) {
-        const one = try arena.alloc([]const u8, 1);
-        one[0] = pattern;
-        return one;
+        try found.add(try gpa.dupe(u8, pattern));
+        return found;
     }
-    var found: std.ArrayListUnmanaged([]const u8) = .empty;
-    var prefixes: std.ArrayListUnmanaged([]const u8) = .empty;
-    try prefixes.append(arena, "");
+    try found.add(try gpa.dupe(u8, ""));
     var components = std.mem.tokenizeScalar(u8, pattern, '/');
     while (components.next()) |component| {
-        const last = components.peek() == null;
-        var next_prefixes: std.ArrayListUnmanaged([]const u8) = .empty;
-        for (prefixes.items) |prefix| {
+        var longer: FirstPaths = .{ .gpa = gpa, .max = max, .dropped = found.dropped };
+        errdefer longer.deinit();
+        for (found.paths.items) |prefix| {
             if (std.mem.indexOfAny(u8, component, "*?[") == null) {
-                try next_prefixes.append(arena, try std.fmt.allocPrint(arena, "{s}/{s}", .{ prefix, component }));
+                try longer.add(try std.fmt.allocPrint(gpa, "{s}/{s}", .{ prefix, component }));
                 continue;
             }
             var dir = std.Io.Dir.openDirAbsolute(io, if (prefix.len == 0) "/" else prefix, .{ .iterate = true }) catch |err| switch (err) {
@@ -297,20 +472,13 @@ fn globPaths(arena: std.mem.Allocator, io: std.Io, pattern: []const u8) Error![]
             }) |entry| {
                 if (entry.name[0] == '.' and component[0] != '.') continue;
                 if (!globMatch(component, entry.name)) continue;
-                try next_prefixes.append(arena, try std.fmt.allocPrint(arena, "{s}/{s}", .{ prefix, entry.name }));
+                try longer.add(try std.fmt.allocPrint(gpa, "{s}/{s}", .{ prefix, entry.name }));
             }
         }
-        if (last) {
-            try found.appendSlice(arena, next_prefixes.items);
-        }
-        prefixes = next_prefixes;
+        found.deinit();
+        found = longer;
     }
-    std.mem.sort([]const u8, found.items, {}, lessThan);
-    return found.items;
-}
-
-fn lessThan(_: void, a: []const u8, b: []const u8) bool {
-    return std.mem.order(u8, a, b) == .lt;
+    return found;
 }
 
 /// fnmatch(3) without flags: `*`, `?`, and `[...]` with ranges and `!` or `^`
@@ -464,7 +632,8 @@ test "aliases come from Host lines, never from patterns or negations" {
         \\
     });
     const path = try tmp.dir.realPathFileAlloc(io, "config", arena.allocator());
-    const aliases = try readAliases(arena.allocator(), io, .{ .home = null, .user_config = path, .system_config = "/nonexistent-zzzbench" });
+    const listed = try readAliases(std.testing.allocator, arena.allocator(), io, .{ .home = null, .user_config = path, .system_config = "/nonexistent-zzzbench" });
+    const aliases = listed.names;
     try std.testing.expectEqual(@as(usize, 4), aliases.len);
     try std.testing.expectEqualStrings("pi", aliases[0]);
     try std.testing.expectEqualStrings("nas", aliases[1]);
@@ -494,7 +663,8 @@ test "includes follow globs, ~ and relative paths, and stop at cycles and depth"
     try tmp.dir.writeFile(io, .{ .sub_path = ".ssh/config.d/.hidden", .data = "Host hidden\n" });
     try tmp.dir.writeFile(io, .{ .sub_path = ".orbstack/ssh/config", .data = "Host orb\n  ProxyCommand /bin/false\n" });
     const user = try std.fmt.allocPrint(a, "{s}/.ssh/config", .{home});
-    const aliases = try readAliases(a, io, .{ .home = home, .user_config = user, .system_config = "/nonexistent-zzzbench" });
+    const listed = try readAliases(std.testing.allocator, a, io, .{ .home = home, .user_config = user, .system_config = "/nonexistent-zzzbench" });
+    const aliases = listed.names;
     try std.testing.expectEqual(@as(usize, 4), aliases.len);
     // Glob results in lexical order, then the next include, then the file.
     try std.testing.expectEqualStrings("pi", aliases[0]);
@@ -506,12 +676,12 @@ test "includes follow globs, ~ and relative paths, and stop at cycles and depth"
 test "no config at all is no hosts, not an error" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
-    const aliases = try readAliases(arena.allocator(), std.testing.io, .{
+    const listed = try readAliases(std.testing.allocator, arena.allocator(), std.testing.io, .{
         .home = "/nonexistent-zzzbench",
         .user_config = "/nonexistent-zzzbench/.ssh/config",
         .system_config = "/nonexistent-zzzbench/ssh_config",
     });
-    try std.testing.expectEqual(@as(usize, 0), aliases.len);
+    try std.testing.expectEqual(@as(usize, 0), listed.names.len);
 }
 
 test "lines split like OpenSSH's: equals signs, quotes, trailing comments" {
@@ -636,12 +806,268 @@ test "a cancelled read is not a missing config" {
     const failing_io = @import("../failing_io.zig");
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
-    try std.testing.expectError(error.Canceled, readAliases(arena_state.allocator(), failing_io.openFile(error.Canceled), .{
+    try std.testing.expectError(error.Canceled, readAliases(std.testing.allocator, arena_state.allocator(), failing_io.openFile(error.Canceled), .{
         .home = null,
         .user_config = "/nonexistent-zzzbench/config",
     }));
-    try std.testing.expectError(error.Canceled, globPaths(arena_state.allocator(), failing_io.openDir(error.Canceled), "/nonexistent-zzzbench/*"));
+    try std.testing.expectError(error.Canceled, globPaths(std.testing.allocator, failing_io.openDir(error.Canceled), "/nonexistent-zzzbench/*", 8));
     // A directory that cannot be opened matches nothing.
-    const none = try globPaths(arena_state.allocator(), failing_io.openDir(error.AccessDenied), "/nonexistent-zzzbench/*");
-    try std.testing.expectEqual(@as(usize, 0), none.len);
+    var none = try globPaths(std.testing.allocator, failing_io.openDir(error.AccessDenied), "/nonexistent-zzzbench/*", 8);
+    defer none.deinit();
+    try std.testing.expectEqual(@as(usize, 0), none.paths.items.len);
+}
+
+/// A directory of SSH config files, standing for `~/.ssh`.
+const TestConfig = struct {
+    tmp: std.testing.TmpDir,
+    arena_state: std.heap.ArenaAllocator,
+    root: []const u8 = "",
+
+    fn init() !TestConfig {
+        var config: TestConfig = .{ .tmp = std.testing.tmpDir(.{}), .arena_state = .init(std.testing.allocator) };
+        errdefer config.deinit();
+        try config.tmp.dir.createDirPath(std.testing.io, "d");
+        config.root = try config.tmp.dir.realPathFileAlloc(std.testing.io, ".", config.arena_state.allocator());
+        return config;
+    }
+
+    fn deinit(self: *TestConfig) void {
+        self.arena_state.deinit();
+        self.tmp.cleanup();
+    }
+
+    fn print(self: *TestConfig, comptime fmt: []const u8, args: anytype) ![]const u8 {
+        return std.fmt.allocPrint(self.arena_state.allocator(), fmt, args);
+    }
+
+    fn write(self: *TestConfig, name: []const u8, text: []const u8) !void {
+        try self.tmp.dir.writeFile(std.testing.io, .{ .sub_path = name, .data = text });
+    }
+
+    /// The aliases read from `config`, whose relative includes are made
+    /// absolute with `{root}`.
+    fn read(self: *TestConfig, io: std.Io, limits: Limits) !Aliases {
+        return readAliases(std.testing.allocator, self.arena_state.allocator(), io, .{
+            .home = null,
+            .user_config = try self.print("{s}/config", .{self.root}),
+            .system_config = "/nonexistent-zzzbench",
+            .limits = limits,
+        });
+    }
+
+    fn expect(self: *TestConfig, limits: Limits, exceeded: ?Limit, names: []const []const u8) !void {
+        const listed = try self.read(std.testing.io, limits);
+        try std.testing.expectEqual(names.len, listed.names.len);
+        for (names, listed.names) |want, got| try std.testing.expectEqualStrings(want, got);
+        try std.testing.expectEqual(exceeded, listed.exceeded);
+    }
+};
+
+/// `std.testing.io`, counting the files it is asked to open.
+const Opens = struct {
+    var count: usize = 0;
+    var vtable: std.Io.VTable = undefined;
+
+    fn open(userdata: ?*anyopaque, dir: std.Io.Dir, path: []const u8, options: std.Io.Dir.OpenFileOptions) std.Io.File.OpenError!std.Io.File {
+        count += 1;
+        return std.testing.io.vtable.dirOpenFile(userdata, dir, path, options);
+    }
+
+    fn io() std.Io {
+        count = 0;
+        vtable = std.testing.io.vtable.*;
+        vtable.dirOpenFile = open;
+        return .{ .userdata = std.testing.io.userdata, .vtable = &vtable };
+    }
+};
+
+test "includes that fan out at every level cost one read of each file" {
+    var config = try TestConfig.init();
+    defer config.deinit();
+    // Two files a level, each including both of the next: 32 files, and
+    // 65536 ways down to the last ones.
+    for (1..17) |level| for ([_][]const u8{ "a", "b" }) |side| {
+        try config.write(try config.print("{s}{d}", .{ side, level }), if (level == 16)
+            try config.print("Host {s}16\n", .{side})
+        else
+            try config.print("Include {s}/a{d} {s}/b{d}\nHost {s}{d}\n", .{ config.root, level + 1, config.root, level + 1, side, level }));
+    };
+    try config.write("config", try config.print("Include {s}/a1 {s}/b1\nHost top\n", .{ config.root, config.root }));
+    const listed = try config.read(Opens.io(), .{});
+    try std.testing.expect(Opens.count < 100);
+    try std.testing.expectEqual(@as(?Limit, null), listed.exceeded);
+    // Down the first way to the bottom, then back up.
+    try std.testing.expectEqual(@as(usize, 33), listed.names.len);
+    for ([_][]const u8{ "a16", "b16", "a15", "b15", "a14" }, listed.names[0..5]) |want, got| try std.testing.expectEqualStrings(want, got);
+    for ([_][]const u8{ "a1", "b1", "top" }, listed.names[30..]) |want, got| try std.testing.expectEqualStrings(want, got);
+    try config.expect(.{ .files = 33 }, null, listed.names);
+}
+
+test "a file included twice lists its aliases once, where they came first" {
+    var config = try TestConfig.init();
+    defer config.deinit();
+    try config.write("shared", "Host pi nas\n");
+    try config.tmp.dir.symLink(std.testing.io, "shared", "link", .{});
+    try config.write("config", try config.print("Host first nas\nInclude {s}/shared {s}/./link {s}/shared\nHost pi last\n", .{ config.root, config.root, config.root }));
+    try config.expect(.{ .files = 2 }, null, &.{ "first", "nas", "pi", "last" });
+}
+
+test "a file first met at the depth limit is followed when met again nearer the top" {
+    var config = try TestConfig.init();
+    defer config.deinit();
+    for (1..17) |depth| try config.write(try config.print("d{d}", .{depth}), try config.print("Host at-{d}\nInclude {s}/d{d}\n", .{ depth, config.root, depth + 1 }));
+    try config.write("d17", "Host too-deep\n");
+    try config.write("config", try config.print("Include {s}/d1\n", .{config.root}));
+    const cut = try config.read(std.testing.io, .{});
+    try std.testing.expectEqual(@as(usize, 16), cut.names.len);
+    try std.testing.expectEqualStrings("at-16", cut.names[15]);
+    try config.write("config", try config.print("Include {s}/d1 {s}/d16\n", .{ config.root, config.root }));
+    const whole = try config.read(std.testing.io, .{});
+    try std.testing.expectEqual(@as(usize, 17), whole.names.len);
+    try std.testing.expectEqualStrings("too-deep", whole.names[16]);
+}
+
+test "at its file limit a listing is whole; one file more is left out, and named as why" {
+    var config = try TestConfig.init();
+    defer config.deinit();
+    try config.write("d/1", "Host one\n");
+    try config.write("d/2", "Host two\n");
+    try config.write("d/3", "Host three\n");
+    try config.write("config", try config.print("Include {s}/d/1 {s}/d/2 {s}/d/3 {s}/d/1\nHost last\n", .{ config.root, config.root, config.root, config.root }));
+    try config.expect(.{ .files = 4 }, null, &.{ "one", "two", "three", "last" });
+    try config.expect(.{ .files = 3 }, .files, &.{ "one", "two", "last" });
+}
+
+test "at its byte limits a listing is whole; a file one byte past them is left out" {
+    var config = try TestConfig.init();
+    defer config.deinit();
+    const main_text = try config.print("Include {s}/d/1 {s}/d/2\nHost last\n", .{ config.root, config.root });
+    try config.write("config", main_text);
+    const long = "Host long" ++ "g" ** 200 ++ "\n";
+    try config.write("d/1", long);
+    try config.write("d/2", "Host two\n");
+    const name = long["Host ".len .. long.len - 1];
+    const file_bytes = @max(main_text.len, long.len);
+    try config.expect(.{ .file_bytes = file_bytes }, null, &.{ name, "two", "last" });
+    try config.write("d/1", "#" ** 512 ++ "\n" ++ long);
+    try config.expect(.{ .file_bytes = 513 + long.len }, null, &.{ name, "two", "last" });
+    try config.expect(.{ .file_bytes = 512 + long.len }, .file_bytes, &.{ "two", "last" });
+
+    try config.write("d/1", long);
+    const total = main_text.len + long.len + "Host two\n".len;
+    try config.expect(.{ .total_bytes = total }, null, &.{ name, "two", "last" });
+    try config.expect(.{ .total_bytes = total - 1 }, .total_bytes, &.{ name, "last" });
+}
+
+test "at its match limit an include is whole; past it the first names are read" {
+    var config = try TestConfig.init();
+    defer config.deinit();
+    // Created in an order that is neither lexical nor its reverse.
+    for ([_][]const u8{ "30", "10", "50", "20", "40" }) |name| {
+        try config.write(try config.print("d/{s}", .{name}), try config.print("Host h{s}\n", .{name}));
+    }
+    try config.write("config", try config.print("Include {s}/d/*\nHost last\n", .{config.root}));
+    try config.expect(.{ .glob_matches = 5 }, null, &.{ "h10", "h20", "h30", "h40", "h50", "last" });
+    try config.expect(.{ .glob_matches = 4 }, .glob_matches, &.{ "h10", "h20", "h30", "h40", "last" });
+    try config.expect(.{ .glob_matches = 1 }, .glob_matches, &.{ "h10", "last" });
+}
+
+test "at its alias limit a listing is whole; one alias more is left out" {
+    var config = try TestConfig.init();
+    defer config.deinit();
+    try config.write("config", "Host one two one\nHost three two\n");
+    try config.expect(.{ .aliases = 3 }, null, &.{ "one", "two", "three" });
+    try config.expect(.{ .aliases = 2 }, .aliases, &.{ "one", "two" });
+    // Hidden aliases take no room.
+    const listed = try readAliases(std.testing.allocator, config.arena_state.allocator(), std.testing.io, .{
+        .home = null,
+        .user_config = try config.print("{s}/config", .{config.root}),
+        .system_config = "/nonexistent-zzzbench",
+        .configured = &.{"one"},
+        .exclude = &.{"tw*"},
+        .limits = .{ .aliases = 1 },
+    });
+    try std.testing.expectEqual(@as(?Limit, null), listed.exceeded);
+    try std.testing.expectEqual(@as(usize, 1), listed.names.len);
+    try std.testing.expectEqualStrings("three", listed.names[0]);
+}
+
+test "a config past the default alias limit still lists that many hosts" {
+    var config = try TestConfig.init();
+    defer config.deinit();
+    const count = (Limits{}).aliases + 1;
+    var text: std.ArrayListUnmanaged(u8) = .empty;
+    for (0..count) |i| try text.appendSlice(config.arena_state.allocator(), try config.print("Host pi-{d}\n", .{i}));
+    try config.write("config", text.items);
+    const listed = try config.read(std.testing.io, .{});
+    try std.testing.expectEqual(@as(?Limit, .aliases), listed.exceeded);
+    try std.testing.expectEqual(count - 1, listed.names.len);
+    try std.testing.expectEqualStrings("pi-1023", listed.names[count - 2]);
+}
+
+test "hiding every SSH config host reads no SSH config" {
+    var config = try TestConfig.init();
+    defer config.deinit();
+    try config.tmp.dir.createDirPath(std.testing.io, "zzzbench");
+    try config.write("zzzbench/config.toml", "ssh_config_exclude = [\"*\"]\n");
+    const listed = try hosts(std.testing.allocator, config.arena_state.allocator(), Opens.io(), config.root, config.root, &.{});
+    try std.testing.expectEqual(@as(usize, 0), listed.len);
+    // config.toml, and no other.
+    try std.testing.expectEqual(@as(usize, 1), Opens.count);
+}
+
+test "an incomplete listing says which limit was met, once" {
+    var buf: [256]u8 = undefined;
+    var writer: std.Io.Writer = .fixed(&buf);
+    const lines = [_]struct { Limit, []const u8 }{
+        .{ .files, "zzzbench: not every SSH config host is listed: more than 1024 files are included\n" },
+        .{ .file_bytes, "zzzbench: not every SSH config host is listed: a file is larger than 1024 KiB\n" },
+        .{ .total_bytes, "zzzbench: not every SSH config host is listed: the files are larger than 4096 KiB together\n" },
+        .{ .glob_matches, "zzzbench: not every SSH config host is listed: an Include matches more than 512 files\n" },
+        .{ .aliases, "zzzbench: not every SSH config host is listed: there are more than 1024 (ssh_config_exclude in config.toml hides some)\n" },
+    };
+    for (lines) |line| {
+        writer = .fixed(&buf);
+        try writeIncomplete(&writer, line[0], .{});
+        try std.testing.expectEqualStrings(line[1], writer.buffered());
+    }
+    incomplete_said.store(false, .release);
+    defer incomplete_said.store(false, .release);
+    try std.testing.expectEqualStrings(lines[0][1], incompleteNotice(&buf, .files).?);
+    try std.testing.expectEqual(@as(?[]const u8, null), incompleteNotice(&buf, .files));
+}
+
+test "a line of nothing but empty quoted words ends, and an overlong word names nothing" {
+    const text = "\"\" '' " ** 100_000 ++ "pi";
+    var args = Args{ .text = text };
+    try std.testing.expectEqualStrings("pi", args.next().?);
+    try std.testing.expectEqual(@as(?[]const u8, null), args.next());
+
+    const longest = "x" ** std.fs.max_path_bytes;
+    var long = Args{ .text = longest ++ " " ++ longest ++ "y nas" };
+    try std.testing.expectEqualStrings(longest, long.next().?);
+    try std.testing.expectEqualStrings("nas", long.next().?);
+}
+
+fn readFanOut(gpa: std.mem.Allocator, user_config: []const u8) !void {
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const listed = try readAliases(gpa, arena_state.allocator(), std.testing.io, .{
+        .home = null,
+        .user_config = user_config,
+        .system_config = "/nonexistent-zzzbench",
+        .limits = .{ .glob_matches = 2 },
+    });
+    try std.testing.expectEqual(@as(?Limit, .glob_matches), listed.exceeded);
+    try std.testing.expectEqual(@as(usize, 3), listed.names.len);
+    try std.testing.expectEqualStrings("last", listed.names[2]);
+}
+
+test "running out of memory while following includes frees what was read and lists nothing" {
+    const failing_allocator = @import("../failing_allocator.zig");
+    var config = try TestConfig.init();
+    defer config.deinit();
+    for ([_][]const u8{ "3", "1", "2" }) |name| try config.write(try config.print("d/{s}", .{name}), try config.print("Host h{s}\n", .{name}));
+    try config.write("config", try config.print("Include {s}/?/*\nHost last\n", .{config.root}));
+    try failing_allocator.checkEach(readFanOut, .{try config.print("{s}/config", .{config.root})});
 }
