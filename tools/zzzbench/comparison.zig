@@ -20,6 +20,7 @@
 //!    published number becomes irreproducible.
 
 const std = @import("std");
+const engine = @import("engine.zig");
 pub const measurement_stats = @import("measurement_stats.zig");
 const tui = @import("tuiz");
 const manifest_mod = @import("engine_manifest.zig");
@@ -562,39 +563,32 @@ fn aggregate(arm: *ArmResult, policy: Policy, profile: Profile) void {
     // happened to report prefill is a different measurement than the one
     // the policy asked for.
     if (prefill_count == valid and arm.prefill_ratio_reason == null) {
-        if (combine(prefill[0..valid], policy.stat)) |rate| {
-            arm.prefill_tps = rate;
-            arm.prefill_stats = measurement_stats.summarize(prefill[0..valid]);
-            arm.prefill_ratio_reason = unverified(profile, policy, prefill_work.?, .prefill);
-        } else arm.prefill_ratio_reason = "rate out of range";
+        arm.prefill_tps = combine(prefill[0..valid], policy.stat);
+        arm.prefill_stats = measurement_stats.summarize(prefill[0..valid]);
+        arm.prefill_ratio_reason = unverified(profile, policy, prefill_work.?, .prefill);
     }
     if (decode_count == valid and arm.decode_ratio_reason == null) {
-        if (combine(decode[0..valid], policy.stat)) |rate| {
-            arm.decode_tps = rate;
-            arm.decode_stats = measurement_stats.summarize(decode[0..valid]);
-            arm.decode_ratio_reason = unverified(profile, policy, decode_work.?, .decode);
-        } else arm.decode_ratio_reason = "rate out of range";
+        arm.decode_tps = combine(decode[0..valid], policy.stat);
+        arm.decode_stats = measurement_stats.summarize(decode[0..valid]);
+        arm.decode_ratio_reason = unverified(profile, policy, decode_work.?, .decode);
     }
 }
 
-/// Null when the result is no rate: every value is finite and positive, but
-/// an adapter can report ones whose sum is not, and JSON has no infinity.
-fn combine(values: []const f64, stat: Stat) ?f64 {
-    var total: f64 = 0;
-    var best = values[0];
-    for (values) |value| {
-        total += value;
-        best = @max(best, value);
+/// Every sample's rate passed `engine.validTokS`, so none is past the f32
+/// range and no sum of `reps_max` of them overflows.
+fn combine(values: []const f64, stat: Stat) f64 {
+    switch (stat) {
+        .mean => {
+            var total: f64 = 0;
+            for (values) |value| total += value;
+            return total / @as(f64, @floatFromInt(values.len));
+        },
+        .best => {
+            var best = values[0];
+            for (values[1..]) |value| best = @max(best, value);
+            return best;
+        },
     }
-    const rate = switch (stat) {
-        .mean => total / @as(f64, @floatFromInt(values.len)),
-        .best => best,
-    };
-    return if (finitePositive(rate)) rate else null;
-}
-
-fn finitePositive(value: f64) bool {
-    return std.math.isFinite(value) and value > 0;
 }
 
 /// Compare each phase to the same reference workload. Equal rates,
@@ -635,12 +629,13 @@ fn ratio(value: ?f64, base: ?f64, reason: *?[]const u8, baseline_reason: ?[]cons
         reason.* = baseline_reason orelse "missing baseline";
         return null;
     }
-    const quotient = numerator / base.?;
-    if (!finitePositive(base.?) or !finitePositive(quotient)) {
-        reason.* = "ratio out of range";
+    // Defensive: every recorded rate has passed this. Dividing by anything
+    // else can give infinity or NaN, and JSON has neither.
+    if (!engine.validTokS(base.?) or !engine.validTokS(numerator)) {
+        reason.* = "rate out of range";
         return null;
     }
-    return quotient;
+    return numerator / base.?;
 }
 
 /// The `result.json` schema, shared by the receipt on disk and by
@@ -1632,21 +1627,24 @@ test "failure labels are the ones stored receipts use" {
     for (labels, failures) |label, failure| try testing.expectEqualStrings(label, failure.label());
 }
 
-test "a mean beyond the range of f64 is withheld, not written as infinity" {
-    var reps = [_]Repetition{
-        .{ .round = 1, .measured = true, .sample = .{ .prefill_tps = 100, .decode_tps = 1.7e308 } },
-        .{ .round = 2, .measured = true, .sample = .{ .prefill_tps = 120, .decode_tps = 1.7e308 } },
+test "the most repetitions at the largest rate still have a mean and a ratio" {
+    const largest: f64 = std.math.floatMax(f32);
+    const smallest: f64 = std.math.floatTrueMin(f32);
+    var fast: [reps_max]Repetition = undefined;
+    var slow: [reps_max]Repetition = undefined;
+    for (&fast, &slow, 1..) |*f, *s, round| {
+        f.* = .{ .round = @intCast(round), .measured = true, .sample = .{ .decode_tps = largest, .decode_work = .{ .tokens = 32 } } };
+        s.* = .{ .round = @intCast(round), .measured = true, .sample = .{ .decode_tps = smallest, .decode_work = .{ .tokens = 32 } } };
+    }
+    var arms = [_]ArmResult{
+        .{ .id = "zzz", .label = "zzz", .fidelity = .streaming, .repetitions = &slow },
+        .{ .id = "other", .label = "other", .fidelity = .streaming, .repetitions = &fast },
     };
-    var arms = [_]ArmResult{.{ .id = "test", .label = "test", .fidelity = .summary, .repetitions = &reps }};
-    aggregate(&arms[0], .{ .reps = 2 }, .zzz);
-    try testing.expectEqual(110, arms[0].prefill_tps.?);
-    try testing.expect(arms[0].decode_tps == null and arms[0].decode_stats == null);
-    try testing.expectEqualStrings("rate out of range", arms[0].decode_ratio_reason.?);
-
-    var json: std.Io.Writer.Allocating = .init(testing.allocator);
-    defer json.deinit();
-    try writeJson(&json.writer, .{ .run_id = 1, .device = "d", .model_path = "m", .model_sha256 = "", .policy = .{ .reps = 2 }, .arms = &arms });
-    try testing.expect(try std.json.validate(testing.allocator, json.written()));
+    for (&arms) |*arm| aggregate(arm, .{ .reps = reps_max, .n_generate = 32 }, .zzz);
+    applyRatios(&arms);
+    try testing.expectEqual(largest, arms[1].decode_tps.?);
+    try testing.expectEqual(largest / smallest, arms[1].decode_ratio.?);
+    try testing.expect(std.math.isFinite(arms[1].decode_ratio.?));
 }
 
 test "a ratio needs a baseline it can divide by" {
