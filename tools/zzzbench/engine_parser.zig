@@ -67,6 +67,8 @@ pub const Error = error{
     /// More output than the parse buffer holds. Truncating and parsing
     /// the head would produce a plausible wrong number.
     OutputTooLarge,
+    /// This machine's failure: it says nothing about the output.
+    OutOfMemory,
 };
 
 /// Counts the run asked for. `llama-bench` reports one row per test and
@@ -246,7 +248,10 @@ pub const Parser = struct {
             arena,
             self.text(),
             .{ .ignore_unknown_fields = true },
-        ) catch return error.Malformed;
+        ) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return error.Malformed,
+        };
 
         var prompt: Candidates = .{};
         var generation: Candidates = .{};
@@ -315,7 +320,10 @@ pub const Parser = struct {
             arena,
             self.text(),
             .{},
-        ) catch return error.Malformed;
+        ) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return error.Malformed,
+        };
         if (parsed != .object) return error.Malformed;
 
         // The manifest names the fields; the registry refuses a
@@ -750,4 +758,19 @@ test "llama-bench comparison selects phases independently and never breaks ties 
         \\[{"n_gen":9,"avg_ts":90}]
     );
     try testing.expectError(error.Malformed, missing.finish(0, a));
+}
+
+fn finishSummary(arena: std.mem.Allocator, kind: manifest_mod.Parser, output: []const u8) !void {
+    var buffer: [16 * 1024]u8 = undefined;
+    var parser = testParser(kind, &buffer);
+    parser.push(output);
+    const sample = try parser.finish(0, arena);
+    try testing.expectEqual(@as(?f64, 236.75), sample.prefill_tps);
+    try testing.expectEqual(@as(?f64, 48.50), sample.decode_tps);
+}
+
+test "a summary that cannot be parsed for want of memory is not malformed" {
+    const failing_allocator = @import("failing_allocator.zig");
+    try failing_allocator.checkEachInArena(finishSummary, .{ .llama_bench_json, @embedFile("testdata/llama-bench.json") });
+    try failing_allocator.checkEachInArena(finishSummary, .{ .json_object, @embedFile("testdata/json-object.json") });
 }

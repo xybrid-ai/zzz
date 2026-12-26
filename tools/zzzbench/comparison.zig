@@ -391,6 +391,7 @@ fn runOnce(
 
     repetition.sample = parser.finish(outcome.exit_code, arena) catch |e| {
         repetition.failure = switch (e) {
+            error.OutOfMemory => return error.OutOfMemory,
             error.NonZeroExit => .nonzero_exit,
             error.NoResult => .no_result,
             error.AmbiguousRows => blk: {
@@ -421,8 +422,17 @@ fn runOnce(
 ///   each run's engine is a fresh process none of whose pages were out;
 /// - the device has the firmware interface but would not show it, or a
 ///   read of it failed, because unknown is never clean.
-pub fn conditionsReason(arena: std.mem.Allocator, seen: exec_client.Telemetry) !?[]const u8 {
+pub fn conditionsReason(arena: std.mem.Allocator, seen: exec_client.Telemetry) error{OutOfMemory}!?[]const u8 {
     var text: std.Io.Writer.Allocating = .init(arena);
+    writeConditions(&text, seen) catch |err| switch (err) {
+        // The only way growing memory fails to take a write.
+        error.WriteFailed => return error.OutOfMemory,
+    };
+    return if (text.written().len == 0) null else text.written();
+}
+
+/// Each condition `conditionsReason` lists, joined by semicolons.
+fn writeConditions(text: *std.Io.Writer.Allocating, seen: exec_client.Telemetry) !void {
     const out = &text.writer;
     if (seen.firmware_now != 0) {
         try out.writeAll("firmware reported ");
@@ -446,7 +456,6 @@ pub fn conditionsReason(arena: std.mem.Allocator, seen: exec_client.Telemetry) !
         if (text.written().len > 0) try out.writeAll("; ");
         try out.writeAll("throttle state unknown: a firmware read failed");
     }
-    return if (text.written().len == 0) null else text.written();
 }
 
 fn firmwareNames(out: *std.Io.Writer, bits: u8) !void {
@@ -1675,4 +1684,26 @@ test "running out of memory ends the comparison; a lost probe only fails its rep
     err = error.ProbeGone;
     const lost = try execute(arena.allocator(), plan, transport, null);
     try testing.expectEqual(Failure.transport, lost.arms[0].repetitions[0].failure);
+}
+
+/// Both arms of one round, the second on a device that throttled.
+fn compareOnce(arena: std.mem.Allocator) !void {
+    var fake: FakeTransport = .{
+        .prefill = .{ &.{ 0, 90 }, &.{ 0, 45 } },
+        .decode = .{ &.{ 0, 9 }, &.{ 0, 4 } },
+        .conditions_arm = 1,
+        .conditions_round = 1,
+        .conditions = .{ .firmware_samples = 40, .firmware_now = proto.firmware_soft_temp_limit },
+    };
+    defer fake.deinit();
+    var plan = testPlan(.{ .reps = 1, .warmup = false });
+    plan.conditions = .linux;
+    const result = try execute(arena, plan, fake.transport(), null);
+    try testing.expectEqual(Failure.none, result.arms[0].repetitions[0].failure);
+    try testing.expectEqual(Failure.conditions, result.arms[1].repetitions[0].failure);
+}
+
+test "running out of memory is never recorded as an engine's failure" {
+    const failing_allocator = @import("failing_allocator.zig");
+    try failing_allocator.checkEachInArena(compareOnce, .{});
 }
