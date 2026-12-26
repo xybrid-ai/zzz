@@ -19,6 +19,7 @@ const tui = @import("tuiz");
 
 const splash = @import("splash.zig");
 const theme = @import("theme.zig");
+const tty = @import("../tty.zig");
 
 /// Rows of text under the art.
 const text_rows: usize = 2;
@@ -40,19 +41,6 @@ pub const max_plate_w: usize = splash.max_cells;
 /// string in bytes — each dangerous sequence collapses to one `?` —
 /// so `text_w_max` cells of 4-byte code points is a safe ceiling.
 const TextBuf = [4 * text_w_max]u8;
-
-/// Filter, then clamp to `cells`.
-///
-/// The order matters and is the whole point of this helper. `cell.width`
-/// skips CSI sequences as zero-width, but `sanitize.write` renders each
-/// one as a visible `?`. Measuring or truncating the raw string
-/// therefore under-counts, and the row emitted from that measurement
-/// comes out wider than the plate it was centred in — shifting every
-/// column drawn after it. Model names arrive from the probe's `Hello`,
-/// so this is reachable from the wire.
-fn filtered(buf: *TextBuf, s: []const u8, cells: usize) []const u8 {
-    return tui.cell.truncate(tui.sanitize.into(buf, s), cells);
-}
 
 /// How the art and its two text lines are arranged.
 pub const Layout = enum {
@@ -107,7 +95,7 @@ pub const Credit = struct {
         var w: usize = 0;
         for ([_][]const u8{ self.model, self.detail }) |s| {
             var buf: TextBuf = undefined;
-            w = @max(w, tui.cell.width(filtered(&buf, s, text_w_max)));
+            w = @max(w, tui.cell.width(tty.fitted(&buf, s, text_w_max)));
         }
         return w;
     }
@@ -158,7 +146,7 @@ pub fn writeRow(lw: anytype, c: Credit, plate_w: usize, r: usize) !void {
             const text = if (i == 0) c.model else c.detail;
             const color = if (i == 0) theme.text else theme.sub;
             var text_buf: TextBuf = undefined;
-            const cut = filtered(&text_buf, text, @min(plate_w, text_w_max));
+            const cut = tty.fitted(&text_buf, text, @min(plate_w, text_w_max));
             try tui.padWidth(lw, centreOffset(tui.cell.width(cut), plate_w));
             try lw.writeAll(color);
             // Already filtered — writing it raw would double-escape.
@@ -190,7 +178,7 @@ fn writeBesideRow(lw: anytype, c: Credit, start: usize, plate_w: usize, r: usize
     const text = if (i == 0) c.model else c.detail;
     const color = if (i == 0) theme.text else theme.sub;
     var text_buf: TextBuf = undefined;
-    const cut = filtered(&text_buf, text, @min(room, text_w_max));
+    const cut = tty.fitted(&text_buf, text, @min(room, text_w_max));
     // Absolute column: the plate does not necessarily begin at zero.
     try tui.cell.padTo(lw, start + art_w + beside_gap);
     try lw.writeAll(color);

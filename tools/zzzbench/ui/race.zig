@@ -23,6 +23,7 @@ const Series = @import("../series.zig").Series;
 const run_policy = @import("../run_policy.zig");
 const hero = @import("hero.zig");
 const theme = @import("theme.zig");
+const tty = @import("../tty.zig");
 
 /// Cells between columns, half of it the divider rule.
 const col_gap: usize = 3;
@@ -208,10 +209,11 @@ pub fn render(canvas: *tui.Canvas, entries: []const Entry, content_w: usize, sca
 /// the layout.
 fn writeCell(lw: anytype, e: Entry, row: usize, w: usize, is_leader: bool, scale: usize) !void {
     const digit_rows = tui.bigtext.rows * scale;
+    var text_buf: [256]u8 = undefined;
     // `PHONE01 ✓ done`
     if (row == 0) {
         try lw.writeAll(theme.text);
-        try tui.sanitize.write(lw, tui.cell.truncate(e.name, w -| 11));
+        try lw.writeAll(tty.fitted(&text_buf, e.name, w -| 11));
         try lw.writeAll(" ");
         return writeStatus(lw, e);
     }
@@ -231,7 +233,7 @@ fn writeCell(lw: anytype, e: Entry, row: usize, w: usize, is_leader: bool, scale
             try lw.writeAll(theme.label);
             var wrote = false;
             if (e.soc.len > 0) {
-                try tui.sanitize.write(lw, tui.cell.truncate(e.soc, w -| 16));
+                try lw.writeAll(tty.fitted(&text_buf, e.soc, w -| 16));
                 wrote = true;
             }
             // The thread count rides here rather than in the header
@@ -446,6 +448,27 @@ test "a device name cannot inject terminal commands" {
     const text = out.buffered();
     try testing.expect(std.mem.indexOf(u8, text, "\x1b[2J") == null);
     try testing.expect(std.mem.indexOf(u8, text, "\x1b]") == null);
+}
+
+test "an escape in one device's name does not move the column beside it" {
+    var frames: [2][16384]u8 = undefined;
+    var dividers: [2]usize = undefined;
+    for ([_][]const u8{ "pixel", "\x1b[31m\x1b[1m\x1b[4mpixel in a long, long name" }, &frames, &dividers) |name, *frame, *divider| {
+        var out: std.Io.Writer = .fixed(frame);
+        var canvas = tui.Canvas.init(&out, theme.margin, theme.canvas_style);
+        var first = entry(name, 12.0, .running);
+        first.soc = name;
+        try render(&canvas, &.{ first, entry("pi", 10.0, .running) }, 96, 1);
+        // The names' row, and the row with the SoC.
+        var rows = std.mem.splitScalar(u8, out.buffered(), '\n');
+        const names = rows.next().?;
+        divider.* = tui.cell.width(names[0..std.mem.indexOf(u8, names, "│").?]);
+        while (rows.next()) |row| {
+            const at = std.mem.indexOf(u8, row, "│") orelse continue;
+            try testing.expectEqual(divider.*, tui.cell.width(row[0..at]));
+        }
+    }
+    try testing.expectEqual(dividers[0], dividers[1]);
 }
 
 test "the rate is set in block glyphs, not text" {

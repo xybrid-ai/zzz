@@ -17,6 +17,7 @@ const std = @import("std");
 const tui = @import("tuiz");
 
 const theme = @import("theme.zig");
+const tty = @import("../tty.zig");
 
 /// Widest strip this can draw, in cells. Bounds the stack buffer
 /// below, and is asserted against rather than silently clipping.
@@ -171,16 +172,17 @@ fn writeLabels(
     indent: usize,
     line_buf: *LineBuf,
 ) !void {
+    var label_buf: [4 * max_cells]u8 = undefined;
     var lw: std.Io.Writer = .fixed(line_buf);
     try tui.padWidth(&lw, indent);
     try lw.writeAll(theme.label);
     for (entries, 0..) |e, i| {
         if (i > 0) try tui.padWidth(&lw, gap);
         const slot = e.mark.cols();
-        const text = tui.cell.truncate(e.label, slot);
+        const text = tty.fitted(&label_buf, e.label, slot);
         const lead = centreOffset(tui.cell.width(text), slot);
         try tui.padWidth(&lw, lead);
-        try tui.sanitize.write(&lw, text);
+        try lw.writeAll(text);
         try tui.padWidth(&lw, slot - lead - tui.cell.width(text));
     }
     try lw.writeAll(theme.reset);
@@ -254,6 +256,28 @@ test "a label longer than its mark is truncated, not spilled into the neighbour"
         tui.cell.width(first_art[0 .. first_art.len - erase]),
         tui.cell.width(labels[0 .. labels.len - erase]),
     );
+}
+
+test "an escape in a label does not move the label beside it" {
+    const wide = tui.logo.Bitmap{ .w = 12, .h = 2, .px = &(.{tui.logo.transparent} ** 24) };
+    var ends: [2]usize = undefined;
+    for ([_][]const u8{ "example", "\x1b[31mexample" }, &ends) |label, *end| {
+        var buf: [16384]u8 = undefined;
+        var out: std.Io.Writer = .fixed(&buf);
+        var canvas = tui.Canvas.init(&out, theme.margin, theme.canvas_style);
+        try renderStrip(&canvas, &.{
+            .{ .label = label, .mark = .{ .bitmap = wide } },
+            .{ .label = "neighbour", .mark = .{ .bitmap = wide } },
+        }, 2, 60);
+        end.* = 0;
+        var lines = std.mem.splitScalar(u8, out.buffered(), '\n');
+        while (lines.next()) |line| {
+            const at = std.mem.indexOf(u8, line, "neighbour") orelse continue;
+            end.* = tui.cell.width(line[0..at]);
+        }
+    }
+    try testing.expect(ends[0] > 0);
+    try testing.expectEqual(ends[0], ends[1]);
 }
 
 test "art wider than the viewport starts at the gutter rather than underflowing" {

@@ -126,15 +126,15 @@ pub fn draw(v: View, port: tui.Viewport, out: *std.Io.Writer) !void {
     try lw.print("{s} {s}·{s} compare{s}", .{ theme.reset, theme.sep, theme.sub, theme.reset });
     try canvas.row(lw.buffered());
 
-    try metaRow(&canvas, "device", v.device);
-    try metaRow(&canvas, "model", v.model);
+    try metaRow(&canvas, "device", v.device, port.content_w);
+    try metaRow(&canvas, "model", v.model, port.content_w);
     var policy_buf: [128]u8 = undefined;
     const policy = try std.fmt.bufPrint(
         &policy_buf,
         "{d} reps ({s}), warm-up excluded, {d} threads, pp{d}/tg{d}",
         .{ v.reps, v.stat, v.threads, v.n_prompt, v.n_generate },
     );
-    try metaRow(&canvas, "policy", policy);
+    try metaRow(&canvas, "policy", policy, port.content_w);
     try canvas.blank();
 
     var head: std.Io.Writer = .fixed(&canvas.scratch);
@@ -156,9 +156,9 @@ pub fn draw(v: View, port: tui.Viewport, out: *std.Io.Writer) !void {
 
     try canvas.blank();
     if (v.done) {
-        try footerDone(&canvas, v, compact_spread);
+        try footerDone(&canvas, v, compact_spread, port.content_w);
     } else {
-        try footerRunning(&canvas, v);
+        try footerRunning(&canvas, v, port.content_w);
     }
     try canvas.finish();
 }
@@ -189,11 +189,11 @@ fn armRow(canvas: *tui.Canvas, v: View, arm: Arm, index: usize, details_fit: boo
         theme.margin_pad,
         if (is_baseline) theme.accent else theme.reset,
     });
-    const label = tui.cell.truncate(arm.label, label_cells);
-    try tui.sanitize.write(&lw, label);
-    var written = tui.cell.width(label);
-    while (written < label_cells) : (written += 1) try lw.writeByte(' ');
-    try lw.writeAll(theme.reset);
+    var label_buf: [4 * label_cells]u8 = undefined;
+    try lw.print("{f}{s}", .{
+        tty.column(tty.fitted(&label_buf, arm.label, label_cells), label_cells),
+        theme.reset,
+    });
 
     if (v.done and !details_fit) {
         // Finished round glyphs give way to spread percentages on short
@@ -288,8 +288,8 @@ fn writeMetric(lw: *std.Io.Writer, metric: result_mod.Metric, is_baseline: bool)
     }
 }
 
-fn footerRunning(canvas: *tui.Canvas, v: View) !void {
-    if (v.receipt_incomplete) try receiptRow(canvas, v);
+fn footerRunning(canvas: *tui.Canvas, v: View, content_w: usize) !void {
+    if (v.receipt_incomplete) try receiptRow(canvas, v, content_w);
     var lw: std.Io.Writer = .fixed(&canvas.scratch);
     try lw.print("{s}{s}", .{ theme.margin_pad, theme.faint });
     if (v.stopping) {
@@ -301,8 +301,8 @@ fn footerRunning(canvas: *tui.Canvas, v: View) !void {
     try canvas.writeRaw(lw.buffered());
 }
 
-fn footerDone(canvas: *tui.Canvas, v: View, compact_spread: bool) !void {
-    if (v.receipt_incomplete or v.receipt.len > 0) try receiptRow(canvas, v);
+fn footerDone(canvas: *tui.Canvas, v: View, compact_spread: bool, content_w: usize) !void {
+    if (v.receipt_incomplete or v.receipt.len > 0) try receiptRow(canvas, v, content_w);
     var lw: std.Io.Writer = .fixed(&canvas.scratch);
     try lw.print("{s}{s}", .{ theme.margin_pad, theme.faint });
     try writeKey(&lw, "any key", "exit");
@@ -311,9 +311,9 @@ fn footerDone(canvas: *tui.Canvas, v: View, compact_spread: bool) !void {
     try canvas.writeRaw(lw.buffered());
 }
 
-fn receiptRow(canvas: *tui.Canvas, v: View) !void {
+fn receiptRow(canvas: *tui.Canvas, v: View, content_w: usize) !void {
     const note = if (!v.receipt_incomplete) "" else if (v.receipt.len > 0) "incomplete, at " else "not saved";
-    try notedRow(canvas, "receipt", note, v.receipt);
+    try notedRow(canvas, "receipt", note, v.receipt, content_w);
 }
 
 /// `value` is never ours: a device name arrives off the wire, a model
@@ -321,13 +321,15 @@ fn receiptRow(canvas: *tui.Canvas, v: View) !void {
 /// `\x1b` in any of them would let its source move the cursor, repaint
 /// rows, or write the clipboard through OSC 52 — and even without
 /// malice it breaks the layout, because an escape measures as zero
-/// cells. See `tui/sanitize.zig`.
-fn metaRow(canvas: *tui.Canvas, key: []const u8, value: []const u8) !void {
-    try notedRow(canvas, key, "", value);
+/// cells. See `tui/sanitize.zig`. A path has no bound worth relying on
+/// either: one wider than the row is cut, as it would wrap and push the rows
+/// below it off the screen. The table printed at the end has it whole.
+fn metaRow(canvas: *tui.Canvas, key: []const u8, value: []const u8, content_w: usize) !void {
+    try notedRow(canvas, key, "", value, content_w);
 }
 
 /// `metaRow` with `note`, which is ours, ahead of the value.
-fn notedRow(canvas: *tui.Canvas, key: []const u8, note: []const u8, value: []const u8) !void {
+fn notedRow(canvas: *tui.Canvas, key: []const u8, note: []const u8, value: []const u8, content_w: usize) !void {
     var lw: std.Io.Writer = .fixed(&canvas.scratch);
     try lw.print("{s}{s}{s: <9}{s}{s}", .{
         theme.margin_pad,
@@ -336,9 +338,10 @@ fn notedRow(canvas: *tui.Canvas, key: []const u8, note: []const u8, value: []con
         theme.sub,
         note,
     });
-    try tui.sanitize.write(&lw, value);
+    var value_buf: [512]u8 = undefined;
+    try lw.writeAll(tty.fitted(&value_buf, value, content_w));
     try lw.writeAll(theme.reset);
-    try canvas.row(lw.buffered());
+    try canvas.row(tui.cell.truncate(lw.buffered(), theme.margin + content_w));
 }
 
 fn writeKey(lw: *std.Io.Writer, key: []const u8, action: []const u8) !void {
@@ -491,6 +494,45 @@ test "text this screen did not write cannot drive the terminal" {
     try testing.expect(std.mem.indexOf(u8, frame, "\x1b]52") == null);
     try testing.expect(std.mem.indexOf(u8, frame, "\x1b[1;1H") == null);
     try testing.expect(std.mem.indexOf(u8, frame, "\x1b[31m") == null);
+}
+
+test "an engine's label takes the same column with an escape in it as without" {
+    var v = testView();
+    const plain = "llama.cpp";
+    v.arms[1].label = "llama\x1b[1;1Hcpp";
+    var buf: [16 * 1024]u8 = undefined;
+    var other: [16 * 1024]u8 = undefined;
+    const hostile = try drawToBuf(v, &buf);
+    v.arms[1].label = plain;
+    const expected = try drawToBuf(v, &other);
+    try testing.expectEqual(roundsColumn(expected, plain), roundsColumn(hostile, "llama?[1;1Hcpp"));
+}
+
+/// The cell the rounds start at in the row that shows `label`.
+fn roundsColumn(frame: []const u8, label: []const u8) ?usize {
+    var lines = std.mem.splitScalar(u8, frame, '\n');
+    while (lines.next()) |line| {
+        if (std.mem.indexOf(u8, line, label) == null) continue;
+        return tui.cell.width(line[0 .. std.mem.indexOf(u8, line, "·") orelse return null]);
+    }
+    return null;
+}
+
+test "a name or a path of any length is cut to its row, not lost with the frame" {
+    var v = testView();
+    v.done = true;
+    v.model = "/models/\x1b[31m" ++ "m" ** 3000 ++ ".gguf";
+    v.receipt = "/receipts/" ++ "r" ** 3000;
+    v.device = "d" ** 100;
+    for ([_]bool{ false, true }) |incomplete| {
+        v.receipt_incomplete = incomplete;
+        var buf: [16 * 1024]u8 = undefined;
+        const frame = try drawToBuf(v, &buf);
+        var lines = std.mem.splitScalar(u8, frame, '\n');
+        while (lines.next()) |line| try testing.expect(tui.cell.width(line) <= theme.margin + 92);
+        try testing.expect(std.mem.indexOf(u8, frame, "/models/?[31mmmm") != null);
+        try testing.expect(std.mem.indexOf(u8, frame, "/receipts/rrr") != null);
+    }
 }
 
 test "completed comparisons keep all engines and the footer within the viewport" {
