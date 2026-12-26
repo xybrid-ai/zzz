@@ -169,14 +169,16 @@ pub fn run(init: std.process.Init, host: []const u8, json: bool) !u8 {
     } else true;
     report.cleanup_verified = remote_clean and cases_clean and !process.cleanup_unverified.load(.acquire);
     report.interrupted = stop.interrupted.load(.acquire);
-    var output: std.Io.Writer.Allocating = .init(init.gpa);
-    defer output.deinit();
-    report.write(&output.writer, json) catch |err| switch (err) {
-        // The only way growing memory fails to take a write.
-        error.WriteFailed => return error.OutOfMemory,
-    };
-    try tty.write(output.written());
+    try print(init.io, report, json);
     return report.exitCode();
+}
+
+/// Fails with what kept stdout from taking the report, such as a full disk.
+fn print(io: std.Io, report: reports.Report, json: bool) std.Io.File.Writer.Error!void {
+    var buffer: [4096]u8 = undefined;
+    var stdout = tty.output(io, &buffer);
+    report.write(&stdout.interface, json) catch return stdout.err.?;
+    stdout.interface.flush() catch return stdout.err.?;
 }
 
 fn perform(ctx: Context, env: *const std.process.Environ.Map, report: *reports.Report, rows: *std.ArrayList(reports.Case)) !void {
@@ -603,6 +605,15 @@ test "repeated connections fail for remote survivors despite successful local cl
     try std.testing.expect(std.mem.startsWith(u8, row.detail, "repeat 1:"));
     try std.testing.expect(std.mem.indexOf(u8, row.processes_before, "child 42 42 101 S") != null);
     try std.testing.expect(std.mem.indexOf(u8, row.processes_at_assertion, "child 42 42 101 S") != null);
+}
+
+test "a report that cannot be written fails with the disk's reason, not a connection's" {
+    const io = @import("failing_io.zig").write(error.NoSpaceLeft);
+    // Within the writer's buffer, and past it.
+    inline for (.{ "x", "x" ** 8192 }) |detail| {
+        const report: reports.Report = .{ .host = "pi", .cases = &.{.{ .id = "close", .status = .pass, .detail = detail }} };
+        for ([_]bool{ false, true }) |json| try std.testing.expectError(error.NoSpaceLeft, print(io, report, json));
+    }
 }
 
 test "a control command that cannot be built for want of memory says so" {
