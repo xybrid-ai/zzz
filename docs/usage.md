@@ -385,6 +385,23 @@ with exit status `2`, and a few other command lines have changed:
 | `zzzbench ssh check --json my-pi` was refused | Runs, as `zzzbench ssh check my-pi --json` does |
 | `ZZZBENCH_RUNS_DIR=DIR zzzbench compare ...` exited with `2` and ran nothing when it could not create its receipt in `DIR` | Runs, prints its numbers, and exits with `0`; a script that needs the receipt checks for it: `ls DIR/*/result.json` |
 
+### Output Changes
+
+What the JSON says is the same as before. The rest has changed where text was
+lost, cut without saying so, or shown as it came:
+
+| Output | Before | Now |
+|--------|--------|-----|
+| `devices`, `models`, `engines`, `compare`, and `--help` in a file that already holds text, as in `(date; zzzbench engines) > FILE` | Replaced that text | Follows it |
+| The tables of `devices`, `models`, and `engines` | An accented or wide name shifted the rest of its row, and control characters reached the terminal | The columns line up, and a control character shows as `?`; scripts should read `--json` |
+| A device's label in `--probe-test` | Cut at 48 characters | Whole |
+| A message that quotes `adb`, `devicectl`, `ssh`, or a probe | Ran its lines together, and cut long text without saying so | Starts each line after the first with `\|`, and says how much it cut, as in `[88 B more]` |
+| The name of a command that ran out of time | Cut without saying so when too long to print | Ends in `...` when cut |
+| The live comparison, and the progress of a model upload | Long names and narrow terminals wrapped their rows | Names are cut to the row; on a narrow terminal the comparison closes up its columns and leaves out words, never part of a number |
+
+The table a live comparison prints when it closes still names the device, model,
+and receipt in full.
+
 ## Results
 
 | Output | Location |
