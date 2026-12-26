@@ -125,7 +125,8 @@ pub fn runComparisonScreen(
     // The table also goes to the real terminal, so a comparison run
     // through the dashboard leaves the same artifact a scripted one
     // does rather than vanishing with the alternate screen.
-    try tty.write(tui.terminal.leave_alt_screen);
+    // Also when stdout has gone away: what the receipt lacks goes to stderr.
+    tty.write(tui.terminal.leave_alt_screen) catch {};
     raw_tty.disable();
     try printResult(io, result, receipt, .table);
 }
@@ -290,14 +291,21 @@ test "comparison headless output, live view and receipt agree on depth and inval
 }
 
 /// Plays the probe for one comparison of zzz with llamacpp by the built
-/// executable, and spoils the receipt between its plan and its first run.
+/// executable. Between the plan and the first engine's answer it does what a
+/// disk or a terminal may do to the command meanwhile.
 const StandInProbe = struct {
     const net = @import("net_compat");
     const FakeProbe = @import("exec_client.zig").FakeProbe;
 
     listener: net.fd_t,
-    /// Where receipts are made.
-    runs: std.Io.Dir,
+    /// Where receipts are made. One found there is spoiled.
+    runs: ?std.Io.Dir = null,
+    /// The end the command's stdout is read from, to be closed.
+    stdout: ?std.Io.File = null,
+    /// The end its stderr is read from. What is in it by then goes to `said`.
+    stderr: ?std.Io.File = null,
+    said_buf: [512]u8 = undefined,
+    said: []const u8 = "",
     failure: ?anyerror = null,
 
     fn listen(path: []const u8) !net.fd_t {
@@ -326,7 +334,7 @@ const StandInProbe = struct {
         @memcpy(hello.source[0.."linux sysfs".len], "linux sysfs");
         try probe.sendBytes(std.mem.asBytes(&hello));
 
-        var spoiled = false;
+        var running = false;
         while (true) {
             var request: proto.ExecRequest.Decoded = undefined;
             probe.readRequest(&request) catch |err| switch (err) {
@@ -348,9 +356,9 @@ const StandInProbe = struct {
                     .decode_tok_s = 32,
                     .prefill_tok_s = 128,
                 });
-            if (answer.len > 0 and !spoiled) {
-                try self.spoilReceipt();
-                spoiled = true;
+            if (answer.len > 0 and !running) {
+                try self.interfere();
+                running = true;
             }
             try probe.sendEvent(.{ .kind = .accepted, .run_id = request.run_id });
             try probe.sendOutput(request.run_id, 0, .stdout, answer);
@@ -358,13 +366,23 @@ const StandInProbe = struct {
         }
     }
 
+    fn interfere(self: *StandInProbe) !void {
+        const io = std.testing.io;
+        if (self.runs) |runs| try spoilReceipt(runs);
+        if (self.stdout) |file| file.close(io);
+        if (self.stderr) |file| {
+            var pending = [_]std.posix.pollfd{.{ .fd = file.handle, .events = std.posix.POLL.IN, .revents = 0 }};
+            if (try std.posix.poll(&pending, 0) > 0) self.said = self.said_buf[0..try file.readStreaming(io, &.{&self.said_buf})];
+        }
+    }
+
     /// Puts a file where one engine's output goes, and a directory where the
     /// result goes.
-    fn spoilReceipt(self: *StandInProbe) !void {
+    fn spoilReceipt(runs: std.Io.Dir) !void {
         const io = std.testing.io;
-        var entries = self.runs.iterate();
+        var entries = runs.iterate();
         const receipt = try entries.next(io) orelse return error.NoReceipt;
-        var dir = try self.runs.openDir(io, receipt.name, .{});
+        var dir = try runs.openDir(io, receipt.name, .{});
         defer dir.close(io);
         try dir.access(io, "plan.json", .{});
         try dir.writeFile(io, .{ .sub_path = "llamacpp", .data = "" });
@@ -372,50 +390,114 @@ const StandInProbe = struct {
     }
 };
 
-test "both front ends print the numbers, then the same lines on what the receipt lacks" {
+/// One comparison by the built executable, through either front end, with a
+/// directory for its probe's socket and its receipts.
+const BuiltComparison = struct {
     const process = @import("process.zig");
+    const io = std.testing.io;
+    const FrontEnd = enum { headless, screen };
+
+    tmp: std.testing.TmpDir,
+    /// `ZZZBENCH_RUNS_DIR`, open.
+    runs: std.Io.Dir,
+    runs_path: []const u8,
+    argv: []const []const u8,
+    env: std.process.Environ.Map,
+    probe: StandInProbe,
+
+    /// `arena` must outlive what is returned.
+    fn init(arena: std.mem.Allocator, front_end: FrontEnd) !BuiltComparison {
+        var tmp = std.testing.tmpDir(.{});
+        errdefer tmp.cleanup();
+        var runs = try tmp.dir.createDirPathOpen(io, "runs", .{ .open_options = .{ .iterate = true } });
+        errdefer runs.close(io);
+        // Relative, so that the socket's fits an address wherever the checkout is.
+        const runs_path = try std.fmt.allocPrint(arena, ".zig-cache/tmp/{s}/runs", .{tmp.sub_path});
+        const socket = try std.fmt.allocPrint(arena, ".zig-cache/tmp/{s}/probe.sock", .{tmp.sub_path});
+        var env: std.process.Environ.Map = .init(arena);
+        try env.put("PATH", "/no-such-zzzbench-test-path");
+        try env.put("ZZZBENCH_RUNS_DIR", runs_path);
+        const command: []const []const u8 = if (front_end == .headless) &.{"compare"} else &.{};
+        return .{
+            .tmp = tmp,
+            .runs = runs,
+            .runs_path = runs_path,
+            .argv = try std.mem.concat(arena, []const u8, &.{
+                &.{@import("test_options").zzzbench_exe},
+                command,
+                &.{ socket, "--vs", "llamacpp", "--model", "/data/local/tmp/model.gguf", "--reps", "1" },
+            }),
+            .env = env,
+            .probe = .{ .listener = try StandInProbe.listen(socket) },
+        };
+    }
+
+    fn deinit(self: *BuiltComparison) void {
+        StandInProbe.net.close(self.probe.listener);
+        self.runs.close(io);
+        self.tmp.cleanup();
+    }
+
+    /// The path of the only receipt.
+    fn receiptPath(self: *BuiltComparison, arena: std.mem.Allocator) ![]const u8 {
+        var entries = self.runs.iterate();
+        const receipt = try entries.next(io) orelse return error.NoReceipt;
+        return std.fmt.allocPrint(arena, "{s}/{s}", .{ self.runs_path, receipt.name });
+    }
+
+    /// Runs it with the reading ends of its streams given to the probe, stdout
+    /// only if that is to close it. Returns its exit status and adds to `said`
+    /// all of its stderr.
+    fn run(self: *BuiltComparison, close_stdout: bool, said: *std.Io.Writer.Allocating) !u8 {
+        var child = try process.spawn(io, .{
+            .argv = self.argv,
+            .environ_map = &self.env,
+            .stdin = .ignore,
+            .stdout = if (close_stdout) .pipe else .ignore,
+            .stderr = .pipe,
+        });
+        defer process.cleanup(&child, io);
+        self.probe.stdout = child.stdout;
+        self.probe.stderr = child.stderr;
+        // The probe closes it.
+        child.stdout = null;
+        const thread = try std.Thread.spawn(.{}, StandInProbe.work, .{&self.probe});
+        const ended = process.wait(&child, io, .within(10 * std.time.ns_per_s));
+        // The probe serves it for as long as it is there.
+        if (ended) |_| {} else |_| process.cleanup(&child, io);
+        thread.join();
+        const term = try ended;
+        try std.testing.expectEqual(null, self.probe.failure);
+        try said.writer.writeAll(self.probe.said);
+        var buf: [512]u8 = undefined;
+        while (child.stderr.?.readStreaming(io, &.{&buf})) |n| {
+            try said.writer.writeAll(buf[0..n]);
+        } else |err| if (err != error.EndOfStream) return err;
+        return term.exited;
+    }
+};
+
+test "both front ends print the numbers, then the same lines on what the receipt lacks" {
     const testing = std.testing;
-    const io = testing.io;
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
-    for ([_]struct { name: []const u8, args: []const []const u8 }{
-        .{ .name = "headless", .args = &.{"compare"} },
-        .{ .name = "screen", .args = &.{} },
-    }) |front_end| {
-        errdefer std.debug.print("with the {s} front end\n", .{front_end.name});
-        var tmp = testing.tmpDir(.{});
-        defer tmp.cleanup();
-        var runs = try tmp.dir.createDirPathOpen(io, "runs", .{ .open_options = .{ .iterate = true } });
-        defer runs.close(io);
-        const base = try std.fmt.allocPrint(arena, ".zig-cache/tmp/{s}", .{tmp.sub_path});
-        const socket = try std.fmt.allocPrint(arena, "{s}/probe.sock", .{base});
-        const runs_path = try std.fmt.allocPrint(arena, "{s}/runs", .{base});
-        var env: std.process.Environ.Map = .init(arena);
-        try env.put("PATH", "/no-such-zzzbench-test-path");
-        try env.put("ZZZBENCH_RUNS_DIR", runs_path);
-
-        const argv = try std.mem.concat(arena, []const u8, &.{
-            &.{@import("test_options").zzzbench_exe},
-            front_end.args,
-            &.{ socket, "--vs", "llamacpp", "--model", "/data/local/tmp/model.gguf", "--reps", "1" },
-        });
-
-        var probe: StandInProbe = .{ .listener = try StandInProbe.listen(socket), .runs = runs };
-        defer StandInProbe.net.close(probe.listener);
-        const thread = try std.Thread.spawn(.{}, StandInProbe.work, .{&probe});
-        const output = process.capture(testing.allocator, io, argv, 10_000, &env);
+    for (std.enums.values(BuiltComparison.FrontEnd)) |front_end| {
+        errdefer std.debug.print("with the {t} front end\n", .{front_end});
+        var comparison: BuiltComparison = try .init(arena, front_end);
+        defer comparison.deinit();
+        comparison.probe.runs = comparison.runs;
+        const thread = try std.Thread.spawn(.{}, StandInProbe.work, .{&comparison.probe});
+        const output = BuiltComparison.process.capture(testing.allocator, testing.io, comparison.argv, 10_000, &comparison.env);
         thread.join();
         const result = try output;
         defer result.deinit(testing.allocator);
         errdefer std.debug.print("{any}\n{s}\n", .{ result.term, result.stderr });
 
-        try testing.expectEqual(null, probe.failure);
+        try testing.expectEqual(null, comparison.probe.failure);
         try testing.expectEqual(0, result.term.exited);
-        var entries = runs.iterate();
-        const receipt = (try entries.next(io)).?.name;
-        const root = try std.fmt.allocPrint(arena, "{s}/{s}", .{ runs_path, receipt });
+        const root = try comparison.receiptPath(arena);
         const numbers = try std.fmt.allocPrint(arena,
             \\zzz                     128.00           32.00   1.00x pf / 1.00x dec
             \\  prefill: 1 measured, range 128.00–128.00 tok/s; spread unknown (one repetition)
@@ -429,13 +511,60 @@ test "both front ends print the numbers, then the same lines on what the receipt
             \\
         , .{root});
         try testing.expect(std.mem.indexOf(u8, result.stdout, numbers) != null);
-        try testing.expectEqualStrings(try std.fmt.allocPrint(arena,
-            \\zzzbench compare: could not write all of the engines' output: NotDir
-            \\zzzbench compare: could not write {0s}/result.json: IsDir
-            \\zzzbench compare: receipt at {0s} is incomplete
-            \\
-        , .{root}), result.stderr);
-        try runs.access(io, try std.fmt.allocPrint(arena, "{s}/SUMMARY.md", .{receipt}), .{});
+        try testing.expectEqualStrings(try std.fmt.allocPrint(arena, spoiled, .{root}), result.stderr);
+        const summary = try std.Io.Dir.cwd().readFileAlloc(testing.io, try std.fs.path.join(arena, &.{ root, "SUMMARY.md" }), arena, .limited(65536));
+        try testing.expect(std.mem.indexOf(u8, summary, "digests: [plan.json](plan.json). ") != null);
+        try testing.expect(std.mem.indexOf(u8, summary, "conditions: not saved. Raw process output was not all saved.\n") != null);
+    }
+}
+
+/// What stderr says of a receipt `StandInProbe` spoiled.
+const spoiled =
+    \\zzzbench compare: could not write all of the engines' output: NotDir
+    \\zzzbench compare: could not write {0s}/result.json: IsDir
+    \\zzzbench compare: receipt at {0s} is incomplete
+    \\
+;
+
+test "both front ends say what the receipt lacks when stdout has gone away" {
+    const testing = std.testing;
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    for (std.enums.values(BuiltComparison.FrontEnd)) |front_end| {
+        errdefer std.debug.print("with the {t} front end\n", .{front_end});
+        var comparison: BuiltComparison = try .init(arena, front_end);
+        defer comparison.deinit();
+        comparison.probe.runs = comparison.runs;
+        var said: std.Io.Writer.Allocating = .init(arena);
+        try testing.expectEqual(@intFromEnum(cli.ExitStatus.setup), try comparison.run(true, &said));
+        const root = try comparison.receiptPath(arena);
+        try testing.expectEqualStrings(try std.fmt.allocPrint(arena, spoiled ++ "zzzbench compare: WriteFailed\n", .{root}), said.written());
+    }
+}
+
+test "a receipt that cannot be made is reported before the first run, and again beside the numbers" {
+    const testing = std.testing;
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    for (std.enums.values(BuiltComparison.FrontEnd)) |front_end| {
+        errdefer std.debug.print("with the {t} front end\n", .{front_end});
+        var comparison: BuiltComparison = try .init(arena, front_end);
+        defer comparison.deinit();
+        try comparison.runs.writeFile(testing.io, .{ .sub_path = "file", .data = "" });
+        const file = try std.fmt.allocPrint(arena, "{s}/file", .{comparison.runs_path});
+        try comparison.env.put("ZZZBENCH_RUNS_DIR", file);
+
+        var said: std.Io.Writer.Allocating = .init(arena);
+        try testing.expectEqual(0, try comparison.run(false, &said));
+        const early = comparison.probe.said;
+        try testing.expectStringStartsWith(early, try std.fmt.allocPrint(arena, "zzzbench compare: could not create {s}/", .{file}));
+        try testing.expectStringEndsWith(early, ": NotDir\nzzzbench compare: this comparison has no receipt\n");
+        try testing.expectEqual(2, std.mem.count(u8, early, "\n"));
+        try testing.expectEqualStrings(try std.mem.concat(arena, u8, &.{ early, early }), said.written());
     }
 }
 

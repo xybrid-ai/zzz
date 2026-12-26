@@ -101,8 +101,9 @@ pub const View = struct {
     done: bool = false,
     /// The receipt's path, empty if there is none.
     receipt: []const u8 = "",
-    /// Some or all of the receipt could not be saved. Which part and why is
-    /// said on stderr, once this screen is gone.
+    /// Some or all of the receipt could not be saved, which is worth stopping
+    /// a long run for. Which part and why is said on stderr, once this screen
+    /// is gone.
     receipt_incomplete: bool = false,
 };
 
@@ -166,7 +167,7 @@ fn detailsFit(v: View, port: tui.Viewport) bool {
     // Seven header rows, a separator and the final key row. Receipt and
     // live progress rows must fit before spending any rows on detail.
     var rows: usize = 9 + v.arm_count;
-    if (v.done and (v.receipt.len > 0 or v.receipt_incomplete)) rows += 1;
+    if (v.receipt_incomplete or (v.done and v.receipt.len > 0)) rows += 1;
     if (v.live) |live| {
         if (!v.done and live.arm < v.arm_count) rows += 1;
     }
@@ -288,6 +289,7 @@ fn writeMetric(lw: *std.Io.Writer, metric: result_mod.Metric, is_baseline: bool)
 }
 
 fn footerRunning(canvas: *tui.Canvas, v: View) !void {
+    if (v.receipt_incomplete) try receiptRow(canvas, v);
     var lw: std.Io.Writer = .fixed(&canvas.scratch);
     try lw.print("{s}{s}", .{ theme.margin_pad, theme.faint });
     if (v.stopping) {
@@ -300,17 +302,18 @@ fn footerRunning(canvas: *tui.Canvas, v: View) !void {
 }
 
 fn footerDone(canvas: *tui.Canvas, v: View, compact_spread: bool) !void {
-    if (v.receipt_incomplete) {
-        try notedRow(canvas, "receipt", if (v.receipt.len > 0) "incomplete, at " else "not saved", v.receipt);
-    } else if (v.receipt.len > 0) {
-        try metaRow(canvas, "receipt", v.receipt);
-    }
+    if (v.receipt_incomplete or v.receipt.len > 0) try receiptRow(canvas, v);
     var lw: std.Io.Writer = .fixed(&canvas.scratch);
     try lw.print("{s}{s}", .{ theme.margin_pad, theme.faint });
     try writeKey(&lw, "any key", "exit");
     if (compact_spread) try lw.writeAll(" · ? = one repetition");
     try lw.writeAll(theme.reset);
     try canvas.writeRaw(lw.buffered());
+}
+
+fn receiptRow(canvas: *tui.Canvas, v: View) !void {
+    const note = if (!v.receipt_incomplete) "" else if (v.receipt.len > 0) "incomplete, at " else "not saved";
+    try notedRow(canvas, "receipt", note, v.receipt);
 }
 
 /// `value` is never ours: a device name arrives off the wire, a model

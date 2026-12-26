@@ -21,9 +21,8 @@ const result_mod = @import("result.zig");
 const run = @import("run.zig");
 
 /// The files of one comparison. Losing one must not cost the measurement, so
-/// a failure to save is kept here, for `writeLost` to name once the numbers are
-/// shown. Nothing after `create` allocates: running out of memory is never
-/// one of those failures.
+/// a failure to save is kept here, for `writeLost` to name. Nothing after
+/// `create` allocates: running out of memory is never one of those failures.
 pub const Receipt = struct {
     gpa: std.mem.Allocator,
     io: std.Io,
@@ -115,7 +114,11 @@ pub const Receipt = struct {
     pub fn writeResult(self: *Receipt, result: result_mod.Result) error{Canceled}!void {
         if (self.canceled) return error.Canceled;
         try self.save(.result, json.writeResult, .{result});
-        try self.save(.summary, markdown.write, .{result});
+        try self.save(.summary, markdown.write, .{ result, markdown.Missing{
+            .plan = self.lost.get(.plan) != null,
+            .output = self.lost.get(.output) != null,
+            .result = self.lost.get(.result) != null,
+        } });
     }
 
     fn documentName(part: Part) []const u8 {

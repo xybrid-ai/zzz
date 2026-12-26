@@ -8,7 +8,11 @@ const proto = @import("proto");
 
 const result_mod = @import("result.zig");
 
-pub fn write(out: *std.Io.Writer, result: result_mod.Result) std.Io.Writer.Error!void {
+/// What the receipt this report goes into does not hold in full, so that the
+/// report does not send its reader there.
+pub const Missing = struct { plan: bool = false, output: bool = false, result: bool = false };
+
+pub fn write(out: *std.Io.Writer, result: result_mod.Result, missing: Missing) std.Io.Writer.Error!void {
     try out.writeAll("# Benchmark report\n\nDevice: ");
     try markdown(out, result.device);
     try out.writeAll("\n\nModel: ");
@@ -23,10 +27,17 @@ pub fn write(out: *std.Io.Writer, result: result_mod.Result) std.Io.Writer.Error
         result.policy.n_generate,
     });
     try conditions(out, result);
-    try out.writeAll("Commands, environment and available file digests: [plan.json](plan.json). " ++
-        "All repetitions, failures and observed device conditions: [result.json](result.json). " ++
-        "Raw process output is retained in each engine directory.\n\n" ++
-        "| Engine | Metric | Tokens/s | Ratio to baseline | Measured | Range | Spread |\n" ++
+    try out.print("Commands, environment and available file digests: {s}. ", .{
+        if (missing.plan) "not saved" else "[plan.json](plan.json)",
+    });
+    try out.print("All repetitions, failures and observed device conditions: {s}. ", .{
+        if (missing.result) "not saved" else "[result.json](result.json)",
+    });
+    try out.writeAll(if (missing.output)
+        "Raw process output was not all saved.\n\n"
+    else
+        "Raw process output is retained in each engine directory.\n\n");
+    try out.writeAll("| Engine | Metric | Tokens/s | Ratio to baseline | Measured | Range | Spread |\n" ++
         "|---|---|---:|---:|---:|---:|---:|\n");
     var complete: usize = 0;
     for (result.arms) |arm| {
@@ -37,7 +48,7 @@ pub fn write(out: *std.Io.Writer, result: result_mod.Result) std.Io.Writer.Error
         "It describes observed variation, not a confidence interval or proof of a speed difference. " ++
         "One repetition cannot establish stability. Missing or failed repetitions suppress that engine's aggregate.\n\n");
     try failures(out, result);
-    try diagnostics(out, result);
+    try diagnostics(out, result, missing);
     try out.print("## Recap\n\n{d}/{d} engines completed every measured repetition. ", .{ complete, result.arms.len });
     try out.writeAll("Review variability and matching workloads before interpreting ratios.\n\n");
     for (result_mod.phases) |phase| try chart(out, result, phase);
@@ -65,7 +76,7 @@ fn conditions(out: *std.Io.Writer, result: result_mod.Result) !void {
     try out.writeAll("\n\n");
 }
 
-fn diagnostics(out: *std.Io.Writer, result: result_mod.Result) !void {
+fn diagnostics(out: *std.Io.Writer, result: result_mod.Result, missing: Missing) !void {
     try out.writeAll("## Process and device conditions\n\n" ++
         "CPU time and memory faults cover the whole child process, including model loading and warm-up. " ++
         "CPU time sums all threads and can exceed elapsed wall time. These are not timings of an individual model phase. " ++
@@ -94,11 +105,13 @@ fn diagnostics(out: *std.Io.Writer, result: result_mod.Result) !void {
             try out.writeAll("unavailable | unavailable | unavailable | unavailable | unavailable |\n");
         }
     }
-    try frequencyRows(out, result);
+    try frequencyRows(out, result, missing);
 }
 
-fn frequencyRows(out: *std.Io.Writer, result: result_mod.Result) !void {
-    try out.writeAll("\nFrequency residency (time-weighted clock per policy; raw counter deltas in result.json):\n\n");
+fn frequencyRows(out: *std.Io.Writer, result: result_mod.Result, missing: Missing) !void {
+    try out.print("\nFrequency residency (time-weighted clock per policy; raw counter deltas {s}):\n\n", .{
+        if (missing.result) "not saved" else "in result.json",
+    });
     for (result.arms) |arm| {
         for (arm.repetitions) |rep| {
             if (!rep.measured) continue;
@@ -215,13 +228,13 @@ test "a Linux run's report says what voids a repetition and what it could not ju
     var arms = [_]result_mod.ArmResult{.{ .id = "zzz", .label = "zzz", .fidelity = .summary, .repetitions = &reps }};
     var out = std.Io.Writer.Allocating.init(std.testing.allocator);
     defer out.deinit();
-    try write(&out.writer, .{ .run_id = 1, .device = "pi", .model_path = "m", .model_sha256 = "", .policy = .{}, .conditions = .linux, .arms = &arms });
+    try write(&out.writer, .{ .run_id = 1, .device = "pi", .model_path = "m", .model_sha256 = "", .policy = .{}, .conditions = .linux, .arms = &arms }, .{});
     try std.testing.expect(std.mem.indexOf(u8, out.written(), "no firmware throttle state") != null);
     try std.testing.expect(std.mem.indexOf(u8, out.written(), "round 1: conditions; reason pages swapped out") != null);
 
     var android = std.Io.Writer.Allocating.init(std.testing.allocator);
     defer android.deinit();
-    try write(&android.writer, .{ .run_id = 1, .device = "phone", .model_path = "m", .model_sha256 = "", .policy = .{}, .arms = &arms });
+    try write(&android.writer, .{ .run_id = 1, .device = "phone", .model_path = "m", .model_sha256 = "", .policy = .{}, .arms = &arms }, .{});
     try std.testing.expect(std.mem.indexOf(u8, android.written(), "Device conditions") == null);
 }
 
@@ -229,7 +242,7 @@ test "report escapes metadata and preserves failed results without invented rate
     var arms = [_]result_mod.ArmResult{.{ .id = "zzz", .label = "bad|<script>\n```", .fidelity = .summary, .repetitions = &.{} }};
     var out = std.Io.Writer.Allocating.init(std.testing.allocator);
     defer out.deinit();
-    try write(&out.writer, .{ .run_id = 1, .device = "phone", .model_path = "model", .model_sha256 = "", .policy = .{}, .arms = &arms });
+    try write(&out.writer, .{ .run_id = 1, .device = "phone", .model_path = "model", .model_sha256 = "", .policy = .{}, .arms = &arms }, .{});
     try std.testing.expect(std.mem.indexOf(u8, out.written(), "bad\\|&lt;script&gt;") != null);
     try std.testing.expect(std.mem.indexOf(u8, out.written(), "0/1 engines completed") != null);
     try std.testing.expect(std.mem.indexOf(u8, out.written(), "unavailable") != null);
@@ -240,6 +253,32 @@ test "a report is byte for byte what it has been" {
     const fixture = @import("fixture.zig");
     var out: std.Io.Writer.Allocating = .init(std.testing.allocator);
     defer out.deinit();
-    try write(&out.writer, fixture.result);
+    try write(&out.writer, fixture.result, .{});
     try std.testing.expectEqualStrings(@embedFile("../testdata/comparison-summary.md"), out.written());
+}
+
+test "a report does not send its reader to what was not saved" {
+    const fixture = @import("fixture.zig");
+    const whole = @embedFile("../testdata/comparison-summary.md");
+    const Case = struct { missing: Missing, replaced: []const [2][]const u8 };
+    for ([_]Case{
+        .{ .missing = .{ .plan = true }, .replaced = &.{.{ "digests: [plan.json](plan.json).", "digests: not saved." }} },
+        .{ .missing = .{ .output = true }, .replaced = &.{.{ "output is retained in each engine directory.", "output was not all saved." }} },
+        .{ .missing = .{ .result = true }, .replaced = &.{
+            .{ "conditions: [result.json](result.json).", "conditions: not saved." },
+            .{ "counter deltas in result.json", "counter deltas not saved" },
+        } },
+    }) |case| {
+        var expected = try std.testing.allocator.dupe(u8, whole);
+        defer std.testing.allocator.free(expected);
+        for (case.replaced) |pair| {
+            const next = try std.mem.replaceOwned(u8, std.testing.allocator, expected, pair[0], pair[1]);
+            std.testing.allocator.free(expected);
+            expected = next;
+        }
+        var out: std.Io.Writer.Allocating = .init(std.testing.allocator);
+        defer out.deinit();
+        try write(&out.writer, fixture.result, case.missing);
+        try std.testing.expectEqualStrings(expected, out.written());
+    }
 }

@@ -383,6 +383,7 @@ with exit status `2`, and a few other command lines have changed:
 | `zzzbench tcp:17879 tcp:17880` connected to the last one | `zzzbench tcp:17879 --probe phone:tcp:17880` |
 | `zzzbench devices help` listed the devices | Prints the help, as `--help` does wherever it stands |
 | `zzzbench ssh check --json my-pi` was refused | Runs, as `zzzbench ssh check my-pi --json` does |
+| `ZZZBENCH_RUNS_DIR=DIR zzzbench compare ...` exited with `2` and ran nothing when it could not create its receipt in `DIR` | Runs, prints its numbers, and exits with `0`; a script that needs the receipt checks for it: `ls DIR/*/result.json` |
 
 ## Results
 
@@ -395,6 +396,11 @@ with exit status `2`, and a few other command lines have changed:
 Each receipt holds the plan, the raw output of every process, the result JSON,
 and a `SUMMARY.md`. Receipts can contain local paths, device identifiers, and
 configuration; review them before sharing.
+
+A comparison that cannot save all of its receipt still runs and prints its
+numbers. stderr names what is missing after them, and also before the first run
+when it is the directory or the plan, so you can stop a long comparison early.
+`SUMMARY.md` says what is missing too.
 
 The upload record lets later runs check a model's size instead of a full
 on-device checksum. Deleting it is safe: the next run verifies by checksum and
@@ -412,4 +418,6 @@ skips unchanged uploads.
 When `devices`, `models`, or `engines` exits with `2`, the reason is on stderr and
 stdout stays empty, so a script never reads part of a list. `compare` exits with
 `0` once it prints a result; check the result for repetitions that failed or were
-void. [`ssh check`](#check-an-ssh-host) lists what each code means for its cases.
+void. That holds even if its [receipt](#results) could not be saved: a script
+that needs the evidence should check that `result.json` is there, and stderr for
+anything else that is missing. [`ssh check`](#check-an-ssh-host) lists what each code means for its cases.

@@ -43,7 +43,8 @@ pub const Worker = struct {
 /// The screen's state, written by the coordinator's thread and read by
 /// the render loop. Everything is fixed-size and copied out under the
 /// lock, so the renderer never holds a pointer into a running run: the
-/// names it borrows are the plan's, which no run changes.
+/// names it borrows are the plan's and the receipt's path, which no run
+/// changes.
 pub const LiveComparison = struct {
     io: std.Io,
     mutex: std.Io.Mutex = .init,
@@ -61,6 +62,7 @@ pub const LiveComparison = struct {
         self.view.n_prompt = plan.policy.n_prompt;
         self.view.n_generate = plan.policy.n_generate;
         self.view.arm_count = @min(plan.arms.len, comparison_screen.max_arms);
+        self.showReceipt();
         const cells = @as(usize, plan.policy.reps) +
             @as(usize, if (plan.policy.warmup) 1 else 0);
         for (plan.arms[0..self.view.arm_count], 0..) |arm, index| {
@@ -111,15 +113,19 @@ pub const LiveComparison = struct {
         self.view.stopping = true;
     }
 
+    fn showReceipt(self: *LiveComparison) void {
+        self.view.receipt = if (self.receipt.dir != null) self.receipt.root else "";
+        self.view.receipt_incomplete = !self.receipt.complete();
+    }
+
     /// Call once the coordinator's thread has ended and the receipt is
-    /// written. The view borrows the receipt's path from then on.
+    /// written.
     pub fn markDone(self: *LiveComparison, result: result_mod.Result) void {
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
         self.view.done = true;
         self.view.live = null;
-        self.view.receipt = if (self.receipt.dir != null) self.receipt.root else "";
-        self.view.receipt_incomplete = !self.receipt.complete();
+        self.showReceipt();
         for (result.arms, 0..) |arm, index| {
             if (index >= self.view.arm_count) break;
             self.view.arms[index].metrics = arm.metrics;
@@ -226,6 +232,21 @@ test "the finished screen is byte for byte what it has been" {
     defer out.deinit();
     try comparison_screen.draw(view, .{ .cols = 100, .rows = 30, .content_w = 92 }, &out.writer);
     try testing.expectEqualStrings(@embedFile("../testdata/comparison-screen.golden"), out.written());
+}
+
+test "a run's screen says from its start that the receipt is lost, and nothing while it is not" {
+    for ([_]?anyerror{ error.NotDir, null }) |failure| {
+        var receipt: receipt_mod.Receipt = .{ .gpa = testing.allocator, .io = testing.io, .root = "/runs/example", .engine_ids = &.{} };
+        receipt.lost.set(.directory, failure);
+        var live: LiveComparison = .{ .io = testing.io, .receipt = &receipt };
+        live.seed(fixture.plan);
+        var out: std.Io.Writer.Allocating = .init(testing.allocator);
+        defer out.deinit();
+        try comparison_screen.draw(live.snapshot(), .{ .cols = 100, .rows = 30, .content_w = 92 }, &out.writer);
+        try testing.expectEqual(failure != null, std.mem.indexOf(u8, out.written(), "receipt") != null);
+        try testing.expectEqual(failure != null, std.mem.indexOf(u8, out.written(), "not saved") != null);
+        try testing.expect(std.mem.indexOf(u8, out.written(), "stop after this repetition") != null);
+    }
 }
 
 test "the finished screen says when the receipt is not all there" {

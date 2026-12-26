@@ -61,11 +61,14 @@ pub const PreparedComparison = struct {
         };
     }
 
-    /// The receipt of this comparison, its plan already in it.
+    /// The receipt of this comparison, its plan already in it. What of that
+    /// could not be saved is said on stderr now, while a long run can still be
+    /// called off, and again by the caller beside the numbers.
     pub fn startReceipt(self: *const PreparedComparison, gpa: std.mem.Allocator, io: std.Io) !receipt_mod.Receipt {
         var receipt: receipt_mod.Receipt = try .create(gpa, io, self.receipt_root, self.stamp, self.plan.run_id, self.engine_ids);
         errdefer receipt.deinit();
         try receipt.writePlan(self.plan, self.sources);
+        std.debug.print("{f}", .{std.fmt.alt(receipt, .writeLost)});
         return receipt;
     }
 };

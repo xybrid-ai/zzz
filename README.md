@@ -112,7 +112,7 @@ unsupported.
   and refuses builds for the wrong architecture, including x86 builds under
   Rosetta.
 - **Numbers with receipts** — every comparison keeps the raw output its results
-  were computed from.
+  were computed from, and says so if it could not be saved.
 
 ### zzzbench
 
