@@ -85,7 +85,9 @@ pub const Checks = struct {
     }
 
     fn work(self: *Checks, slot: *Slot) void {
-        slot.result = ssh.check(self.gpa, self.arena, self.io, slot.host, .{ .interrupted = &self.stop });
+        slot.result = ssh.check(self.gpa, self.arena, self.io, slot.host, .{ .interrupted = &self.stop }) catch
+            // Nothing was learned about the host: launching it asks it again.
+            .{ .state = device.state_unchecked, .selectable = true };
         slot.phase.store(done, .release);
     }
 
@@ -208,4 +210,20 @@ test "closing the picker interrupts a check that is still waiting" {
     try std.testing.expect(ssh_process.now() - started < 3 * std.time.ns_per_s);
     try std.testing.expectEqualStrings(device.state_unchecked, candidates[0].transport_state);
     try std.testing.expect(candidates[0].selectable);
+}
+
+test "a check that runs out of memory leaves its host unchecked, not refused" {
+    const ssh_transport = @import("../ssh_transport.zig");
+    const failing_io = @import("../failing_io.zig");
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    ssh_transport.setClient(.{ .path = "/usr/bin/ssh", .failure = null });
+    defer ssh_transport.setClient(.{});
+    var candidates = [_]device.Candidate{
+        .{ .platform = .linux, .id = "ssh:example-pi", .name = "example-pi", .transport = "ssh", .transport_state = device.state_unchecked, .source = .ssh_config },
+    };
+    var checks = try Checks.init(std.testing.allocator, arena.allocator(), failing_io.spawn(error.OutOfMemory), &candidates);
+    defer checks.finish(&candidates);
+    checks.runNow(&candidates, &.{0});
+    try std.testing.expect(candidates[0].unchecked() and candidates[0].selectable);
 }

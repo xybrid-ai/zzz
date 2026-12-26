@@ -116,11 +116,18 @@ fn scanRoot(
         // `Sample-8B.gguf` pointing at a blob named after its SHA, and
         // the name is where both the display name and the quant tag
         // live. Symlinks open fine on every consumer of this path.
-        const canonical = std.Io.Dir.cwd().realPathFileAlloc(io, joined, gpa) catch continue;
+        const canonical = std.Io.Dir.cwd().realPathFileAlloc(io, joined, gpa) catch |err| switch (err) {
+            error.OutOfMemory, error.Canceled => |e| return e,
+            else => continue,
+        };
         var keep_canonical = false;
         defer if (!keep_canonical) gpa.free(canonical);
         if (contains(seen.items, canonical)) continue;
-        const model = inspect(gpa, arena, joined, source) catch continue;
+        // Unreadable, or not a GGUF: not a model to offer.
+        const model = inspect(gpa, arena, joined, source) catch |err| switch (err) {
+            error.OutOfMemory, error.Canceled => |e| return e,
+            else => continue,
+        };
         try models.append(gpa, model);
         try seen.append(gpa, canonical);
         keep_canonical = true;
@@ -179,6 +186,10 @@ fn readConfiguredDirs(
 
 pub fn parseModelDirs(arena: std.mem.Allocator, text: []const u8, home: ?[]const u8) ![][]const u8 {
     const paths = try config_file.stringArray(arena, text, "model_dirs");
+    errdefer {
+        for (paths) |path| arena.free(path);
+        arena.free(paths);
+    }
     for (paths) |*path| {
         const raw = path.*;
         if (std.mem.eql(u8, raw, "~")) {
@@ -308,10 +319,13 @@ pub fn select(
     dir: std.Io.Dir,
     models: []const Model,
     wanted: []const u8,
-) Match {
-    if (matchPath(gpa, io, dir, models, wanted)) |model| return .{ .found = model };
+) error{ OutOfMemory, Canceled }!Match {
+    if (try matchPath(gpa, io, dir, models, wanted)) |model| return .{ .found = model };
     if (endsWithGguf(wanted)) {
-        if (dir.access(io, wanted, .{})) |_| return .none else |_| {}
+        if (dir.access(io, wanted, .{})) |_| return .none else |err| switch (err) {
+            error.Canceled => return error.Canceled,
+            else => {},
+        }
     }
     return match(models, wanted);
 }
@@ -324,11 +338,23 @@ pub fn select(
 /// Both sides are resolved, which also makes a symlink and its target
 /// the same answer. Null when `wanted` is not a path to a catalogued
 /// file.
-fn matchPath(gpa: std.mem.Allocator, io: std.Io, dir: std.Io.Dir, models: []const Model, wanted: []const u8) ?Model {
-    const target = dir.realPathFileAlloc(io, wanted, gpa) catch return null;
+fn matchPath(
+    gpa: std.mem.Allocator,
+    io: std.Io,
+    dir: std.Io.Dir,
+    models: []const Model,
+    wanted: []const u8,
+) error{ OutOfMemory, Canceled }!?Model {
+    const target = dir.realPathFileAlloc(io, wanted, gpa) catch |err| switch (err) {
+        error.OutOfMemory, error.Canceled => |e| return e,
+        else => return null,
+    };
     defer gpa.free(target);
     for (models) |model| {
-        const candidate = dir.realPathFileAlloc(io, model.path, gpa) catch continue;
+        const candidate = dir.realPathFileAlloc(io, model.path, gpa) catch |err| switch (err) {
+            error.OutOfMemory, error.Canceled => |e| return e,
+            else => continue,
+        };
         defer gpa.free(candidate);
         if (std.mem.eql(u8, candidate, target)) return model;
     }
@@ -548,15 +574,15 @@ test "a path selects its file; a GGUF path outside the catalogue selects nothing
     const models = [_]Model{ testModel(plain), testModel(blue) };
 
     // Relative paths and symlinks resolve to the catalogued file.
-    try expectPicked(select(gpa, io, tmp.dir, &models, "catalogue/Demo-1B-Q4_0.gguf"), "relative", plain);
-    try expectPicked(select(gpa, io, tmp.dir, &models, "link.gguf"), "symlink", blue);
-    try std.testing.expect(select(gpa, io, tmp.dir, &models, "Demo-1B") == .ambiguous);
-    try expectPicked(select(gpa, io, tmp.dir, &models, "Demo-1B-Q4_0.gguf"), "file name", plain);
+    try expectPicked(try select(gpa, io, tmp.dir, &models, "catalogue/Demo-1B-Q4_0.gguf"), "relative", plain);
+    try expectPicked(try select(gpa, io, tmp.dir, &models, "link.gguf"), "symlink", blue);
+    try std.testing.expect(try select(gpa, io, tmp.dir, &models, "Demo-1B") == .ambiguous);
+    try expectPicked(try select(gpa, io, tmp.dir, &models, "Demo-1B-Q4_0.gguf"), "file name", plain);
 
     // A copy outside the catalogue is the file this path names.
     try tmp.dir.writeFile(io, .{ .sub_path = "Demo-1B-Q4_0.gguf", .data = "" });
-    try std.testing.expect(select(gpa, io, tmp.dir, &models, "Demo-1B-Q4_0.gguf") == .none);
-    try expectPicked(select(gpa, io, tmp.dir, &models, "Demo-1B-Q4_0"), "stem", plain);
+    try std.testing.expect(try select(gpa, io, tmp.dir, &models, "Demo-1B-Q4_0.gguf") == .none);
+    try expectPicked(try select(gpa, io, tmp.dir, &models, "Demo-1B-Q4_0"), "stem", plain);
 }
 
 pub fn writeTable(writer: *std.Io.Writer, models: []const Model) !void {
@@ -636,4 +662,76 @@ test "model JSON keeps scriptable metadata and the absolute path" {
     try writeJson(&writer, &models);
     try std.testing.expect(std.mem.indexOf(u8, writer.buffered(), "\"path\":\"/models/qwen.gguf\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, writer.buffered(), "\"parameter_count\":600000000") != null);
+}
+
+fn expandModelDirs(gpa: std.mem.Allocator) !void {
+    const paths = try parseModelDirs(gpa, "model_dirs = [\"~/one\", \"/two\", \"~\"]\n", "/home/tester");
+    defer {
+        for (paths) |path| gpa.free(path);
+        gpa.free(paths);
+    }
+    try std.testing.expectEqualStrings("/home/tester/one", paths[0]);
+    try std.testing.expectEqualStrings("/home/tester", paths[2]);
+}
+
+test "model_dirs that cannot be expanded are freed" {
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, expandModelDirs, .{});
+    // The first entry is read, and the second has no home to expand to.
+    try std.testing.expectError(error.HomeUnavailable, parseModelDirs(
+        std.testing.allocator,
+        "model_dirs = [\"/one\", \"~/two\"]\n",
+        null,
+    ));
+}
+
+/// The smallest GGUF: version 3, no tensors, no metadata.
+const empty_gguf = "GGUF" ++ "\x03\x00\x00\x00" ++ "\x00" ** 16;
+
+fn scanFixtures(gpa: std.mem.Allocator, root: []const u8) !void {
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const models = try scan(gpa, arena_state.allocator(), std.testing.io, .{ .workspace_path = root, .home = root });
+    try std.testing.expectEqual(@as(usize, 2), models.len);
+    try std.testing.expectEqualStrings("Demo-1B", models[0].name);
+    try std.testing.expectEqualStrings("Q4_0", models[0].quant);
+    try std.testing.expectEqual(@as(u64, empty_gguf.len), models[0].size_bytes);
+    try std.testing.expectEqualStrings("Demo-2B", models[1].name);
+    try std.testing.expectEqual(Source.config, models[1].source);
+}
+
+test "a scan that runs out of memory fails rather than list fewer models" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "fixtures/models");
+    try tmp.dir.createDirPath(io, "more");
+    try tmp.dir.createDirPath(io, ".config/zzzbench");
+    try tmp.dir.writeFile(io, .{ .sub_path = "fixtures/models/Demo-1B-Q4_0.gguf", .data = empty_gguf });
+    // Files that are not models are skipped, as is a second link to one.
+    try tmp.dir.writeFile(io, .{ .sub_path = "fixtures/models/truncated.gguf", .data = empty_gguf[0 .. empty_gguf.len - 1] });
+    try tmp.dir.symLink(io, "nowhere.gguf", "fixtures/models/dangling.gguf", .{});
+    try tmp.dir.writeFile(io, .{ .sub_path = "more/Demo-2B-Q8_0.gguf", .data = empty_gguf });
+    try tmp.dir.symLink(io, "Demo-2B-Q8_0.gguf", "more/again.gguf", .{});
+    try tmp.dir.writeFile(io, .{ .sub_path = ".config/zzzbench/config.toml", .data = "model_dirs = [\"~/more\"]\n" });
+    const root = try tmp.dir.realPathFileAlloc(io, ".", std.testing.allocator);
+    defer std.testing.allocator.free(root);
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, scanFixtures, .{root});
+}
+
+fn selectByPath(gpa: std.mem.Allocator, dir: std.Io.Dir, models: []const Model) !void {
+    try expectPicked(try select(gpa, std.testing.io, dir, models, "./Demo-1B-Q4_0.gguf"), "relative", models[0].path);
+}
+
+test "a path that cannot be resolved for want of memory is not an unknown model" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "Demo-1B-Q4_0.gguf", .data = "" });
+    const path = try tmp.dir.realPathFileAlloc(io, "Demo-1B-Q4_0.gguf", gpa);
+    defer gpa.free(path);
+    const models = [_]Model{testModel(path)};
+    try std.testing.checkAllAllocationFailures(gpa, selectByPath, .{ tmp.dir, @as([]const Model, &models) });
+    const failing_io = @import("failing_io.zig");
+    try std.testing.expectError(error.Canceled, select(gpa, failing_io.realPath(error.Canceled), tmp.dir, &models, "Demo-1B-Q4_0.gguf"));
 }

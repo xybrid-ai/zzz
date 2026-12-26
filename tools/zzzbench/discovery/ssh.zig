@@ -41,15 +41,21 @@ pub fn configuredHosts(
     io: std.Io,
     home: ?[]const u8,
     config_home: ?[]const u8,
-) []const []const u8 {
-    const text = (config_file.read(gpa, io, home, config_home) catch |err| {
-        std.debug.print("zzzbench: config.toml unreadable ({s}); no SSH hosts\n", .{@errorName(err)});
-        return &.{};
+) error{ OutOfMemory, Canceled }![]const []const u8 {
+    const text = (config_file.read(gpa, io, home, config_home) catch |err| switch (err) {
+        error.OutOfMemory, error.Canceled => |e| return e,
+        else => |e| {
+            std.debug.print("zzzbench: config.toml unreadable ({s}); no SSH hosts\n", .{@errorName(e)});
+            return &.{};
+        },
     }) orelse return &.{};
     defer gpa.free(text);
-    const parsed = parseHosts(arena, text) catch |err| {
-        std.debug.print("zzzbench: config.toml: ssh_hosts is not a list of strings ({s})\n", .{@errorName(err)});
-        return &.{};
+    const parsed = parseHosts(arena, text) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => |e| {
+            std.debug.print("zzzbench: config.toml: ssh_hosts is not a list of strings ({s})\n", .{@errorName(e)});
+            return &.{};
+        },
     };
     // Counted, never echoed: a rejected entry may hold control bytes.
     if (parsed.skipped > 0) std.debug.print(
@@ -96,34 +102,42 @@ pub fn scan(
     hosts: []const []const u8,
 ) ![]device.Candidate {
     const rows = try arena.alloc(device.Candidate, hosts.len);
+    for (hosts, rows) |host, *row| row.* = .{
+        .platform = .linux,
+        // Transport-qualified, like the endpoint the host becomes: a config
+        // alias may not take an id another transport already uses
+        // ("localhost", a phone's serial), or `--devices` would pick
+        // whichever was scanned first.
+        .id = try idFor(arena, host),
+        .name = try arena.dupe(u8, host),
+        .transport = "ssh",
+        .transport_state = "unreachable",
+        .selectable = false,
+    };
+    var out_of_memory: std.atomic.Value(bool) = .init(false);
     var group: std.Io.Group = .init;
-    for (hosts, rows) |host, *row| group.async(io, describe, .{ gpa, arena, io, host, row });
-    group.await(io) catch {};
+    for (hosts, rows) |host, *row| group.async(io, describe, .{ gpa, arena, io, host, row, &out_of_memory });
+    // Every task has ended by the time this returns, cancelled or not.
+    try group.await(io);
+    if (out_of_memory.load(.acquire)) return error.OutOfMemory;
     return rows;
 }
 
+/// One host's row. A group's task can report nothing but its cancellation,
+/// so `out_of_memory` carries the other failure to `scan`.
 fn describe(
     gpa: std.mem.Allocator,
     arena: std.mem.Allocator,
     io: std.Io,
     host: []const u8,
     row: *device.Candidate,
-) void {
-    row.* = .{
-        .platform = .linux,
-        .id = host,
-        .name = host,
-        .transport = "ssh",
-        .transport_state = "unreachable",
-        .selectable = false,
+    out_of_memory: *std.atomic.Value(bool),
+) error{Canceled}!void {
+    const found = check(gpa, arena, io, host, .{}) catch |err| switch (err) {
+        error.OutOfMemory => return out_of_memory.store(true, .release),
+        error.Canceled => return error.Canceled,
     };
-    // Transport-qualified, like the endpoint the host becomes: a config
-    // alias may not take an id another transport already uses
-    // ("localhost", a phone's serial), or `--devices` would pick whichever
-    // was scanned first.
-    row.id = idFor(arena, host) catch return;
-    row.name = arena.dupe(u8, host) catch return;
-    apply(row, check(gpa, arena, io, host, .{}), .model);
+    apply(row, found, .model);
 }
 
 /// What one identity query found out about a host.
@@ -147,10 +161,12 @@ pub fn check(
     io: std.Io,
     host: []const u8,
     limits: ssh_transport.Limits,
-) Check {
-    const result = ssh_transport.run(gpa, io, host, identity_command, .{ .timeout_s = scan_timeout_s, .limits = limits }) catch |err| {
-        if (err == error.Interrupted) return .{ .state = device.state_unchecked, .selectable = true };
-        return .{ .state = ssh_client.state(err) orelse if (err == error.Timeout) "unreachable" else "ssh-error" };
+) error{ OutOfMemory, Canceled }!Check {
+    const result = ssh_transport.run(gpa, io, host, identity_command, .{ .timeout_s = scan_timeout_s, .limits = limits }) catch |err| switch (err) {
+        error.OutOfMemory, error.Canceled => |e| return e,
+        error.Interrupted => return .{ .state = device.state_unchecked, .selectable = true },
+        error.Timeout => return .{ .state = "unreachable" },
+        else => return .{ .state = ssh_client.state(err) orelse "ssh-error" },
     };
     defer result.deinit(gpa);
     if (result.sshFailure()) |failure| return .{
@@ -168,23 +184,28 @@ pub fn check(
         else
             "",
     };
+    return describeIdentity(arena, identity);
+}
+
+/// What the host said of itself, as a row shows it. The text is copied.
+fn describeIdentity(arena: std.mem.Allocator, identity: Identity) error{OutOfMemory}!Check {
     var name_buf: [128]u8 = undefined;
     var soc_buf: [64]u8 = undefined;
     var found: Check = .{ .state = "ready", .selectable = true };
     const model = tui.sanitize.into(&name_buf, if (identity.model.len > 0) identity.model else identity.nodename);
-    found.model = arena.dupe(u8, model) catch "";
-    found.soc = upperDupe(arena, tui.sanitize.into(&soc_buf, identity.soc)) catch "";
-    found.platform_label = systemLabel(arena, identity.system);
+    found.model = try arena.dupe(u8, model);
+    found.soc = try upperDupe(arena, tui.sanitize.into(&soc_buf, identity.soc));
+    found.platform_label = try systemLabel(arena, identity.system);
     found.detail = found.model;
     // The bundle carries aarch64 Linux binaries only.
     if (!std.mem.eql(u8, identity.machine, "aarch64") or !isLinux(identity.system)) {
         found.state = "unsupported";
         found.selectable = false;
         var machine_buf: [32]u8 = undefined;
-        found.detail = std.fmt.allocPrint(arena, "{s} {s} — the bundle runs on aarch64 Linux only", .{
+        found.detail = try std.fmt.allocPrint(arena, "{s} {s} — the bundle runs on aarch64 Linux only", .{
             tui.sanitize.into(&machine_buf, identity.machine),
             systemName(identity.system),
-        }) catch "";
+        });
     }
     return found;
 }
@@ -219,12 +240,12 @@ fn systemName(system: []const u8) []const u8 {
 }
 
 /// The PLATFORM cell: what the host said it runs, lowercased.
-fn systemLabel(arena: std.mem.Allocator, system: []const u8) []const u8 {
+fn systemLabel(arena: std.mem.Allocator, system: []const u8) error{OutOfMemory}![]const u8 {
     if (isLinux(system)) return "";
     if (std.mem.eql(u8, system, "Darwin")) return "macos";
     var buf: [32]u8 = undefined;
     const safe = tui.sanitize.into(&buf, system);
-    const out = arena.alloc(u8, safe.len) catch return "";
+    const out = try arena.alloc(u8, safe.len);
     for (safe, out) |c, *o| o.* = std.ascii.toLower(c);
     return out;
 }
@@ -338,9 +359,9 @@ test "a host without a device tree identifies by hostname" {
     try std.testing.expect(!isLinux(mac.system) and isLinux("") and isLinux("Linux"));
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
-    try std.testing.expectEqualStrings("macos", systemLabel(arena.allocator(), "Darwin"));
-    try std.testing.expectEqualStrings("freebsd", systemLabel(arena.allocator(), "FreeBSD"));
-    try std.testing.expectEqualStrings("", systemLabel(arena.allocator(), "Linux"));
+    try std.testing.expectEqualStrings("macos", try systemLabel(arena.allocator(), "Darwin"));
+    try std.testing.expectEqualStrings("freebsd", try systemLabel(arena.allocator(), "FreeBSD"));
+    try std.testing.expectEqualStrings("", try systemLabel(arena.allocator(), "Linux"));
 }
 
 test "a check folds into its row, keeping an alias the user chose" {
@@ -393,4 +414,67 @@ test "the identity command reaches the login shell as one quoted word" {
     try std.testing.expect(std.mem.endsWith(u8, identity_command, "'"));
     // One opening and one closing quote: nothing inside ends the word early.
     try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, identity_command, "'"));
+}
+
+fn describeTwoHosts(gpa: std.mem.Allocator) !void {
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const pi = try describeIdentity(arena, .{ .model = "Raspberry Pi 5", .soc = "bcm2712", .machine = "aarch64", .nodename = "pi", .system = "Linux" });
+    try std.testing.expectEqualStrings("Raspberry Pi 5", pi.model);
+    try std.testing.expectEqualStrings("BCM2712", pi.soc);
+    const other = try describeIdentity(arena, .{ .model = "", .soc = "", .machine = "amd64", .nodename = "example", .system = "FreeBSD" });
+    try std.testing.expectEqualStrings("freebsd", other.platform_label);
+    try std.testing.expectEqualStrings("amd64 FreeBSD \u{2014} the bundle runs on aarch64 Linux only", other.detail);
+}
+
+test "a host that answered is not described without its answer when memory runs out" {
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, describeTwoHosts, .{});
+    // An arena takes several of the texts from one block. Every room short
+    // of enough for all of them fails each text in turn.
+    var buf: [32]u8 = undefined;
+    for (0..buf.len) |room| {
+        var small = std.heap.FixedBufferAllocator.init(buf[0..room]);
+        try std.testing.expectError(error.OutOfMemory, describeIdentity(small.allocator(), .{
+            .model = "Raspberry Pi 5 Model B",
+            .soc = "bcm2712",
+            .machine = "aarch64",
+            .nodename = "pi",
+            .system = "FreeBSD",
+        }));
+    }
+}
+
+test "running out of memory is not an unreachable host" {
+    const failing_io = @import("../failing_io.zig");
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const gpa = std.testing.allocator;
+    ssh_transport.setClient(.{ .path = "/usr/bin/ssh", .failure = null });
+    defer ssh_transport.setClient(.{});
+    const no_memory = failing_io.spawn(error.OutOfMemory);
+    try std.testing.expectError(error.OutOfMemory, check(gpa, arena, no_memory, "example-pi", .{}));
+    try std.testing.expectError(error.OutOfMemory, scan(gpa, arena, no_memory, &.{ "example-pi", "test-board" }));
+    try std.testing.expectError(error.Canceled, check(gpa, arena, failing_io.spawn(error.Canceled), "example-pi", .{}));
+    const rows = try scan(gpa, arena, failing_io.spawn(error.AccessDenied), &.{"example-pi"});
+    try std.testing.expectEqualStrings("ssh-error", rows[0].transport_state);
+}
+
+fn readConfiguredHosts(gpa: std.mem.Allocator, config_home: []const u8) !void {
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const hosts = try configuredHosts(gpa, arena_state.allocator(), std.testing.io, null, config_home);
+    try std.testing.expectEqual(@as(usize, 2), hosts.len);
+    try std.testing.expectEqualStrings("test-board", hosts[1]);
+}
+
+test "hosts that cannot be read for want of memory are not no hosts" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(std.testing.io, "zzzbench");
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "zzzbench/config.toml", .data = "ssh_hosts = [\"example-pi\", \"test-board\"]\n" });
+    const config_home = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
+    defer std.testing.allocator.free(config_home);
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, readConfiguredHosts, .{config_home});
 }

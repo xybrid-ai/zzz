@@ -115,11 +115,12 @@ pub fn prepare(gpa: std.mem.Allocator, arena: std.mem.Allocator, io: std.Io, end
         std.mem.span(path)
     else
         try std.fs.path.join(arena, &.{ exe_dir, "zzzprobe" });
-    std.Io.Dir.cwd().access(io, probe_path, .{ .execute = true }) catch {
+    std.Io.Dir.cwd().access(io, probe_path, .{ .execute = true }) catch |err| {
+        if (err == error.Canceled) return error.Canceled;
         std.debug.print("zzzbench: supply a host probe beside zzzbench or set ZZZBENCH_PROBE_BIN ({s})\n", .{probe_path});
         return error.HostProbeMissing;
     };
-    const failure = try start(gpa, arena, io, endpoint, probe_path, defaultLogPath(arena), startup_ms) orelse return;
+    const failure = try start(gpa, arena, io, endpoint, probe_path, try defaultLogPath(arena), startup_ms) orelse return;
     report(gpa, arena, io, endpoint, failure);
     return failure.problem.err();
 }
@@ -134,7 +135,7 @@ pub fn start(
     log_path: ?[]const u8,
     wait_ms: u32,
 ) !?Failure {
-    const log = openLog(io, log_path);
+    const log = try openLog(io, log_path);
     // Only a log this probe writes is its output. When that log cannot be
     // created, one an earlier probe left at the path would put that probe's
     // last words in this one's mouth.
@@ -160,7 +161,7 @@ pub fn start(
     const deadline_ns = ssh_process.now() + @as(i128, wait_ms) * std.time.ns_per_ms;
     var exited = false;
     while (ssh_process.now() < deadline_ns) {
-        std.Io.sleep(io, .fromMilliseconds(25), .awake) catch {};
+        try std.Io.sleep(io, .fromMilliseconds(25), .awake);
         // An exit is the reason; there is no point waiting for an answer.
         if (ssh_process.poll(&child) catch null) |_| {
             exited = true;
@@ -168,11 +169,11 @@ pub fn start(
         }
         if (wire.probeHealthy(endpoint)) return null;
     }
-    const holders = portHolders(gpa, arena, io, endpoint);
+    const holders = try portHolders(gpa, arena, io, endpoint);
     return .{
         .problem = classify(holders, started_pid, exited),
         .started_pid = started_pid,
-        .last_line = if (written) |path| lastLogLine(arena, io, path) else "",
+        .last_line = if (written) |path| try lastLogLine(arena, io, path) else "",
         .log_path = written,
     };
 }
@@ -256,16 +257,19 @@ fn contains(processes: []const Process, pid: i32) bool {
 }
 
 /// Who holds a `tcp:` endpoint's port; null when that cannot be told.
-fn portHolders(gpa: std.mem.Allocator, arena: std.mem.Allocator, io: std.Io, endpoint: []const u8) ?Holders {
+fn portHolders(gpa: std.mem.Allocator, arena: std.mem.Allocator, io: std.Io, endpoint: []const u8) error{ OutOfMemory, Canceled }!?Holders {
     if (!std.mem.startsWith(u8, endpoint, "tcp:")) return null;
     const port = (wire.parseTcpEndpoint(endpoint) catch return null).port;
     var spec_buf: [16]u8 = undefined;
     const spec = std.fmt.bufPrint(&spec_buf, "-iTCP:{d}", .{port}) catch return null;
-    const result = ssh_process.capture(gpa, io, &.{ "lsof", "-nP", spec, "-FpcnT" }, tool_timeout_ms, null) catch return null;
+    const result = ssh_process.capture(gpa, io, &.{ "lsof", "-nP", spec, "-FpcnT" }, tool_timeout_ms, null) catch |err| switch (err) {
+        error.OutOfMemory, error.Canceled => |e| return e,
+        else => return null,
+    };
     defer result.deinit(gpa);
     // 1 is "nothing matched"; a missing lsof is the shell's 127.
     if (result.term != .exited or result.term.exited > 1) return null;
-    return parseLsof(arena, result.stdout, port, std.c.getpid()) catch null;
+    return try parseLsof(arena, result.stdout, port, std.c.getpid());
 }
 
 /// When a process started and its command line, from `ps`.
@@ -293,20 +297,23 @@ fn describe(
     io: std.Io,
     pid: i32,
     environ_map: ?*const std.process.Environ.Map,
-) ?Detail {
+) error{ OutOfMemory, Canceled }!?Detail {
     var pid_buf: [16]u8 = undefined;
     const pid_text = std.fmt.bufPrint(&pid_buf, "{d}", .{pid}) catch return null;
     // `lstart` follows the locale, and in French (`mar.  6 oct. 12:00:00
     // 2026`) runs past the 24 columns `parsePs` splits at. Only the time is
     // pinned, so the command line keeps the operator's character set.
     const argv = [_][]const u8{ "env", "-u", "LC_ALL", "LC_TIME=C", "ps", "-o", "lstart=,args=", "-p", pid_text };
-    const result = ssh_process.capture(gpa, io, &argv, tool_timeout_ms, environ_map) catch return null;
+    const result = ssh_process.capture(gpa, io, &argv, tool_timeout_ms, environ_map) catch |err| switch (err) {
+        error.OutOfMemory, error.Canceled => |e| return e,
+        else => return null,
+    };
     defer result.deinit(gpa);
     if (result.term != .exited or result.term.exited != 0) return null;
     const detail = parsePs(result.stdout) orelse return null;
     return .{
-        .started = arena.dupe(u8, detail.started) catch return null,
-        .args = arena.dupe(u8, detail.args) catch return null,
+        .started = try arena.dupe(u8, detail.started),
+        .args = try arena.dupe(u8, detail.args),
     };
 }
 
@@ -320,26 +327,35 @@ pub fn lastLine(text: []const u8) []const u8 {
     return "";
 }
 
-fn lastLogLine(arena: std.mem.Allocator, io: std.Io, path: []const u8) []const u8 {
-    const text = std.Io.Dir.cwd().readFileAlloc(io, path, arena, .limited(64 * 1024)) catch return "";
+fn lastLogLine(arena: std.mem.Allocator, io: std.Io, path: []const u8) error{ OutOfMemory, Canceled }![]const u8 {
+    const text = std.Io.Dir.cwd().readFileAlloc(io, path, arena, .limited(64 * 1024)) catch |err| switch (err) {
+        error.OutOfMemory, error.Canceled => |e| return e,
+        else => return "",
+    };
     return lastLine(text);
 }
 
 /// The probe's log, created anew for each probe started; null runs the
 /// probe without one.
-fn openLog(io: std.Io, log_path: ?[]const u8) ?std.Io.File {
+fn openLog(io: std.Io, log_path: ?[]const u8) error{Canceled}!?std.Io.File {
     const path = log_path orelse return null;
-    if (std.fs.path.dirname(path)) |dir| std.Io.Dir.cwd().createDirPath(io, dir) catch return null;
-    return std.Io.Dir.cwd().createFile(io, path, .{ .truncate = true }) catch null;
+    if (std.fs.path.dirname(path)) |dir| std.Io.Dir.cwd().createDirPath(io, dir) catch |err| switch (err) {
+        error.Canceled => return error.Canceled,
+        else => return null,
+    };
+    return std.Io.Dir.cwd().createFile(io, path, .{ .truncate = true }) catch |err| switch (err) {
+        error.Canceled => return error.Canceled,
+        else => null,
+    };
 }
 
 /// `$XDG_CACHE_HOME/zzzbench/host-probe.log`, else under `~/.cache`.
-pub fn defaultLogPath(arena: std.mem.Allocator) ?[]const u8 {
+pub fn defaultLogPath(arena: std.mem.Allocator) error{OutOfMemory}!?[]const u8 {
     if (std.c.getenv("XDG_CACHE_HOME")) |cache| {
-        return std.fs.path.join(arena, &.{ std.mem.span(cache), "zzzbench", "host-probe.log" }) catch null;
+        return try std.fs.path.join(arena, &.{ std.mem.span(cache), "zzzbench", "host-probe.log" });
     }
     const home = std.c.getenv("HOME") orelse return null;
-    return std.fs.path.join(arena, &.{ std.mem.span(home), ".cache", "zzzbench", "host-probe.log" }) catch null;
+    return try std.fs.path.join(arena, &.{ std.mem.span(home), ".cache", "zzzbench", "host-probe.log" });
 }
 
 fn report(
@@ -398,7 +414,9 @@ fn printProcess(gpa: std.mem.Allocator, arena: std.mem.Allocator, io: std.Io, la
     var command_buf: [64]u8 = undefined;
     var args_buf: [256]u8 = undefined;
     const command = tui.sanitize.into(&command_buf, process.command);
-    if (describe(gpa, arena, io, process.pid, null)) |detail| {
+    // The reason is already known, and worth more than what this adds to it:
+    // no failure here may take its place.
+    if (describe(gpa, arena, io, process.pid, null) catch null) |detail| {
         std.debug.print("  {s: <8} pid {d}, since {s}: {s}\n", .{ label, process.pid, detail.started, tui.sanitize.into(&args_buf, detail.args) });
     } else {
         std.debug.print("  {s: <8} pid {d}: {s}\n", .{ label, process.pid, command });
@@ -502,7 +520,7 @@ test "a start time reads the same in any locale" {
     // cuts before its year. Where French is not installed, ps falls back
     // to the C locale and this passes either way.
     try environ.put("LC_ALL", "fr_FR.UTF-8");
-    const detail = describe(std.testing.allocator, arena_state.allocator(), std.testing.io, std.c.getpid(), &environ) orelse
+    const detail = try describe(std.testing.allocator, arena_state.allocator(), std.testing.io, std.c.getpid(), &environ) orelse
         return error.SkipZigTest;
     // `Tue Oct  6 12:00:00 2026`
     try std.testing.expectEqual(@as(usize, 24), detail.started.len);
@@ -615,8 +633,33 @@ test "a port another program holds is named, with that program" {
     var len: std.posix.socklen_t = @sizeOf(std.posix.sockaddr.in);
     try std.testing.expectEqual(@as(c_int, 0), std.c.getsockname(listener, @ptrCast(&addr), &len));
     const endpoint = try std.fmt.allocPrint(arena, "tcp:{d}", .{std.mem.bigToNative(u16, addr.port)});
-    const holders = portHolders(std.testing.allocator, arena, std.testing.io, endpoint) orelse return error.SkipZigTest;
+    const holders = try portHolders(std.testing.allocator, arena, std.testing.io, endpoint) orelse return error.SkipZigTest;
     try std.testing.expectEqual(@as(i32, std.c.getpid()), holders.listener.?.pid);
     const problem = classify(holders, -1, true);
     try std.testing.expect(problem == .taken);
+}
+
+test "a reason that cannot be found for want of memory is not guessed at" {
+    const failing_io = @import("../failing_io.zig");
+    const gpa = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    inline for (.{ error.OutOfMemory, error.Canceled }) |failure| {
+        const io = failing_io.spawn(failure);
+        try std.testing.expectError(failure, portHolders(gpa, arena, io, "tcp:7779"));
+        try std.testing.expectError(failure, describe(gpa, arena, io, 1, null));
+    }
+    // Without `lsof` nothing is known, and that is not a failure.
+    try std.testing.expectEqual(@as(?Holders, null), try portHolders(gpa, arena, failing_io.spawn(error.AccessDenied), "tcp:7779"));
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "host-probe.log", .data = "zzzprobe: bind failed\n" });
+    const log = try tmp.dir.realPathFileAlloc(std.testing.io, "host-probe.log", gpa);
+    defer gpa.free(log);
+    var none = std.heap.FixedBufferAllocator.init(&.{});
+    try std.testing.expectError(error.OutOfMemory, lastLogLine(none.allocator(), std.testing.io, log));
+    try std.testing.expectEqualStrings("zzzprobe: bind failed", try lastLogLine(arena, std.testing.io, log));
+    try std.testing.expectEqualStrings("", try lastLogLine(arena, std.testing.io, "/nonexistent-zzzbench/host-probe.log"));
 }

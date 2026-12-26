@@ -138,6 +138,8 @@ fn freeDevices(allocator: std.mem.Allocator, devices: []Device) void {
     allocator.free(devices);
 }
 
+/// The devices worth offering. The caller owns them (`freeDevices`); none of
+/// their text borrows from `output`.
 fn parseDevices(allocator: std.mem.Allocator, output: []const u8) ![]Device {
     const parsed = try std.json.parseFromSlice(DevicectlList, allocator, output, .{
         .ignore_unknown_fields = true,
@@ -177,14 +179,16 @@ fn parseDevices(allocator: std.mem.Allocator, output: []const u8) ![]Device {
         var label_buf: [128]u8 = undefined;
         var hostname_buf: [256]u8 = undefined;
         var identifier_buf: [128]u8 = undefined;
-        try devices.append(allocator, .{
-            .label = try allocator.dupe(u8, tui.sanitize.into(&label_buf, label_src)),
-            .hostname = try allocator.dupe(u8, tui.sanitize.into(
-                &hostname_buf,
-                dev.connectionProperties.potentialHostnames[0],
-            )),
-            .identifier = try allocator.dupe(u8, tui.sanitize.into(&identifier_buf, identifier_src)),
-        });
+        const label = try allocator.dupe(u8, tui.sanitize.into(&label_buf, label_src));
+        errdefer allocator.free(label);
+        const hostname = try allocator.dupe(u8, tui.sanitize.into(
+            &hostname_buf,
+            dev.connectionProperties.potentialHostnames[0],
+        ));
+        errdefer allocator.free(hostname);
+        const identifier = try allocator.dupe(u8, tui.sanitize.into(&identifier_buf, identifier_src));
+        errdefer allocator.free(identifier);
+        try devices.append(allocator, .{ .label = label, .hostname = hostname, .identifier = identifier });
     }
 
     return try devices.toOwnedSlice(allocator);
@@ -205,9 +209,12 @@ fn listDevicesJson(gpa: std.mem.Allocator, io: std.Io) ![]u8 {
             .argv = &.{ "xcrun", "devicectl", "-q", "list", "devices", "--json-output", "-" },
             .stdout_limit = .limited(256 * 1024),
             .stderr_limit = .limited(16 * 1024),
-        }) catch |e| {
-            std.debug.print("zzzbench: --auto-ios requires Xcode's `xcrun devicectl` ({s})\n", .{@errorName(e)});
-            return error.DevicectlMissing;
+        }) catch |err| switch (err) {
+            error.OutOfMemory, error.Canceled => |e| return e,
+            else => |e| {
+                std.debug.print("zzzbench: --auto-ios requires Xcode's `xcrun devicectl` ({s})\n", .{@errorName(e)});
+                return error.DevicectlMissing;
+            },
         };
 
         if (devices_res.term == .exited and devices_res.term.exited == 0) {
@@ -347,4 +354,46 @@ test "parseDevices keeps wired iOS devices when the CoreDevice tunnel is disconn
     try std.testing.expectEqualStrings("iPhone Pro", devices[0].label);
     try std.testing.expectEqualStrings("iphone.coredevice.local", devices[0].hostname);
     try std.testing.expectEqualStrings("iphone-id", devices[0].identifier);
+}
+
+fn parseTwoDevices(allocator: std.mem.Allocator) !void {
+    const devices = try parseDevices(allocator,
+        \\{"result": {"devices": [
+        \\  {
+        \\    "identifier": "phone-id",
+        \\    "connectionProperties": {"pairingState": "paired", "potentialHostnames": ["phone.coredevice.local"]},
+        \\    "deviceProperties": {"name": "Phone"},
+        \\    "hardwareProperties": {"platform": "iOS", "productType": "iPhone0,0", "reality": "physical"}
+        \\  },
+        \\  {
+        \\    "identifier": "tablet-id",
+        \\    "connectionProperties": {"pairingState": "paired", "potentialHostnames": ["tablet.coredevice.local"]},
+        \\    "deviceProperties": {"name": "Tablet"},
+        \\    "hardwareProperties": {"platform": "iOS", "productType": "iPad0,0", "reality": "physical"}
+        \\  }
+        \\]}}
+    );
+    defer freeDevices(allocator, devices);
+    try std.testing.expectEqual(@as(usize, 2), devices.len);
+    try std.testing.expectEqualStrings("phone.coredevice.local", devices[0].hostname);
+    try std.testing.expectEqualStrings("tablet-id", devices[1].identifier);
+}
+
+test "a device list that runs out of memory halfway frees what it read" {
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, parseTwoDevices, .{});
+}
+
+test "running out of memory is not a missing devicectl" {
+    const failing_io = @import("../failing_io.zig");
+    const gpa = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var peers: [1]Peer = undefined;
+    inline for (.{ error.OutOfMemory, error.Canceled }) |failure| {
+        const io = failing_io.spawn(failure);
+        try std.testing.expectError(failure, scan(gpa, arena, io));
+        try std.testing.expectError(failure, discover(gpa, arena, io, &peers));
+    }
+    try std.testing.expectError(error.DevicectlMissing, scan(gpa, arena, failing_io.spawn(error.FileNotFound)));
 }

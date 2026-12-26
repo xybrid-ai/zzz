@@ -273,7 +273,7 @@ fn bench(init: std.process.Init) !cli.ExitStatus {
     if (opts.auto) {
         const home = init.environ_map.get("HOME");
         const config_home = init.environ_map.get("XDG_CONFIG_HOME");
-        const ssh_hosts = ssh_discovery.configuredHosts(allocator, init.arena.allocator(), init.io, home, config_home);
+        const ssh_hosts = try ssh_discovery.configuredHosts(allocator, init.arena.allocator(), init.io, home, config_home);
         const discovered = discovery_setup.run(
             allocator,
             init.arena.allocator(),
@@ -282,7 +282,7 @@ fn bench(init: std.process.Init) !cli.ExitStatus {
             opts,
             &peer_buf,
             ssh_hosts,
-            ssh_config.hosts(allocator, init.arena.allocator(), init.io, home, config_home, ssh_hosts),
+            try ssh_config.hosts(allocator, init.arena.allocator(), init.io, home, config_home, ssh_hosts),
         ) catch |err| {
             reportDiscoveryError(err, opts);
             return discoveryStatus(err);
@@ -479,8 +479,8 @@ fn listDevices(
     environ: *const std.process.Environ.Map,
     opts: cli.Options,
 ) !void {
-    const ssh_hosts = ssh_discovery.configuredHosts(gpa, arena, io, environ.get("HOME"), environ.get("XDG_CONFIG_HOME"));
-    const config_hosts = ssh_config.hosts(gpa, arena, io, environ.get("HOME"), environ.get("XDG_CONFIG_HOME"), ssh_hosts);
+    const ssh_hosts = try ssh_discovery.configuredHosts(gpa, arena, io, environ.get("HOME"), environ.get("XDG_CONFIG_HOME"));
+    const config_hosts = try ssh_config.hosts(gpa, arena, io, environ.get("HOME"), environ.get("XDG_CONFIG_HOME"), ssh_hosts);
     var search_status = device_picker.SearchStatus.begin(discovery_setup.searchScope(opts.platform, ssh_hosts.len + config_hosts.len > 0));
     defer search_status.clear();
     const candidates = try catalog.scan(gpa, arena, io, discovery_setup.catalogFilter(opts.platform), ssh_hosts, config_hosts);
@@ -1320,8 +1320,8 @@ const Session = struct {
         // already on screen are merged in ahead of the scan, so the
         // filter narrows what can be added, never what is kept.
         const filter = discovery_setup.catalogFilter(self.launch_options.platform);
-        const ssh_hosts = ssh_discovery.configuredHosts(self.allocator, scratch, self.io, self.home, self.config_home);
-        const config_hosts = ssh_config.hosts(self.allocator, scratch, self.io, self.home, self.config_home, ssh_hosts);
+        const ssh_hosts = try ssh_discovery.configuredHosts(self.allocator, scratch, self.io, self.home, self.config_home);
+        const config_hosts = try ssh_config.hosts(self.allocator, scratch, self.io, self.home, self.config_home, ssh_hosts);
         const discovered = try catalog.scan(self.allocator, scratch, self.io, filter, ssh_hosts, config_hosts);
         const candidates = try device_comparison.merge(scratch, current, discovered);
         var initial: device_picker.Selection = .{};
@@ -1638,7 +1638,7 @@ const Session = struct {
         };
         // A path first, resolved on both sides, so an ordinary relative
         // path works and a symlink and its target are one answer.
-        const model = switch (model_catalog.select(self.allocator, self.io, std.Io.Dir.cwd(), models, wanted)) {
+        const model = switch (try model_catalog.select(self.allocator, self.io, std.Io.Dir.cwd(), models, wanted)) {
             .found => |found| found,
             .ambiguous => {
                 self.ui.flashFmt("'{s}' matches more than one model", .{wanted});
