@@ -2,10 +2,11 @@
 //!
 //! - A command's output, on stdout, is exact: `output` and `write` change
 //!   nothing in it, and a write that fails ends the command with a failure. A
-//!   closed pipe is no exception: `zzzbench engines | head -1` got less than
-//!   it asked for, and says so on stderr.
+//!   pipe whose reader has gone is no exception: the reader got less than was
+//!   asked for, and stderr says so.
 //! - Diagnostics, on stderr, are `diag`: one message at a time, with nothing in
-//!   it a terminal would act on. One that cannot be written is dropped.
+//!   it a terminal would act on. One that cannot be written is dropped, unless
+//!   it is what the command was asked for: that is `report`, which fails.
 //! - Screens are escape sequences, so `write` and `writeErr` pass them on as
 //!   they are. Whoever draws one filters the text it did not write.
 //!
@@ -64,15 +65,23 @@ pub var diagnostics_in_tests = false;
 ///
 /// Never fails. Whatever the message is about goes on without it.
 pub fn diag(comptime fmt: []const u8, args: anytype) void {
+    report(fmt, args) catch return;
+}
+
+/// `diag` for a command whose answer is what it says on stderr. The caller
+/// ends with the error and does no more work: nobody would learn what came of
+/// it, and a connection opened since may have the number of a closed stderr.
+pub fn report(comptime fmt: []const u8, args: anytype) std.Io.File.Writer.Error!void {
     if (builtin.is_test and !diagnostics_in_tests) return;
     // An ordinary message is one write, which ssh's own output on the same
     // terminal does not split. A longer one still comes out whole.
     var buffer: [1024]u8 = undefined;
     const stderr = std.debug.lockStderr(&buffer);
     defer std.debug.unlockStderr();
-    // Fails once stderr takes no more, and nothing further can be said there.
-    var filter: Filter = .{ .out = &stderr.file_writer.interface };
-    filter.interface.print(fmt, args) catch return;
+    const writer = &stderr.file_writer.interface;
+    var filter: Filter = .{ .out = writer };
+    filter.interface.print(fmt, args) catch return stderr.file_writer.err.?;
+    writer.flush() catch return stderr.file_writer.err.?;
 }
 
 /// Passes on what is written to `interface`, but for what a terminal acts on;
@@ -201,7 +210,7 @@ test "a diagnostic longer than any buffer comes out whole" {
     try expectSaid("zzzbench: " ++ "x" ** 6000 ++ ": no such file\n", "zzzbench: {s}: no such file\n", .{"x" ** 6000});
 }
 
-test "a stderr nobody reads any more does not stop whoever reports" {
+test "a stderr nobody reads any more stops a report, and no remark beside the work" {
     const Stderr = @import("stand_in.zig").Stderr;
     var stderr: Stderr = try .begin();
     defer stderr.deinit();
@@ -209,7 +218,11 @@ test "a stderr nobody reads any more does not stop whoever reports" {
     _ = std.c.close(unread[0]);
     _ = std.c.dup2(unread[1], std.posix.STDERR_FILENO);
     _ = std.c.close(unread[1]);
-    diag("zzzbench: {s}\n", .{"x" ** 6000});
+    // The first fits the writer's buffer, the second does not.
+    inline for (.{ "x", "x" ** 6000 }) |text| {
+        diag("zzzbench: {s}\n", .{text});
+        try std.testing.expectError(error.BrokenPipe, report("zzzbench: {s}\n", .{text}));
+    }
 }
 
 test "quoted text keeps its lines, marked, and says how much of it is missing" {

@@ -146,7 +146,11 @@ fn testProbes(init: std.process.Init, targets: cli.ProbeTest) !cli.ExitStatus {
         open_devices.reportError(err, open_devices.namedDevices(targets.discovery));
         return open_devices.failureStatus(err);
     };
-    return if (probe_test.run(opened.endpoint, peer_buf[0..opened.peer_count])) .success else .failed;
+    const passed = probe_test.run(opened.endpoint, peer_buf[0..opened.peer_count]) catch |err| {
+        tty.diag("zzzbench probe-test: {s}\n", .{@errorName(err)});
+        return .setup;
+    };
+    return if (passed) .success else .failed;
 }
 
 fn compareEngines(

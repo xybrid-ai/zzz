@@ -3,6 +3,7 @@
 //! device that hangs, floods or fails, and of what is left behind afterwards.
 
 const std = @import("std");
+const net = @import("net_compat");
 
 const process = @import("process.zig");
 const tty = @import("tty.zig");
@@ -157,6 +158,68 @@ pub const Stderr = struct {
         tty.diagnostics_in_tests = false;
         _ = std.c.dup2(original, std.posix.STDERR_FILENO);
         _ = std.c.close(original);
+    }
+};
+
+/// A probe at a Unix socket, which answers when a thread runs `serve`.
+pub const Probe = struct {
+    tmp: std.testing.TmpDir,
+    /// Relative, so that it fits a socket address wherever the checkout is.
+    endpoint: []u8,
+    listener: net.fd_t,
+    /// What it says to whoever connects before it ends its side. Borrowed.
+    greeting: []const u8 = "",
+    /// The probe closes this descriptor first, once somebody has connected.
+    hangs_up: ?net.fd_t = null,
+    failure: ?anyerror = null,
+    received_buf: [256]u8 = undefined,
+    received_len: usize = 0,
+
+    pub fn init() !Probe {
+        var tmp = std.testing.tmpDir(.{});
+        errdefer tmp.cleanup();
+        const endpoint = try std.fmt.allocPrint(gpa, ".zig-cache/tmp/{s}/probe.sock", .{tmp.sub_path});
+        errdefer gpa.free(endpoint);
+        const listener = try net.socket(std.posix.AF.UNIX, std.posix.SOCK.STREAM, 0);
+        errdefer net.close(listener);
+        const address = try net.Address.initUnix(endpoint);
+        try net.bind(listener, address.ptr(), address.len());
+        try net.listen(listener, 4);
+        return .{ .tmp = tmp, .endpoint = endpoint, .listener = listener };
+    }
+
+    pub fn deinit(self: *Probe) void {
+        net.close(self.listener);
+        gpa.free(self.endpoint);
+        self.tmp.cleanup();
+    }
+
+    /// What the last connection sent. Valid until the next `serve`.
+    pub fn received(self: *const Probe) []const u8 {
+        return self.received_buf[0..self.received_len];
+    }
+
+    /// Takes one connection and reads it to its end.
+    pub fn serve(self: *Probe) void {
+        self.received_len = 0;
+        self.failure = if (self.serveOne()) |_| null else |err| err;
+    }
+
+    fn serveOne(self: *Probe) !void {
+        var pending = [_]std.posix.pollfd{.{ .fd = self.listener, .events = std.posix.POLL.IN, .revents = 0 }};
+        if (try std.posix.poll(&pending, 10_000) == 0) return error.NobodyConnected;
+        const fd = try net.accept(self.listener, null, null, 0);
+        defer net.close(fd);
+        if (self.hangs_up) |other| net.close(other);
+        self.hangs_up = null;
+        if (try net.write(fd, self.greeting) != self.greeting.len) return error.ShortWrite;
+        if (std.c.shutdown(fd, std.posix.SHUT.WR) != 0) return error.NotShutDown;
+        while (self.received_len < self.received_buf.len) {
+            const n = try std.posix.read(fd, self.received_buf[self.received_len..]);
+            if (n == 0) return;
+            self.received_len += n;
+        }
+        return error.ReceivedTooMuch;
     }
 };
 

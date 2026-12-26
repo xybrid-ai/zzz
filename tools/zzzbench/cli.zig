@@ -18,7 +18,7 @@ const run_policy = @import("run_policy.zig");
 const logos = @import("ui/logos.zig");
 const peer_mod = @import("peer.zig");
 const ssh_transport = @import("ssh_transport.zig");
-const StandIn = @import("stand_in.zig").StandIn;
+const stand_in = @import("stand_in.zig");
 const tty = @import("tty.zig");
 const wire = @import("wire.zig");
 
@@ -1674,6 +1674,36 @@ test "a listing whose reader has gone says it was not written, and exits 2" {
     }
 }
 
+test "a probe is not tested when its report cannot be written, and the command exits 2" {
+    const io = std.testing.io;
+    var contacts = try Contacts.init();
+    defer contacts.deinit();
+    for ([_]enum { closed, unread }{ .closed, .unread }) |stderr| {
+        const unread = try std.Io.Threaded.pipe2(.{ .CLOEXEC = true });
+        _ = std.c.close(unread[0]);
+        const file: std.Io.File = .{ .handle = unread[1], .flags = .{ .nonblocking = false } };
+        var child = child: {
+            defer file.close(io);
+            break :child try ExitTest.process.spawn(io, .{
+                .argv = &.{ "/bin/sh", "-c", switch (stderr) {
+                    .closed => "exec \"$0\" --probe-test \"$1\" 2>&-",
+                    .unread => "exec \"$0\" --probe-test \"$1\"",
+                }, ExitTest.exe, contacts.probe.endpoint },
+                .environ_map = &contacts.tools.environ,
+                .stdin = .ignore,
+                .stdout = .ignore,
+                .stderr = .{ .file = file },
+            });
+        };
+        defer ExitTest.process.cleanup(&child, io);
+        const term = try ExitTest.process.wait(&child, io, .within(10 * std.time.ns_per_s));
+        // Its socket would have had the number of the closed stderr, and what
+        // is said there would have gone to the probe.
+        try std.testing.expect(!try contacts.connected());
+        try std.testing.expectEqual(@intFromEnum(ExitStatus.setup), term.exited);
+    }
+}
+
 test "bad usage and failed setup exit 2, and a failed check exits 1" {
     try ExitTest.expectRefused(.setup, &.{ "--engine", "zzz:inf" }, null, "bad --engine 'zzz:inf', expected NAME:RATE");
     try ExitTest.expectRefused(.setup, &.{ "--compare", ":20" }, null, "bad --compare ':20', expected NAME:RATE");
@@ -1689,36 +1719,30 @@ test "bad usage and failed setup exit 2, and a failed check exits 1" {
 /// A probe's socket and stand-ins for the tools devices are reached through,
 /// for command lines that must be refused before any of them hears of it.
 const Contacts = struct {
-    tools: StandIn,
-    /// Relative, so that it fits a socket address wherever the checkout is.
-    endpoint: []u8,
-    listener: net.fd_t,
+    tools: stand_in.StandIn,
+    probe: stand_in.Probe,
 
     fn init() !Contacts {
-        const gpa = std.testing.allocator;
-        var tools = try StandIn.init("adb", "exit 1\n");
+        var tools = try stand_in.StandIn.init("adb", "exit 1\n");
         errdefer tools.deinit();
         try tools.tmp.dir.symLink(std.testing.io, "adb", "ssh", .{});
-        const endpoint = try std.fmt.allocPrint(gpa, ".zig-cache/tmp/{s}/probe.sock", .{tools.tmp.sub_path});
-        errdefer gpa.free(endpoint);
-        const listener = try net.socket(std.posix.AF.UNIX, std.posix.SOCK.STREAM, 0);
-        errdefer net.close(listener);
-        const address = try net.Address.initUnix(endpoint);
-        try net.bind(listener, address.ptr(), address.len());
-        try net.listen(listener, 4);
-        return .{ .tools = tools, .endpoint = endpoint, .listener = listener };
+        return .{ .tools = tools, .probe = try .init() };
     }
 
     fn deinit(self: *Contacts) void {
-        net.close(self.listener);
-        std.testing.allocator.free(self.endpoint);
+        self.probe.deinit();
         self.tools.deinit();
     }
 
-    /// Connections nobody accepted, and launches of `adb` or `ssh`.
+    /// Nobody connected to the probe, nor launched `adb` or `ssh`.
     fn none(self: *Contacts) !bool {
-        var pending = [_]std.posix.pollfd{.{ .fd = self.listener, .events = std.posix.POLL.IN, .revents = 0 }};
-        return try std.posix.poll(&pending, 0) == 0 and try self.tools.calls("") == 0;
+        return !try self.connected() and try self.tools.calls("") == 0;
+    }
+
+    /// A connection stays pending until someone accepts it.
+    fn connected(self: *Contacts) !bool {
+        var pending = [_]std.posix.pollfd{.{ .fd = self.probe.listener, .events = std.posix.POLL.IN, .revents = 0 }};
+        return try std.posix.poll(&pending, 0) > 0;
     }
 };
 
@@ -1726,7 +1750,7 @@ test "a command line that is refused says why on one line and contacts nothing" 
     const gpa = std.testing.allocator;
     var contacts = try Contacts.init();
     defer contacts.deinit();
-    const probe = contacts.endpoint;
+    const probe = contacts.probe.endpoint;
     const Case = struct { args: []const []const u8, reason: []const u8 };
     for ([_]Case{
         // A rate typed by hand goes nowhere near a measurement or a listing.
@@ -1764,7 +1788,7 @@ test "a command line that is refused says why on one line and contacts nothing" 
     }
 
     // Both would have shown: a command line that is accepted runs `adb`, and a
-    // connection stays pending until someone accepts it.
+    // connection is seen.
     const listed = try ExitTest.process.capture(gpa, std.testing.io, &.{ ExitTest.exe, "devices", "--platform", "android" }, 10_000, &contacts.tools.environ);
     defer listed.deinit(gpa);
     try std.testing.expect(try contacts.tools.calls("devices") > 0);

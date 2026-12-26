@@ -41,6 +41,7 @@ test {
     _ = @import("failing_allocator.zig");
     _ = @import("logos_preview.zig");
     _ = @import("peer.zig");
+    _ = @import("probe_test.zig");
     _ = @import("process.zig");
     _ = @import("remote_digest.zig");
     _ = @import("series.zig");

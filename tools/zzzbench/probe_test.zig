@@ -1,9 +1,13 @@
 //! `--probe-test`: a wire diagnostic that bypasses the TUI entirely.
 //!
 //! Connects to the primary endpoint and each peer, reads Hello, reads
-//! N telemetry frames within a deadline, and prints structured PASS/FAIL. Replaces the manual `nc 127.0.0.1 PORT |
-//! xxd` + `cat /proc/net/tcp` dance when setup friction shows up (adb
-//! forward stuck, wrong port, dead probe).
+//! N telemetry frames within a deadline, and prints structured PASS/FAIL.
+//! Replaces the manual `nc 127.0.0.1 PORT | xxd` + `cat /proc/net/tcp`
+//! dance when setup friction shows up (adb forward stuck, wrong port, dead
+//! probe).
+//!
+//! The report goes to stderr and is all this command is for, so a line that
+//! cannot be written ends it.
 
 const std = @import("std");
 const proto = @import("proto");
@@ -17,38 +21,41 @@ const wire = @import("wire.zig");
 const target_frames: usize = 10;
 const telemetry_deadline_ns: i128 = @as(i128, std.time.ns_per_s) * 2;
 
-/// Whether every probe passed both Hello and telemetry.
-pub fn run(primary_endpoint: []const u8, peers: []const Peer) bool {
-    tty.diag("zzzbench probe-test\n===================\n\n", .{});
+const ReportError = std.Io.File.Writer.Error;
+
+/// Whether every probe passed both Hello and telemetry. An error is the
+/// report's, not a probe's.
+pub fn run(primary_endpoint: []const u8, peers: []const Peer) ReportError!bool {
+    try tty.report("zzzbench probe-test\n===================\n\n", .{});
 
     var passed: usize = 0;
     var total: usize = 1;
-    tty.diag("primary {f}\n", .{tty.safe(primary_endpoint)});
-    if (testOne(primary_endpoint)) passed += 1;
+    try tty.report("primary {f}\n", .{tty.safe(primary_endpoint)});
+    if (try testOne(primary_endpoint)) passed += 1;
 
     for (peers) |*p| {
         total += 1;
-        tty.diag("peer {f} {f}\n", .{ tty.safe(p.label), tty.safe(p.endpoint) });
-        if (testOne(p.endpoint)) passed += 1;
+        try tty.report("peer {f} {f}\n", .{ tty.safe(p.label), tty.safe(p.endpoint) });
+        if (try testOne(p.endpoint)) passed += 1;
     }
 
-    tty.diag("overall: {d}/{d} pass\n", .{ passed, total });
+    try tty.report("overall: {d}/{d} pass\n", .{ passed, total });
     return passed == total;
 }
 
 /// Test one probe: connect → Hello → N telemetry frames.
-fn testOne(endpoint: []const u8) bool {
+fn testOne(endpoint: []const u8) ReportError!bool {
     const t0 = time_compat.nanoTimestamp();
     var hello_buf: [@sizeOf(proto.Hello)]u8 align(@alignOf(proto.Hello)) = undefined;
     const fd = wire.connectAndReadHello(endpoint, &hello_buf) catch |e| {
-        tty.diag("  hello      FAIL ({s})\n  status     FAIL\n\n", .{@errorName(e)});
+        try tty.report("  hello      FAIL ({s})\n  status     FAIL\n\n", .{@errorName(e)});
         return false;
     };
     defer net.close(fd);
     const hello_ms = @divTrunc(time_compat.nanoTimestamp() - t0, std.time.ns_per_ms);
 
     const hello: *const proto.Hello = @ptrCast(@alignCast(&hello_buf));
-    tty.diag("  hello      OK   {d} ms — {f} / {f} / {f} / has_engine={d}\n", .{
+    try tty.report("  hello      OK   {d} ms — {f} / {f} / {f} / has_engine={d}\n", .{
         hello_ms,
         tty.safe(proto.Hello.nameSlice(&hello.device_name)),
         tty.safe(proto.Hello.nameSlice(&hello.soc_name)),
@@ -59,13 +66,13 @@ fn testOne(endpoint: []const u8) bool {
     // devices` before any probe exists — so the wire diagnostic is
     // where you check what thread count the bench will default to.
     if (hello.total_cores > 0) {
-        tty.diag("  cores      OK   {d} total, {d} perf — default threads={d}\n", .{
+        try tty.report("  cores      OK   {d} total, {d} perf — default threads={d}\n", .{
             hello.total_cores,
             hello.perf_cores,
             hello.perf_cores,
         });
     } else {
-        tty.diag("  cores      INFO probe reports no core counts — threads stays at the bench default\n", .{});
+        try tty.report("  cores      INFO probe reports no core counts — threads stays at the bench default\n", .{});
     }
 
     wire.requestHardwareInfo(fd) catch {};
@@ -75,22 +82,22 @@ fn testOne(endpoint: []const u8) bool {
     const elapsed_ms = @divTrunc(time_compat.nanoTimestamp() - t_telem, std.time.ns_per_ms);
 
     if (result.have_hardware_info) {
-        printHardwareInfo(&result.hardware_info);
+        try printHardwareInfo(&result.hardware_info);
     } else {
-        tty.diag("  hardware   INFO no hardware-info frame\n", .{});
+        try tty.report("  hardware   INFO no hardware-info frame\n", .{});
     }
 
     switch (result.status) {
         .desync => {
-            tty.diag("  telemetry  FAIL desync (unknown frame)\n  status     FAIL\n\n", .{});
+            try tty.report("  telemetry  FAIL desync (unknown frame)\n  status     FAIL\n\n", .{});
             return false;
         },
         .timeout => {
-            tty.diag("  telemetry  FAIL {d}/{d} frames in {d} ms\n  status     FAIL\n\n", .{ result.frames, target_frames, elapsed_ms });
+            try tty.report("  telemetry  FAIL {d}/{d} frames in {d} ms\n  status     FAIL\n\n", .{ result.frames, target_frames, elapsed_ms });
             return false;
         },
         .ok => {
-            tty.diag("  telemetry  OK   {d} frames in {d} ms\n  status     PASS\n\n", .{ result.frames, elapsed_ms });
+            try tty.report("  telemetry  OK   {d} frames in {d} ms\n  status     PASS\n\n", .{ result.frames, elapsed_ms });
             return true;
         },
     }
@@ -163,16 +170,39 @@ fn orDash(field: []const u8) []const u8 {
     return if (field.len > 0) field else "—";
 }
 
-fn printHardwareInfo(hw: *const proto.HardwareInfo) void {
+fn printHardwareInfo(hw: *const proto.HardwareInfo) ReportError!void {
     const npu = proto.HardwareInfo.nameSlice(&hw.npu_name);
     const npu_label = if (npu.len > 0) npu else "public API unavailable";
     const source: []const u8 = if ((hw.flags & proto.hardware_info_flag_soc_inferred) != 0) "inferred" else "identifier";
 
-    tty.diag("  hardware   OK   chip {f} / hw {f} ({s})\n", .{
+    try tty.report("  hardware   OK   chip {f} / hw {f} ({s})\n", .{
         tty.safe(orDash(proto.HardwareInfo.nameSlice(&hw.soc_name))),
         tty.safe(orDash(proto.HardwareInfo.machineSlice(&hw.machine))),
         source,
     });
-    tty.diag("             GPU  {f}\n", .{tty.safe(orDash(proto.HardwareInfo.nameSlice(&hw.gpu_name)))});
-    tty.diag("             NPU  {f}\n", .{tty.safe(npu_label)});
+    try tty.report("             GPU  {f}\n", .{tty.safe(orDash(proto.HardwareInfo.nameSlice(&hw.gpu_name)))});
+    try tty.report("             NPU  {f}\n", .{tty.safe(npu_label)});
+}
+
+test "a report whose reader has gone ends it before the probe is asked for anything" {
+    const stand_in = @import("stand_in.zig");
+    var stderr: stand_in.Stderr = try .begin();
+    defer stderr.deinit();
+    var probe: stand_in.Probe = try .init();
+    defer probe.deinit();
+    const hello: proto.Hello = .{};
+    probe.greeting = std.mem.asBytes(&hello);
+    const pipe = try std.Io.Threaded.pipe2(.{ .CLOEXEC = true });
+    _ = std.c.dup2(pipe[1], std.posix.STDERR_FILENO);
+    net.close(pipe[1]);
+    // The lines before the connection are written, and none after it.
+    probe.hangs_up = pipe[0];
+
+    const thread = try std.Thread.spawn(.{}, stand_in.Probe.serve, .{&probe});
+    const passed = run(probe.endpoint, &.{});
+    thread.join();
+    _ = try stderr.take();
+    try std.testing.expectEqual(null, probe.failure);
+    try std.testing.expectError(error.BrokenPipe, passed);
+    try std.testing.expectEqualStrings("", probe.received());
 }
