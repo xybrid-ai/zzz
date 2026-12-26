@@ -286,6 +286,8 @@ const Scanner = struct {
             self.index += 1;
             if (byte == '"') return bytes.toOwnedSlice(self.arena);
             if (byte == '\n') return self.fail(.syntax, field);
+            // It would end the argument or variable early where the engine runs.
+            if (byte == 0) return self.fail(.invalid_value, field);
             if (byte != '\\') {
                 try bytes.append(self.arena, byte);
                 continue;
@@ -304,6 +306,12 @@ const Scanner = struct {
             try bytes.append(self.arena, decoded);
         }
         return self.fail(.syntax, field);
+    }
+
+    fn parsePath(self: *Scanner, field: []const u8) ![]const u8 {
+        const path = try self.parseString(field);
+        if (path.len == 0) return self.fail(.invalid_value, field);
+        return path;
     }
 
     fn parseStringArray(self: *Scanner, field: []const u8) ![]const []const u8 {
@@ -416,13 +424,13 @@ fn parseField(scanner: *Scanner, builder: *Builder, field: []const u8) !void {
             return scanner.fail(.invalid_value, field);
     } else if (std.mem.eql(u8, field, "bin.host")) {
         try first(scanner, &builder.seen.bin_host, field);
-        builder.bin.host = try scanner.parseString(field);
+        builder.bin.host = try scanner.parsePath(field);
     } else if (std.mem.eql(u8, field, "bin.android")) {
         try first(scanner, &builder.seen.bin_android, field);
-        builder.bin.android = try scanner.parseString(field);
+        builder.bin.android = try scanner.parsePath(field);
     } else if (std.mem.eql(u8, field, "bin.linux")) {
         try first(scanner, &builder.seen.bin_linux, field);
-        builder.bin.linux = try scanner.parseString(field);
+        builder.bin.linux = try scanner.parsePath(field);
     } else if (std.mem.eql(u8, field, "env.host")) {
         try first(scanner, &builder.seen.env_host, field);
         builder.environment.host = try scanner.parseEnvironment(field);
@@ -750,6 +758,53 @@ test "templates reject placeholders that resolution could not expand" {
             try std.testing.expectEqual(Kind.invalid_placeholder, diagnostic.kind);
             try std.testing.expectEqualStrings(field.name, diagnostic.field);
         }
+    }
+}
+
+test "a NUL byte or an empty path is refused at its own line" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const complete = [_]struct { field: []const u8, value: []const u8 }{
+        .{ .field = "schema", .value = "1" },
+        .{ .field = "id", .value = "\"fixture\"" },
+        .{ .field = "label", .value = "\"Fixture\"" },
+        .{ .field = "parser", .value = "\"json-object\"" },
+        .{ .field = "fidelity", .value = "\"summary\"" },
+        .{ .field = "bin.host", .value = "\"/fixture\"" },
+        .{ .field = "bin.android", .value = "\"/fixture\"" },
+        .{ .field = "bin.linux", .value = "\"/fixture\"" },
+        .{ .field = "env.host", .value = "{ FIXTURE = \"1\" }" },
+        .{ .field = "argv", .value = "[\"{bin}\", \"-m\"]" },
+        .{ .field = "argv_prompt", .value = "[\"-p\"]" },
+        .{ .field = "metrics.prefill", .value = "\"prefill\"" },
+        .{ .field = "metrics.decode", .value = "\"decode\"" },
+    };
+    for ([_]struct { field: []const u8, value: []const u8 }{
+        .{ .field = "label", .value = "\"Fix\x00ture\"" },
+        .{ .field = "bin.host", .value = "\"/fixture\x00/other\"" },
+        .{ .field = "env.host", .value = "{ FIXTURE = \"\x00\" }" },
+        .{ .field = "argv", .value = "[\"{bin}\", \"-m\x00\"]" },
+        .{ .field = "argv_prompt", .value = "[\"\x00-p\"]" },
+        .{ .field = "metrics.decode", .value = "\"decode\x00\"" },
+        .{ .field = "bin.host", .value = "\"\"" },
+        .{ .field = "bin.android", .value = "\"\"" },
+        .{ .field = "bin.linux", .value = "\"\"" },
+    }) |bad| {
+        errdefer std.debug.print("{s} = {f}\n", .{ bad.field, std.ascii.hexEscape(bad.value, .lower) });
+        var text: std.ArrayListUnmanaged(u8) = .empty;
+        var bad_line: u32 = 0;
+        for (complete, 1..) |good, line| {
+            const replaced = std.mem.eql(u8, good.field, bad.field);
+            if (replaced) bad_line = @intCast(line);
+            try text.print(arena, "{s} = {s}\n", .{ good.field, if (replaced) bad.value else good.value });
+        }
+        var diagnostic: Diagnostic = .{};
+        try std.testing.expectError(error.InvalidManifest, parse(arena, "fixture.toml", text.items, &diagnostic));
+        try std.testing.expectEqual(Kind.invalid_value, diagnostic.kind);
+        try std.testing.expectEqualStrings("fixture.toml", diagnostic.source);
+        try std.testing.expectEqualStrings(bad.field, diagnostic.field);
+        try std.testing.expectEqual(bad_line, diagnostic.line);
     }
 }
 

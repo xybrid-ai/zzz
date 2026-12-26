@@ -82,7 +82,8 @@ This command runs both zzz and `example-json`; it does not install either execut
 
 Use flat assignments, double-quoted strings, string arrays, inline environment
 maps, and `#` comments as shown in the built-ins. The parser does not implement
-arbitrary TOML tables or every TOML feature.
+arbitrary TOML tables or every TOML feature. A string cannot hold a NUL byte, and
+a `bin.*` path cannot be empty.
 
 | Field | Meaning |
 |---|---|
