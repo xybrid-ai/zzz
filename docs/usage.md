@@ -305,3 +305,17 @@ configuration; review them before sharing.
 The upload record lets later runs check a model's size instead of a full
 on-device checksum. Deleting it is safe: the next run verifies by checksum and
 skips unchanged uploads.
+
+## Exit Codes
+
+| Exit | Meaning |
+|------|---------|
+| `0` | The command finished, or you closed the device picker without choosing |
+| `1` | The work ran and failed, such as an `ssh check` case or a broken dashboard session |
+| `2` | Bad usage, or something the command needs is missing, unreadable, or refused |
+| `130` | `ssh check` was interrupted |
+
+When `devices`, `models`, or `engines` exits with `2`, the reason is on stderr and
+stdout stays empty, so a script never reads part of a list. `compare` exits with
+`0` once it prints a result; check the result for repetitions that failed or were
+void. [`ssh check`](#check-an-ssh-host) lists what each code means for its cases.

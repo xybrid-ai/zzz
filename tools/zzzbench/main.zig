@@ -100,7 +100,9 @@ const settle_step_ms: usize = 50;
 /// harness), so piped runs still produce readable output.
 const default_winsize = std.posix.winsize{ .col = 86, .row = 24, .xpixel = 0, .ypixel = 0 };
 
-pub fn main(init: std.process.Init) !void {
+/// Exits with a `cli.ExitStatus` code. An error nothing below explains is
+/// returned for its trace, which Zig ends with exit 1: a failed run.
+pub fn main(init: std.process.Init) !u8 {
     // A login's first step on its way to ssh (`ssh_login`), not a bench.
     ssh_login.terminalTrampoline(init.minimal.args.vector, init.minimal.environ.block.slice.ptr);
     // OpenSSH runs this executable as the askpass program of every ssh the
@@ -114,8 +116,13 @@ pub fn main(init: std.process.Init) !void {
     ssh_transport.setEnviron(sshEnviron(init));
     // Last of all, after every session has been closed: each SSH session's
     // ssh gets a few seconds to leave, so none stays behind on this machine.
-    // The exits below that skip defers go through `exitEndingSessions`.
     defer ssh_transport.shutdownAll(ssh_transport.shutdown_wait_ns);
+    return @intFromEnum(try bench(init));
+}
+
+/// The command itself. Every way out returns a status or an error, never
+/// `std.process.exit`, so what each step opened is closed on the way.
+fn bench(init: std.process.Init) !cli.ExitStatus {
     // Debug builds get the leak-checking allocator; release builds a fast one.
     const allocator = init.gpa;
 
@@ -127,16 +134,16 @@ pub fn main(init: std.process.Init) !void {
             std.debug.print("zzzbench SSH check worker: {s}\n", .{@errorName(err)});
             ssh_transport.shutdownAll(ssh_transport.shutdown_wait_ns);
             ssh_check_worker.reportError(init.io, err);
-            exitEndingSessions(2);
+            return .setup;
         };
-        return;
+        return .success;
     }
 
     var peer_buf: [cli.max_peers]Peer = undefined;
     var diag: cli.Diagnostic = .none;
     var opts = cli.parse(args, &peer_buf, &diag) orelse {
         diag.report();
-        exitEndingSessions(2);
+        return .setup;
     };
 
     if (opts.command == .help) {
@@ -144,16 +151,16 @@ pub fn main(init: std.process.Init) !void {
         var stdout = std.Io.File.stdout().writer(init.io, &stdout_buf);
         try stdout.interface.writeAll(cli.usage);
         try stdout.interface.flush();
-        return;
+        return .success;
     }
 
     // Report artwork availability before any probe or device discovery.
     if (opts.logos) {
         logos_preview.run() catch |e| {
             std.debug.print("zzzbench --logos: {s}\n", .{@errorName(e)});
-            std.process.exit(2);
+            return .setup;
         };
-        return;
+        return .success;
     }
 
     ssh_transport.setClient(ssh_client.Client.init(init.arena.allocator(), init.io, init.environ_map.get("PATH")));
@@ -161,11 +168,11 @@ pub fn main(init: std.process.Init) !void {
     if (opts.command == .ssh_check) {
         // Exit 1 is reserved for a failed lifecycle assertion; a check that
         // could not finish is incomplete.
-        const code = ssh_check.run(init, opts.ssh_host, opts.json) catch |err| blk: {
+        const code = ssh_check.run(init, opts.ssh_host, opts.json) catch |err| {
             std.debug.print("zzzbench ssh check: {s}\n", .{@errorName(err)});
-            break :blk 2;
+            return .setup;
         };
-        exitEndingSessions(code);
+        return .fromCode(code);
     }
 
     // The working directory: relative run output and the development
@@ -174,15 +181,18 @@ pub fn main(init: std.process.Init) !void {
     defer allocator.free(workspace_path);
 
     if (opts.command == .devices) {
-        try listDevices(allocator, init.arena.allocator(), init.io, init.environ_map, opts);
-        return;
+        listDevices(allocator, init.arena.allocator(), init.io, init.environ_map, opts) catch |err| {
+            reportDiscoveryError(err, opts);
+            return .setup;
+        };
+        return .success;
     }
     if (opts.command == .models) {
         listModels(allocator, init.arena.allocator(), init.io, workspace_path, init.environ_map, opts.json) catch |err| {
             std.debug.print("zzzbench: model discovery failed: {s}\n", .{@errorName(err)});
-            std.process.exit(2);
+            return .setup;
         };
-        return;
+        return .success;
     }
     if (opts.command == .engines) {
         var diagnostic: engine_manifest.Diagnostic = .{};
@@ -195,9 +205,9 @@ pub fn main(init: std.process.Init) !void {
             &diagnostic,
         ) catch |err| {
             compare_command.reportEngineRegistryError(err, diagnostic);
-            std.process.exit(2);
+            return .setup;
         };
-        return;
+        return .success;
     }
 
     // Both the build launcher and an installed TUI can find the local
@@ -237,9 +247,9 @@ pub fn main(init: std.process.Init) !void {
             peer_buf[0..opts.peer_count],
         ) catch |err| {
             compare_command.reportComparisonError(err);
-            exitEndingSessions(2);
+            return .setup;
         };
-        return;
+        return .success;
     }
 
     if (opts.command == .compare) {
@@ -253,9 +263,9 @@ pub fn main(init: std.process.Init) !void {
             peer_buf[0..opts.peer_count],
         ) catch |err| {
             compare_command.reportComparisonError(err);
-            exitEndingSessions(2);
+            return .setup;
         };
-        return;
+        return .success;
     }
 
     var model_target_buf: [model_sync.max_targets]model_sync.Target = @splat(.{ .kind = .unsupported });
@@ -275,8 +285,7 @@ pub fn main(init: std.process.Init) !void {
             ssh_config.hosts(allocator, init.arena.allocator(), init.io, home, config_home, ssh_hosts),
         ) catch |err| {
             reportDiscoveryError(err, opts);
-            if (err == error.SelectionCancelled) return;
-            std.process.exit(2);
+            return discoveryStatus(err);
         };
         opts.endpoint = discovered.endpoint;
         opts.peer_count = discovered.peer_count;
@@ -303,7 +312,7 @@ pub fn main(init: std.process.Init) !void {
         const target: ?*model_sync.Target = if (index < model_target_count) &model_target_buf[index] else null;
         typedSsh(allocator, init.arena.allocator(), init.io, workspace_path, endpoint, target) catch |err| {
             reportDiscoveryError(err, opts);
-            return;
+            return discoveryStatus(err);
         };
     }
 
@@ -312,9 +321,9 @@ pub fn main(init: std.process.Init) !void {
     if (opts.probe_test) {
         const code = probe_test.run(opts.endpoint, peers) catch |e| {
             std.debug.print("zzzbench probe-test: {s}\n", .{@errorName(e)});
-            exitEndingSessions(2);
+            return .setup;
         };
-        exitEndingSessions(code);
+        return .fromCode(code);
     }
 
     // The Mac's runs come from its engine. One built for another CPU tier is
@@ -335,7 +344,7 @@ pub fn main(init: std.process.Init) !void {
                         "`zig build zzzbench` packages an engine for each Mac tier, or pass --engine-bin a build for this Mac",
                 },
             );
-            exitEndingSessions(2);
+            return .setup;
         }
     }
 
@@ -365,7 +374,7 @@ pub fn main(init: std.process.Init) !void {
             "zzzbench: cannot connect to {s}: {s}\n  is zzzprobe running?\n",
             .{ tui.sanitize.into(&endpoint_buf, opts.endpoint), @errorName(e) },
         );
-        std.process.exit(2);
+        return .setup;
     };
 
     run(&session) catch |err| switch (err) {
@@ -379,9 +388,24 @@ pub fn main(init: std.process.Init) !void {
         error.ModelSelectFailed,
         error.ModelSelectionUnavailable,
         error.UnsupportedDecodeModel,
-        => exitEndingSessions(2),
+        => return .setup,
+        error.PollFailed => return .failed,
         else => return err,
     };
+    return .success;
+}
+
+/// A picker closed without a choice is an answer; every other way device
+/// setup ends early is a failure to set up.
+fn discoveryStatus(err: anyerror) cli.ExitStatus {
+    return if (err == error.SelectionCancelled) .success else .setup;
+}
+
+test "cancelling the device picker is not an error, failing to find a device is" {
+    try std.testing.expectEqual(cli.ExitStatus.success, discoveryStatus(error.SelectionCancelled));
+    for ([_]anyerror{ error.NoDevices, error.AdbMissing, error.SshLoginCancelled, error.OutOfMemory }) |err| {
+        try std.testing.expectEqual(cli.ExitStatus.setup, discoveryStatus(err));
+    }
 }
 
 /// The environment of every ssh but a login: this one's, with this
@@ -398,20 +422,12 @@ fn sshEnviron(init: std.process.Init) ?*const std.process.Environ.Map {
     return map;
 }
 
-/// `std.process.exit`, once the SSH sessions this run opened have been
-/// ended: exiting directly skips `main`'s deferred `shutdownAll`, and an
-/// ssh whose far side will not end would stay behind on this machine.
 /// Whether this Mac is one of the session's devices.
 fn hostSelected(targets: []const model_sync.Target) bool {
     for (targets) |target| {
         if (target.kind == .host) return true;
     }
     return false;
-}
-
-fn exitEndingSessions(code: u8) noreturn {
-    ssh_transport.shutdownAll(ssh_transport.shutdown_wait_ns);
-    std.process.exit(code);
 }
 
 fn listModels(
@@ -467,10 +483,7 @@ fn listDevices(
     const config_hosts = ssh_config.hosts(gpa, arena, io, environ.get("HOME"), environ.get("XDG_CONFIG_HOME"), ssh_hosts);
     var search_status = device_picker.SearchStatus.begin(discovery_setup.searchScope(opts.platform, ssh_hosts.len + config_hosts.len > 0));
     defer search_status.clear();
-    const candidates = catalog.scan(gpa, arena, io, discovery_setup.catalogFilter(opts.platform), ssh_hosts, config_hosts) catch |err| {
-        reportDiscoveryError(err, opts);
-        return;
-    };
+    const candidates = try catalog.scan(gpa, arena, io, discovery_setup.catalogFilter(opts.platform), ssh_hosts, config_hosts);
     // A listing has no group to open: the SSH config hosts ssh reaches by
     // itself are asked now, all at once; those behind a ProxyCommand stay
     // unchecked, as they do until a launch.
@@ -2337,7 +2350,7 @@ fn run(session: *Session) !void {
         // wedged; restarting the bench is the right move.
         _ = std.posix.poll(pfds[0..npfd], poll_timeout_ms) catch |e| {
             std.debug.print("\nzzzbench: poll failed: {s}\n", .{@errorName(e)});
-            return;
+            return error.PollFailed;
         };
 
         if (sock_idx) |idx| {
