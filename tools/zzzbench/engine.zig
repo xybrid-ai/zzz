@@ -727,7 +727,7 @@ test "progress keeps a report's rates only when they are rates" {
 
 test "stopping an engine that ignores the request ends and reaps it" {
     const io = std.testing.io;
-    var tool: StandIn = try .init("engine", "trap '' TERM; echo ready; while :; do :; done");
+    var tool: StandIn = try .init("engine", "trap '' TERM; echo ready; exec sleep 30");
     defer tool.deinit();
     var runner: Runner = .{ .allocator = std.testing.allocator, .io = io };
     runner.child = try process.spawn(io, .{ .argv = &.{"engine"}, .environ_map = &tool.environ, .stdin = .ignore, .stdout = .pipe, .stderr = .pipe });

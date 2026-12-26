@@ -1249,7 +1249,7 @@ test "an armed session puts heartbeats between the bench's frames, never inside 
 
 test "closing the bench's end ends an ssh that ignores both its input and SIGTERM" {
     defer awaitSessionsEnded();
-    const fd = try testSession(&.{ "/bin/sh", "-c", "trap '' TERM; echo $$; while :; do sleep 1; done" });
+    const fd = try testSession(&.{ "/bin/sh", "-c", "trap '' TERM; echo $$; exec sleep 60" });
     const pid = try readPid(fd);
     errdefer std.posix.kill(pid, .KILL) catch {};
     net.close(fd);
@@ -1417,7 +1417,7 @@ test "helper absolute deadline and cancellation also bound an upload" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     const ssh = try tmp.dir.createFile(io, "ssh", .{ .permissions = .fromMode(0o700) });
-    try ssh.writeStreamingAll(io, "#!/bin/sh\ntrap '' TERM\nwhile :; do :; done\n");
+    try ssh.writeStreamingAll(io, "#!/bin/sh\ntrap '' TERM\nexec sleep 30\n");
     ssh.close(io);
     const path = try tmp.dir.realPathFileAlloc(io, "ssh", gpa);
     defer gpa.free(path);
