@@ -98,7 +98,7 @@ pub fn end(child: *std.process.Child, io: std.Io, grace_ms: u32) !void {
 pub fn cleanup(child: *std.process.Child, io: std.Io) void {
     end(child, io, 200) catch |err| {
         cleanup_unverified.store(true, .release);
-        std.debug.print("zzzbench: local SSH cleanup unverified: {s}\n", .{@errorName(err)});
+        std.debug.print("zzzbench: a child process could not be ended: {s}\n", .{@errorName(err)});
     };
 }
 
@@ -170,7 +170,7 @@ pub fn capture(
     return collect(gpa, io, &child, 64 * 1024, .within(@as(i128, timeout_ms) * std.time.ns_per_ms));
 }
 
-test "bounded capture preserves remote status and both streams" {
+test "bounded capture preserves the exit status and both streams" {
     const result = try capture(std.testing.allocator, std.testing.io, &.{ "/bin/sh", "-c", "printf out; printf err >&2; exit 23" }, 1000, null);
     defer result.deinit(std.testing.allocator);
     try std.testing.expectEqualStrings("out", result.stdout);
@@ -205,7 +205,7 @@ test "EOF does not turn an unexited TERM ignoring child into an unbounded wait" 
 
 test "a program that is not there is an ordinary, reaped exit" {
     for (0..3) |_| {
-        const result = try capture(std.testing.allocator, std.testing.io, &.{"/no-such-zzzbench-ssh"}, 1000, null);
+        const result = try capture(std.testing.allocator, std.testing.io, &.{"/no-such-zzzbench-tool"}, 1000, null);
         defer result.deinit(std.testing.allocator);
         try std.testing.expect(result.term == .exited and (result.term.exited == 126 or result.term.exited == 127));
     }
@@ -225,10 +225,10 @@ test "100 bad executable launches leave no owned zombies or descriptors" {
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    var file = try tmp.dir.createFile(io, "ssh", .{ .permissions = .fromMode(0o700) });
+    var file = try tmp.dir.createFile(io, "tool", .{ .permissions = .fromMode(0o700) });
     try file.writeStreamingAll(io, "#!/no-such-zzzbench-interpreter\n");
     file.close(io);
-    const path = try tmp.dir.realPathFileAlloc(io, "ssh", gpa);
+    const path = try tmp.dir.realPathFileAlloc(io, "tool", gpa);
     defer gpa.free(path);
     // Warm Io's lazily initialized process resources before the baseline.
     const warm = try capture(gpa, io, &.{ "/bin/sh", "-c", "exit 0" }, 1000, null);
@@ -236,11 +236,11 @@ test "100 bad executable launches leave no owned zombies or descriptors" {
     const baseline = try openDescriptors(io);
     for (0..100) |i| {
         if (i == 33) {
-            file = try tmp.dir.createFile(io, "ssh", .{ .permissions = .fromMode(0o700) });
+            file = try tmp.dir.createFile(io, "tool", .{ .permissions = .fromMode(0o700) });
             try file.writeStreamingAll(io, "\x7fnot-an-executable\n");
             file.close(io);
         }
-        if (i == 66) try tmp.dir.deleteFile(io, "ssh");
+        if (i == 66) try tmp.dir.deleteFile(io, "tool");
         var child = try spawn(io, .{ .argv = &.{path}, .stdin = .pipe, .stdout = .pipe, .stderr = .pipe });
         defer cleanup(&child, io);
         const pid = child.id.?;

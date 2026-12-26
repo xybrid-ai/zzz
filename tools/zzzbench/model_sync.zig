@@ -820,12 +820,12 @@ test "running out of memory while asking a device what it has uploads nothing" {
 
 test "an upload is stopped when its progress can no longer be read" {
     const failing_io = @import("failing_io.zig");
-    const ssh_process = @import("ssh_process.zig");
-    const started = ssh_process.now();
+    const process = @import("process.zig");
+    const started = process.now();
     // Quiet for longer than one progress poll, then a success.
     const io = failing_io.spawnAfter(&.{"exec sleep 2"}, error.OutOfMemory);
     try std.testing.expectError(error.OutOfMemory, push(std.testing.allocator, io, "test0001", sample_model, "/data/model.gguf.upload", null));
-    try std.testing.expect(ssh_process.now() - started < 2 * std.time.ns_per_s);
+    try std.testing.expect(process.now() - started < 2 * std.time.ns_per_s);
 }
 
 test "an ssh target syncs to its endpoint; without one it is refused before a transfer" {

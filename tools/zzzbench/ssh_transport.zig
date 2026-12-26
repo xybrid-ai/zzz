@@ -42,7 +42,7 @@ const time_compat = @import("time_compat");
 const ssh_askpass = @import("ssh_askpass.zig");
 const ssh_client = @import("ssh_client.zig");
 const ssh_login = @import("ssh_login.zig");
-const process = @import("ssh_process.zig");
+const process = @import("process.zig");
 
 pub const Endpoint = struct {
     host: []const u8,

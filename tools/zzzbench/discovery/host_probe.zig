@@ -11,7 +11,7 @@ const std = @import("std");
 const tui = @import("tuiz");
 
 const wire = @import("../wire.zig");
-const ssh_process = @import("../ssh_process.zig");
+const process = @import("../process.zig");
 
 /// How long a probe this started gets to answer. Half a second, the old
 /// limit, failed on a loaded machine while the probe was still starting.
@@ -158,12 +158,12 @@ pub fn start(
     if (log) |file| file.close(io);
     const started_pid: i32 = @intCast(child.id.?);
 
-    const deadline_ns = ssh_process.now() + @as(i128, wait_ms) * std.time.ns_per_ms;
+    const deadline_ns = process.now() + @as(i128, wait_ms) * std.time.ns_per_ms;
     var exited = false;
-    while (ssh_process.now() < deadline_ns) {
+    while (process.now() < deadline_ns) {
         try std.Io.sleep(io, .fromMilliseconds(25), .awake);
         // An exit is the reason; there is no point waiting for an answer.
-        if (ssh_process.poll(&child) catch null) |_| {
+        if (process.poll(&child) catch null) |_| {
             exited = true;
             break;
         }
@@ -220,15 +220,15 @@ pub fn parseLsof(arena: std.mem.Allocator, output: []const u8, port: u16, self_p
             'T' => {
                 if (!std.mem.startsWith(u8, value, "ST=")) continue;
                 const state = value["ST=".len..];
-                const process: Process = .{ .pid = pid, .command = command };
+                const found: Process = .{ .pid = pid, .command = command };
                 if (std.mem.eql(u8, state, "LISTEN") and endsWithPort(name, port)) {
-                    holders.listener = process;
+                    holders.listener = found;
                 } else if (std.mem.eql(u8, state, "ESTABLISHED") and pid != self_pid) {
                     const arrow = std.mem.indexOf(u8, name, "->") orelse continue;
                     const far = name[arrow + 2 ..];
                     if (!isLoopback(far) or !endsWithPort(far, port)) continue;
                     if (holders.client_count == max_clients or contains(holders.clientList(), pid)) continue;
-                    holders.clients[holders.client_count] = process;
+                    holders.clients[holders.client_count] = found;
                     holders.client_count += 1;
                 }
             },
@@ -250,8 +250,8 @@ fn endsWithPort(address: []const u8, port: u16) bool {
 }
 
 fn contains(processes: []const Process, pid: i32) bool {
-    for (processes) |process| {
-        if (process.pid == pid) return true;
+    for (processes) |known| {
+        if (known.pid == pid) return true;
     }
     return false;
 }
@@ -262,7 +262,7 @@ fn portHolders(gpa: std.mem.Allocator, arena: std.mem.Allocator, io: std.Io, end
     const port = (wire.parseTcpEndpoint(endpoint) catch return null).port;
     var spec_buf: [16]u8 = undefined;
     const spec = std.fmt.bufPrint(&spec_buf, "-iTCP:{d}", .{port}) catch return null;
-    const result = ssh_process.capture(gpa, io, &.{ "lsof", "-nP", spec, "-FpcnT" }, tool_timeout_ms, null) catch |err| switch (err) {
+    const result = process.capture(gpa, io, &.{ "lsof", "-nP", spec, "-FpcnT" }, tool_timeout_ms, null) catch |err| switch (err) {
         error.OutOfMemory, error.Canceled => |e| return e,
         else => return null,
     };
@@ -304,7 +304,7 @@ fn describe(
     // 2026`) runs past the 24 columns `parsePs` splits at. Only the time is
     // pinned, so the command line keeps the operator's character set.
     const argv = [_][]const u8{ "env", "-u", "LC_ALL", "LC_TIME=C", "ps", "-o", "lstart=,args=", "-p", pid_text };
-    const result = ssh_process.capture(gpa, io, &argv, tool_timeout_ms, environ_map) catch |err| switch (err) {
+    const result = process.capture(gpa, io, &argv, tool_timeout_ms, environ_map) catch |err| switch (err) {
         error.OutOfMemory, error.Canceled => |e| return e,
         else => return null,
     };
@@ -410,16 +410,16 @@ fn report(
 
 /// `  label    pid N, since <start> — <command line>`, sanitized: it is
 /// another process's text.
-fn printProcess(gpa: std.mem.Allocator, arena: std.mem.Allocator, io: std.Io, label: []const u8, process: Process) void {
+fn printProcess(gpa: std.mem.Allocator, arena: std.mem.Allocator, io: std.Io, label: []const u8, shown: Process) void {
     var command_buf: [64]u8 = undefined;
     var args_buf: [256]u8 = undefined;
-    const command = tui.sanitize.into(&command_buf, process.command);
+    const command = tui.sanitize.into(&command_buf, shown.command);
     // The reason is already known, and worth more than what this adds to it:
     // no failure here may take its place.
-    if (describe(gpa, arena, io, process.pid, null) catch null) |detail| {
-        std.debug.print("  {s: <8} pid {d}, since {s}: {s}\n", .{ label, process.pid, detail.started, tui.sanitize.into(&args_buf, detail.args) });
+    if (describe(gpa, arena, io, shown.pid, null) catch null) |detail| {
+        std.debug.print("  {s: <8} pid {d}, since {s}: {s}\n", .{ label, shown.pid, detail.started, tui.sanitize.into(&args_buf, detail.args) });
     } else {
-        std.debug.print("  {s: <8} pid {d}: {s}\n", .{ label, process.pid, command });
+        std.debug.print("  {s: <8} pid {d}: {s}\n", .{ label, shown.pid, command });
     }
 }
 

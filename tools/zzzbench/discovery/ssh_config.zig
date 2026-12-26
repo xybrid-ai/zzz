@@ -13,7 +13,7 @@ const std = @import("std");
 const config_file = @import("../config_file.zig");
 const device = @import("device.zig");
 const ssh_client = @import("../ssh_client.zig");
-const ssh_process = @import("../ssh_process.zig");
+const process = @import("../process.zig");
 const ssh_transport = @import("../ssh_transport.zig");
 
 /// One alias, as `ssh -G` resolves it.
@@ -409,7 +409,7 @@ fn resolveInto(
 
 /// Fill in what `ssh -G` says of `host.alias`; nothing when it says nothing.
 fn resolve(gpa: std.mem.Allocator, arena: std.mem.Allocator, io: std.Io, ssh_path: []const u8, host: *Host) Error!void {
-    const output = ssh_process.capture(gpa, io, &.{ ssh_path, "-G", "--", host.alias }, resolve_timeout_ms, ssh_transport.guardedEnviron()) catch |err| switch (err) {
+    const output = process.capture(gpa, io, &.{ ssh_path, "-G", "--", host.alias }, resolve_timeout_ms, ssh_transport.guardedEnviron()) catch |err| switch (err) {
         error.OutOfMemory, error.Canceled => |e| return e,
         else => return,
     };

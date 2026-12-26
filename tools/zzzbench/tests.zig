@@ -26,6 +26,7 @@ test {
     _ = @import("failing_allocator.zig");
     _ = @import("logos_preview.zig");
     _ = @import("peer.zig");
+    _ = @import("process.zig");
     _ = @import("remote_digest.zig");
     _ = @import("series.zig");
     _ = @import("ssh_store.zig");
@@ -35,7 +36,6 @@ test {
     _ = @import("discovery/ssh_config.zig");
     _ = @import("discovery/ssh_checks.zig");
     _ = @import("ssh_client.zig");
-    _ = @import("ssh_process.zig");
     _ = @import("ssh_check.zig");
     _ = @import("ssh_check_report.zig");
     _ = @import("ssh_check_fixtures.zig");

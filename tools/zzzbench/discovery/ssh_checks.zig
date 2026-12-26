@@ -204,10 +204,10 @@ test "closing the picker interrupts a check that is still waiting" {
     checks.startAll(&candidates);
     try std.testing.expectEqualStrings(device.state_checking, candidates[0].transport_state);
     try std.testing.expect(checks.busy(0));
-    const ssh_process = @import("../ssh_process.zig");
-    const started = ssh_process.now();
+    const process = @import("../process.zig");
+    const started = process.now();
     checks.finish(&candidates);
-    try std.testing.expect(ssh_process.now() - started < 3 * std.time.ns_per_s);
+    try std.testing.expect(process.now() - started < 3 * std.time.ns_per_s);
     try std.testing.expectEqualStrings(device.state_unchecked, candidates[0].transport_state);
     try std.testing.expect(candidates[0].selectable);
 }

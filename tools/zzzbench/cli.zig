@@ -896,7 +896,7 @@ test "a comparison refuses a policy it cannot apply" {
 /// device tool, SSH client or user configuration is found.
 const ExitTest = struct {
     const exe = @import("test_options").zzzbench_exe;
-    const process = @import("ssh_process.zig");
+    const process = @import("process.zig");
 
     fn run(args: []const []const u8, config_home: ?[]const u8) !process.Output {
         const gpa = std.testing.allocator;
