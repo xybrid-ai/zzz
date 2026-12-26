@@ -113,8 +113,10 @@ supports those controls.
 Manifests are limited to 64 KiB. A resolved command must fit in one probe request:
 at most 32 arguments, 16 environment entries, and 8 KiB. The size counts the
 expanded text of each argument and each `KEY=VALUE` entry, plus two bytes for each.
-A command over a limit, for example because of a long prompt, fails with
-`CommandTooLarge` before the benchmark starts.
+A manifest with more than 32 entries in one argument array, or 16 in one
+environment map, is refused when it is loaded. A command that passes a limit only
+once resolved, for example because of a long prompt, fails with `CommandTooLarge`
+before the benchmark starts.
 
 ## Supported Output Formats
 
