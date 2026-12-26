@@ -383,6 +383,8 @@ pub const Diagnostic = union(enum) {
     flag_not_accepted: struct { flag: Flag, command: CommandName, value: []const u8 },
     word_not_accepted: struct { word: []const u8, command: CommandName },
     unknown_word: []const u8,
+    /// It begins as an endpoint does, and nothing could be at it.
+    bad_endpoint: []const u8,
     second_endpoint: struct { first: []const u8, second: []const u8, command: CommandName },
     /// A command word that is not the first argument. `first` is one that is.
     late_command: struct { late: CommandName, first: ?CommandName },
@@ -413,7 +415,7 @@ pub const Diagnostic = union(enum) {
             .bad_ssh_check => try w.writeAll("zzzbench: expected zzzbench ssh check HOST [--json]; HOST is an SSH alias or [user@]hostname, with any port or IPv6 address in ~/.ssh/config\n"),
             .bad_engine_spec => |s| try w.print("zzzbench: bad --engine '{f}', expected " ++ engine_mod.spec_format ++ "\n", .{tty.safe(s)}),
             .bad_compare_spec => |s| try w.print("zzzbench: bad --compare '{f}', expected " ++ engine_mod.spec_format ++ "\n", .{tty.safe(s)}),
-            .bad_probe_spec => |s| try w.print("zzzbench: bad --probe spec '{f}', expected LABEL:ENDPOINT\n", .{tty.safe(s)}),
+            .bad_probe_spec => |s| try w.print("zzzbench: bad --probe spec '{f}', expected LABEL:ENDPOINT, such as phone:tcp:17880\n", .{tty.safe(s)}),
             .too_many_probes => |n| try w.print("zzzbench: too many --probe entries (max {d})\n", .{n}),
             .missing_value => |flag| try w.print("zzzbench: {s} requires a value\n", .{flag}),
             .unknown_option => |flag| try w.print("zzzbench: unknown option '{f}'\n", .{tty.safe(flag)}),
@@ -429,7 +431,7 @@ pub const Diagnostic = union(enum) {
                             " (zzzbench{s} {f} ...), not as --probe\n",
                         .{
                             if (refused.command == .compare) " compare" else "",
-                            tty.safe(if (probe != null and isEndpoint(probe.?.endpoint)) probe.?.endpoint else "ENDPOINT"),
+                            tty.safe(if (probe != null and endpointForm(probe.?.endpoint) == .whole) probe.?.endpoint else "ENDPOINT"),
                         },
                     );
                 }
@@ -452,11 +454,23 @@ pub const Diagnostic = union(enum) {
                 try writeCommands(w, takes_endpoint);
                 try w.writeAll("\n");
             },
-            .unknown_word => |word| try w.print(
-                "zzzbench: unknown command or endpoint '{f}'; an endpoint is tcp:PORT, ssh:HOST," ++
-                    " or a socket path with a slash, such as ./{f}\n",
-                .{ tty.safe(word), tty.safe(word) },
-            ),
+            .unknown_word => |word| {
+                try w.print("zzzbench: unknown command or endpoint '{f}'; an endpoint is tcp:[HOST:]PORT", .{tty.safe(word)});
+                const tcp = lacksTcp(word);
+                if (tcp) try w.print(", such as tcp:{f}", .{tty.safe(word)});
+                try w.writeAll(", ssh:HOST[:DIR], or a socket path with a slash");
+                // With a colon it is more likely one of the others, mistyped.
+                if (!tcp and word.len > 0 and std.mem.indexOfScalar(u8, word, ':') == null) try w.print(", such as ./{f}", .{tty.safe(word)});
+                try w.writeAll("\n");
+            },
+            .bad_endpoint => |word| {
+                try w.print("zzzbench: bad endpoint '{f}', expected ", .{tty.safe(word)});
+                if (std.mem.startsWith(u8, word, tcp_prefix)) {
+                    try w.writeAll("tcp:PORT or tcp:HOST:PORT, with a port from 1 to 65535\n");
+                } else if (ssh_transport.isSsh(word)) {
+                    try w.writeAll("ssh:HOST or ssh:HOST:DIR, with an absolute DIR\n");
+                } else try w.print("a socket path of at most {d} bytes\n", .{socket_path_max});
+            },
             .second_endpoint => |both| try w.print("zzzbench: two endpoints, '{f}' and '{f}'; {s}\n", .{
                 tty.safe(both.first),
                 tty.safe(both.second),
@@ -640,13 +654,37 @@ fn readFlag(argument: []const u8) ?struct { flag: Flag, value: ?[]const u8 = nul
     return .{ .flag = std.meta.stringToEnum(Flag, argument) orelse return null };
 }
 
-/// Whether `word` has the form of an endpoint `wire.connectEndpoint` takes:
+const tcp_prefix = "tcp:";
+/// The last byte of a socket's address is a NUL.
+const socket_path_max = @sizeOf(@FieldType(std.posix.sockaddr.un, "path")) - 1;
+
+const EndpointForm = enum { none, malformed, whole };
+
+/// How `word` compares to the endpoints `wire.connectEndpoint` takes:
 /// `tcp:[HOST:]PORT`, `ssh:HOST[:DIR]`, a unix socket's path, or `@NAME` for
 /// one in Linux's abstract namespace. A path needs a slash, so that a
 /// mistyped command is not taken for a socket nobody listens on.
-fn isEndpoint(word: []const u8) bool {
-    return std.mem.startsWith(u8, word, "tcp:") or ssh_transport.isSsh(word) or
-        std.mem.startsWith(u8, word, "@") or std.mem.indexOfScalar(u8, word, '/') != null;
+fn endpointForm(word: []const u8) EndpointForm {
+    if (std.mem.startsWith(u8, word, tcp_prefix)) {
+        const tcp = wire.parseTcpEndpoint(word) catch return .malformed;
+        if (tcp.host) |host| if (!ssh_transport.validHost(host)) return .malformed;
+        return if (tcp.port > 0) .whole else .malformed;
+    }
+    if (ssh_transport.isSsh(word)) {
+        if (ssh_transport.bareHost(word) != null) return .whole;
+        return if (ssh_transport.parse(word)) |_| .whole else |_| .malformed;
+    }
+    if (!std.mem.startsWith(u8, word, "@") and std.mem.indexOfScalar(u8, word, '/') == null) return .none;
+    return if (word.len <= socket_path_max) .whole else .malformed;
+}
+
+/// Whether `word` is a TCP endpoint but for its `tcp:`, as `HOST:PORT` is.
+fn lacksTcp(word: []const u8) bool {
+    if (std.ascii.startsWithIgnoreCase(word, tcp_prefix)) return false;
+    // A host name has at most 253 characters.
+    var buf: [tcp_prefix.len + 253 + ":65535".len]u8 = undefined;
+    const endpoint = std.fmt.bufPrint(&buf, tcp_prefix ++ "{s}", .{word}) catch return false;
+    return endpointForm(endpoint) == .whole;
 }
 
 /// What has been read so far. Only `command` turns it into a payload.
@@ -668,7 +706,11 @@ const Given = struct {
             return;
         }
         if (!takes_endpoint.contains(name)) return refuse(diag, .{ .word_not_accepted = .{ .word = word, .command = name } });
-        if (!isEndpoint(word)) return refuse(diag, .{ .unknown_word = word });
+        switch (endpointForm(word)) {
+            .none => return refuse(diag, .{ .unknown_word = word }),
+            .malformed => return refuse(diag, .{ .bad_endpoint = word }),
+            .whole => {},
+        }
         if (self.dashboard.endpoint) |first| {
             return refuse(diag, .{ .second_endpoint = .{ .first = first, .second = word, .command = name } });
         }
@@ -698,6 +740,14 @@ const Given = struct {
             .@"--replace-probe" => self.discovery().replace_probe = true,
             .@"--probe" => {
                 const probe = peer_mod.parseSpec(value) orelse return refuse(diag, .{ .bad_probe_spec = value });
+                // Without its label, `ssh:HOST:DIR` also reads as a device
+                // called "ssh" on a socket at the path `HOST:DIR`.
+                if (ssh_transport.parse(value)) |_| return refuse(diag, .{ .bad_probe_spec = value }) else |_| {}
+                switch (endpointForm(probe.endpoint)) {
+                    .none => return refuse(diag, .{ .bad_probe_spec = value }),
+                    .malformed => return refuse(diag, .{ .bad_endpoint = probe.endpoint }),
+                    .whole => {},
+                }
                 dashboard.probes.append(.{ .label = probe.label, .endpoint = probe.endpoint }) catch
                     return refuse(diag, .{ .too_many_probes = max_peers });
             },
@@ -1049,7 +1099,7 @@ test "an endpoint is known by its form, and any other bare word is refused" {
         try std.testing.expectEqualStrings(endpoint, (try parseForTest(&.{ "zzzbench", "compare", "--model", "m", "--vs", "other", endpoint })).compare.comparison.endpoint);
         try std.testing.expectEqualStrings(endpoint, (try parseForTest(&.{ "zzzbench", "--probe-test", endpoint })).probe_test.endpoint.?);
     }
-    for ([_][]const u8{ "probe.sock", "devcies", "7779", "check", "tcp", "" }) |word| {
+    for ([_][]const u8{ "probe.sock", "devcies", "7779", "192.0.2.2:7779", "TCP:7779", "check", "tcp", "" }) |word| {
         errdefer std.debug.print("{s}\n", .{word});
         try std.testing.expectEqualStrings(word, (try refusalOf(&.{ "zzzbench", word })).unknown_word);
         try std.testing.expectEqualStrings(word, (try refusalOf(&.{ "zzzbench", "compare", word, "--model", "m", "--vs", "other" })).unknown_word);
@@ -1060,6 +1110,48 @@ test "an endpoint is known by its form, and any other bare word is refused" {
             try std.testing.expectEqualStrings(word, refused.word);
             try std.testing.expectEqualStrings(command, commandLabel(refused.command));
         }
+    }
+}
+
+test "an endpoint nothing could be at is refused where it is typed" {
+    const at_limit = "/" ++ "a" ** (socket_path_max - 1);
+    for ([_][]const u8{ "tcp:1", "tcp:65535", "tcp:192.0.2.2:65535", at_limit }) |endpoint| {
+        try std.testing.expectEqualStrings(endpoint, (try dashboardFor(&.{ "zzzbench", endpoint })).endpoint.?);
+    }
+    for ([_][]const u8{
+        "tcp:",            "tcp:0",         "tcp:65536", "tcp:99999", "tcp:-1",  "tcp:abc",        "tcp::7779",
+        "tcp:a b:7779",    "tcp:pi:",       "ssh:",      "ssh:a b",   "ssh:pi:", "ssh:pi:srv/zzz", "ssh::/srv/zzz",
+        "ssh:-oExample=1", at_limit ++ "a",
+    }) |endpoint| {
+        errdefer std.debug.print("{s}\n", .{endpoint});
+        try std.testing.expectEqualStrings(endpoint, (try refusalOf(&.{ "zzzbench", endpoint })).bad_endpoint);
+        try std.testing.expectEqualStrings(endpoint, (try refusalOf(&.{ "zzzbench", "--platform", "android", "--all", endpoint })).bad_endpoint);
+        try std.testing.expectEqualStrings(endpoint, (try refusalOf(&.{ "zzzbench", "compare", endpoint, "--model", "m", "--vs", "other" })).bad_endpoint);
+        const probe = try std.mem.concat(std.testing.allocator, u8, &.{ "phone:", endpoint });
+        defer std.testing.allocator.free(probe);
+        try std.testing.expectEqualStrings(endpoint, (try refusalOf(&.{ "zzzbench", "--probe", probe })).bad_endpoint);
+    }
+}
+
+test "--probe without its label or its endpoint's form is refused, not taken for a socket" {
+    for ([_][]const u8{
+        "tcp:17880", "tcp:192.0.2.2:17880", "ssh:pi", "ssh:pi:/srv/zzz", "phone:probe.sock", "phone:17880",
+        "phone:",    ":tcp:17880",          "phone",
+    }) |spec| {
+        errdefer std.debug.print("{s}\n", .{spec});
+        try std.testing.expectEqualStrings(spec, (try refusalOf(&.{ "zzzbench", "--probe", spec })).bad_probe_spec);
+    }
+    // A label may be any word, one that begins an endpoint included.
+    for ([_][2][]const u8{
+        .{ "phone", "tcp:17880" },     .{ "tcp", "tcp:17880" },      .{ "ssh", "ssh:pi:/srv/zzz" },
+        .{ "ssh", "/tmp/probe.sock" }, .{ "phone", "./probe.sock" }, .{ "phone", "@abstract-example" },
+    }) |case| {
+        const spec = try std.mem.concat(std.testing.allocator, u8, &.{ case[0], ":", case[1] });
+        defer std.testing.allocator.free(spec);
+        errdefer std.debug.print("{s}\n", .{spec});
+        const probe = (try dashboardFor(&.{ "zzzbench", "--probe", spec })).probes.slice()[0];
+        try std.testing.expectEqualStrings(case[0], probe.label);
+        try std.testing.expectEqualStrings(case[1], probe.endpoint);
     }
 }
 
@@ -1103,6 +1195,7 @@ test "every refusal is one line that nothing typed can break or colour" {
         &.{ "/" ++ attack, "/" ++ attack },                                       &.{ "devices", attack },
         &.{ "--engine", attack },                                                 &.{ "--compare", attack },
         &.{ "--probe", attack },                                                  &.{ "--platform", attack },
+        &.{ "tcp:" ++ attack, "--all" },                                          &.{ "--probe", "pi:ssh:" ++ attack },
         &.{ "--threads", attack },                                                &.{ "--kernel", attack },
         &.{ "--multi", attack },                                                  &.{ "--logo", attack },
         &.{ "--logo-at", attack },                                                &.{ "compare", "--stat", attack },
@@ -1142,7 +1235,13 @@ test "a refusal names the flag and what takes it, or what to type instead" {
         .{ .args = &.{ "zzzbench", "--vs", "other", "--probe", "pi:tcp:7780" }, .line = "zzzbench compare: runs one device at a time — pass it as the endpoint (zzzbench tcp:7780 ...), not as --probe\n" },
         .{ .args = &.{ "zzzbench", "compare", "--probe" }, .line = "zzzbench compare: runs one device at a time — pass it as the endpoint (zzzbench compare ENDPOINT ...), not as --probe\n" },
         .{ .args = &.{ "zzzbench", "engines", "tcp:7780" }, .line = "zzzbench: 'tcp:7780' is not accepted by engines; an endpoint goes with the dashboard, a --vs comparison, compare and --probe-test\n" },
-        .{ .args = &.{ "zzzbench", "probe.sock" }, .line = "zzzbench: unknown command or endpoint 'probe.sock'; an endpoint is tcp:PORT, ssh:HOST, or a socket path with a slash, such as ./probe.sock\n" },
+        .{ .args = &.{ "zzzbench", "probe.sock" }, .line = "zzzbench: unknown command or endpoint 'probe.sock'; an endpoint is tcp:[HOST:]PORT, ssh:HOST[:DIR], or a socket path with a slash, such as ./probe.sock\n" },
+        .{ .args = &.{ "zzzbench", "192.0.2.5:7779" }, .line = "zzzbench: unknown command or endpoint '192.0.2.5:7779'; an endpoint is tcp:[HOST:]PORT, such as tcp:192.0.2.5:7779, ssh:HOST[:DIR], or a socket path with a slash\n" },
+        .{ .args = &.{ "zzzbench", "7779" }, .line = "zzzbench: unknown command or endpoint '7779'; an endpoint is tcp:[HOST:]PORT, such as tcp:7779, ssh:HOST[:DIR], or a socket path with a slash\n" },
+        .{ .args = &.{ "zzzbench", "TCP:7779" }, .line = "zzzbench: unknown command or endpoint 'TCP:7779'; an endpoint is tcp:[HOST:]PORT, ssh:HOST[:DIR], or a socket path with a slash\n" },
+        .{ .args = &.{ "zzzbench", "tcp:99999" }, .line = "zzzbench: bad endpoint 'tcp:99999', expected tcp:PORT or tcp:HOST:PORT, with a port from 1 to 65535\n" },
+        .{ .args = &.{ "zzzbench", "ssh:pi:srv" }, .line = "zzzbench: bad endpoint 'ssh:pi:srv', expected ssh:HOST or ssh:HOST:DIR, with an absolute DIR\n" },
+        .{ .args = &.{ "zzzbench", "--probe", "tcp:17880" }, .line = "zzzbench: bad --probe spec 'tcp:17880', expected LABEL:ENDPOINT, such as phone:tcp:17880\n" },
         .{ .args = &.{ "zzzbench", "tcp:1", "tcp:2" }, .line = "zzzbench: two endpoints, 'tcp:1' and 'tcp:2'; add the second with --probe LABEL:ENDPOINT\n" },
         .{ .args = &.{ "zzzbench", "compare", "tcp:1", "tcp:2" }, .line = "zzzbench: two endpoints, 'tcp:1' and 'tcp:2'; a comparison runs one device at a time\n" },
         .{ .args = &.{ "zzzbench", "--json", "devices" }, .line = "zzzbench: a command goes first: zzzbench devices [OPTIONS]\n" },
@@ -1194,6 +1293,7 @@ test "every example in the documentation parses" {
         .{ .command = .dashboard, .args = &.{ "--engine", "example-engine:18.5" } },
         .{ .command = .devices, .args = &.{ "devices", "--platform", "android" } },
         .{ .command = .dashboard, .args = &.{"./probe.sock"} },
+        .{ .command = .dashboard, .args = &.{ "--probe", "phone:./probe.sock" } },
         // docs/installation.md and docs/engine.md
         .{ .command = .dashboard, .args = &.{ "--engine-bin", engine_bin } },
         // docs/adapters.md and CONTRIBUTING.md
@@ -1514,6 +1614,8 @@ test "bad usage and failed setup exit 2, and a failed check exits 1" {
     try ExitTest.expectRefused(.setup, &.{"ssh:no-such-host"}, null, "device setup failed");
     try ExitTest.expectRefused(.setup, &.{"/no-such-zzzbench-probe.sock"}, null, "cannot connect to");
     try ExitTest.expectRefused(.failed, &.{ "--probe-test", "/no-such-zzzbench-probe.sock" }, null, "overall: 0/1 pass");
+    // What was typed is named without what the terminal would act on.
+    try ExitTest.expectRefused(.setup, &.{ "--devices", "\x1b[31mx", "--platform", "host" }, null, "unknown id ('?[31mx')");
 }
 
 /// A probe's socket and stand-ins for the tools devices are reached through,
@@ -1577,6 +1679,9 @@ test "a command line that is refused says why on one line and contacts nothing" 
         .{ .args = &.{ "--platform", "android", "devices" }, .reason = "zzzbench devices" },
         .{ .args = &.{ "devcies", "--platform", "android" }, .reason = "unknown command or endpoint 'devcies'" },
         .{ .args = &.{ "ssh", "check" }, .reason = "zzzbench ssh check HOST" },
+        // Endpoints that no device could be at.
+        .{ .args = &.{ "--platform", "android", "--all", "tcp:99999" }, .reason = "bad endpoint 'tcp:99999'" },
+        .{ .args = &.{ probe, "--probe", "tcp:17880" }, .reason = "bad --probe spec 'tcp:17880'" },
     }) |case| {
         const argv = try std.mem.concat(gpa, []const u8, &.{ &.{ExitTest.exe}, case.args });
         defer gpa.free(argv);

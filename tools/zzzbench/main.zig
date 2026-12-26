@@ -643,12 +643,12 @@ fn reportDiscoveryError(err: anyerror, named_devices: []const u8) void {
             .{},
         ),
         error.DeviceNotFound => std.debug.print(
-            "zzzbench: --devices contains an unknown id ('{s}'); run `zzzbench devices`\n",
-            .{named_devices},
+            "zzzbench: --devices contains an unknown id ('{f}'); run `zzzbench devices`\n",
+            .{tty.safe(named_devices)},
         ),
         error.DeviceUnavailable => std.debug.print(
-            "zzzbench: selected device is not ready ('{s}'); run `zzzbench devices` to inspect its transport state\n",
-            .{named_devices},
+            "zzzbench: selected device is not ready ('{f}'); run `zzzbench devices` to inspect its transport state\n",
+            .{tty.safe(named_devices)},
         ),
         error.AdbMissing => std.debug.print("zzzbench: Android discovery requires `adb` on PATH\n", .{}),
         error.AdbDevicesFailed => std.debug.print("zzzbench: `adb devices -l` failed\n", .{}),

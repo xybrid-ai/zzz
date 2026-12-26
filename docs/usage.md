@@ -378,6 +378,8 @@ with exit status `2`, and a few other command lines have changed:
 | `zzzbench --probe-test tcp:17879 --model NAME` tested the probe | `zzzbench --probe-test tcp:17879` |
 | `zzzbench --json devices` took `devices` for a socket | The command goes first: `zzzbench devices --json` |
 | `zzzbench probe.sock` connected to a socket in the current directory | `zzzbench ./probe.sock` |
+| `zzzbench --probe phone:probe.sock` did the same | `zzzbench --probe phone:./probe.sock` |
+| `zzzbench tcp:17879 --probe tcp:17880` added a device called `tcp` that never connected | Give it a label: `zzzbench tcp:17879 --probe phone:tcp:17880` |
 | `zzzbench tcp:17879 tcp:17880` connected to the last one | `zzzbench tcp:17879 --probe phone:tcp:17880` |
 | `zzzbench devices help` listed the devices | Prints the help, as `--help` does wherever it stands |
 | `zzzbench ssh check --json my-pi` was refused | Runs, as `zzzbench ssh check my-pi --json` does |
