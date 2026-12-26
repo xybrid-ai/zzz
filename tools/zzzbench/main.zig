@@ -373,7 +373,6 @@ fn bench(init: std.process.Init) !cli.ExitStatus {
         peers,
         model_target_buf[0..model_target_count],
         allocator,
-        init.arena.allocator(),
         init.io,
         workspace_path,
         cache_root,
@@ -634,7 +633,6 @@ const ssh_model_refusal = "model picker unavailable: no model target for this SS
 const Session = struct {
     io: std.Io,
     allocator: std.mem.Allocator,
-    arena: std.mem.Allocator,
     endpoint: []const u8,
     peers: []Peer,
     model_targets: []const model_sync.Target,
@@ -747,7 +745,6 @@ const Session = struct {
         peers: []Peer,
         model_targets: []const model_sync.Target,
         allocator: std.mem.Allocator,
-        arena: std.mem.Allocator,
         io: std.Io,
         workspace_path: []const u8,
         cache_root: []const u8,
@@ -766,7 +763,6 @@ const Session = struct {
         return .{
             .io = io,
             .allocator = allocator,
-            .arena = arena,
             .endpoint = opts.endpoint,
             .peers = peers,
             .model_targets = model_targets,
@@ -1347,9 +1343,7 @@ const Session = struct {
     fn chooseComparisonDevices(self: *Session) !void {
         try device_picker.searching();
         // The candidate lists are needed until the selection is
-        // installed and no longer. `self.arena` lives as long as the
-        // process, so taking them from it kept every list from every
-        // `c` press — cancelled ones included — for the whole session.
+        // installed or cancelled, and no longer.
         var scratch_state = std.heap.ArenaAllocator.init(self.allocator);
         defer scratch_state.deinit();
         const scratch = scratch_state.allocator();
@@ -1595,7 +1589,7 @@ const Session = struct {
         // No live object is copied: close the old sockets and construct fresh
         // state in place, then connect only after its buffers are stable.
         self.deinit();
-        self.* = Session.init(options, peers, targets, self.allocator, self.arena, self.io, self.workspace_path, self.cache_root, self.environ);
+        self.* = Session.init(options, peers, targets, self.allocator, self.io, self.workspace_path, self.cache_root, self.environ);
         self.model_paths = paths;
         self.policies = policies;
         self.threads_pinned = pinned;
@@ -2946,7 +2940,7 @@ test "host dashboard checks the exact exit before accepting buffered stdout" {
     var environ: std.process.Environ.Map = .init(std.testing.allocator);
     defer environ.deinit();
     // With no discovery targets and no connected probe, use local fallback.
-    var session = Session.init(.{}, &.{}, &.{}, std.testing.allocator, std.testing.allocator, std.testing.io, "/workspace", "/cache", &environ);
+    var session = Session.init(.{}, &.{}, &.{}, std.testing.allocator, std.testing.io, "/workspace", "/cache", &environ);
     defer session.deinit();
     inline for (.{ 7, 0 }) |code| {
         var fixture = try RunTest.startHost(&session, RunTest.done ++ std.fmt.comptimePrint("exit {d}", .{code}));
@@ -2960,7 +2954,7 @@ test "host dashboard grants a late terminal report one full finish window" {
     if (@import("builtin").os.tag != .macos) return error.SkipZigTest;
     var environ: std.process.Environ.Map = .init(std.testing.allocator);
     defer environ.deinit();
-    var session = Session.init(.{}, &.{}, RunTest.targets[0..1], std.testing.allocator, std.testing.allocator, std.testing.io, "/workspace", "/cache", &environ);
+    var session = Session.init(.{}, &.{}, RunTest.targets[0..1], std.testing.allocator, std.testing.io, "/workspace", "/cache", &environ);
     defer session.deinit();
     var fixture = try RunTest.startHost(&session, RunTest.done ++ "kill -STOP $$; exit 0");
     defer fixture.deinit();
@@ -2991,7 +2985,7 @@ test "host dashboard grants exit one full finish window despite buffered stdout"
     if (@import("builtin").os.tag != .macos) return error.SkipZigTest;
     var environ: std.process.Environ.Map = .init(std.testing.allocator);
     defer environ.deinit();
-    var session = Session.init(.{}, &.{}, RunTest.targets[0..1], std.testing.allocator, std.testing.allocator, std.testing.io, "/workspace", "/cache", &environ);
+    var session = Session.init(.{}, &.{}, RunTest.targets[0..1], std.testing.allocator, std.testing.io, "/workspace", "/cache", &environ);
     defer session.deinit();
     var fixture = try RunTest.startHost(&session, RunTest.done ++ "exit 0");
     defer fixture.deinit();
@@ -3014,7 +3008,7 @@ test "host dashboard expires idle and finishing runs at their deadlines" {
     if (@import("builtin").os.tag != .macos) return error.SkipZigTest;
     var environ: std.process.Environ.Map = .init(std.testing.allocator);
     defer environ.deinit();
-    var session = Session.init(.{}, &.{}, RunTest.targets[0..1], std.testing.allocator, std.testing.allocator, std.testing.io, "/workspace", "/cache", &environ);
+    var session = Session.init(.{}, &.{}, RunTest.targets[0..1], std.testing.allocator, std.testing.io, "/workspace", "/cache", &environ);
     defer session.deinit();
     for ([_]bool{ false, true }) |finishing| {
         const stop = "kill -STOP $$; exit 0";
@@ -3036,7 +3030,7 @@ test "host dashboard retires both pipes before exit and stays cancellable" {
     if (@import("builtin").os.tag != .macos) return error.SkipZigTest;
     var environ: std.process.Environ.Map = .init(std.testing.allocator);
     defer environ.deinit();
-    var session = Session.init(.{}, &.{}, RunTest.targets[0..1], std.testing.allocator, std.testing.allocator, std.testing.io, "/workspace", "/cache", &environ);
+    var session = Session.init(.{}, &.{}, RunTest.targets[0..1], std.testing.allocator, std.testing.io, "/workspace", "/cache", &environ);
     defer session.deinit();
     const Action = enum { resume_child, cancel, timeout };
     for (std.enums.values(Action)) |action| {
@@ -3071,7 +3065,7 @@ test "host dashboard drains a noisy engine while servicing a peer" {
     var peers = [_]Peer{.{ .label = "phone", .endpoint = "tcp:8001" }};
     const phone = try RunTest.connectPhone(&peers[0]);
     defer net.close(phone);
-    var session = Session.init(.{}, &peers, &RunTest.targets, std.testing.allocator, std.testing.allocator, std.testing.io, "/workspace", "/cache", &environ);
+    var session = Session.init(.{}, &peers, &RunTest.targets, std.testing.allocator, std.testing.io, "/workspace", "/cache", &environ);
     defer session.deinit();
     // Two MiB exceeds pipe capacity. Only a reader that keeps draining
     // past the prefix lets the child reach the terminal report.
@@ -3101,7 +3095,7 @@ test "host dashboard drains a noisy engine while servicing a peer" {
 test "host dashboard rejects signals, missing or invalid measurements and broken tails" {
     var environ: std.process.Environ.Map = .init(std.testing.allocator);
     defer environ.deinit();
-    var session = Session.init(.{}, &.{}, RunTest.targets[0..1], std.testing.allocator, std.testing.allocator, std.testing.io, "/workspace", "/cache", &environ);
+    var session = Session.init(.{}, &.{}, RunTest.targets[0..1], std.testing.allocator, std.testing.io, "/workspace", "/cache", &environ);
     defer session.deinit();
     const done = RunTest.done;
     const empty = comptime blk: {
@@ -3134,7 +3128,7 @@ test "run selection starts the local process immediately after the model is appl
     defer environ.deinit();
     var engine_fixture = try RunTest.engineFixture();
     defer engine_fixture.deinit();
-    var session = Session.init(.{ .engine_bin = engine_fixture.path, .n_generate = 64 }, &.{}, RunTest.targets[0..1], std.testing.allocator, std.testing.allocator, std.testing.io, "/workspace", "/cache", &environ);
+    var session = Session.init(.{ .engine_bin = engine_fixture.path, .n_generate = 64 }, &.{}, RunTest.targets[0..1], std.testing.allocator, std.testing.io, "/workspace", "/cache", &environ);
     defer session.deinit();
     try std.testing.expect(!session.hasRunModel());
     session.startRunWithPicker(RunTest.choose);
@@ -3150,7 +3144,7 @@ test "run selection cancellation neither launches nor clears the previous result
     defer environ.deinit();
     var engine_fixture = try RunTest.engineFixture();
     defer engine_fixture.deinit();
-    var session = Session.init(.{ .engine_bin = engine_fixture.path }, &.{}, RunTest.targets[0..1], std.testing.allocator, std.testing.allocator, std.testing.io, "/workspace", "/cache", &environ);
+    var session = Session.init(.{ .engine_bin = engine_fixture.path }, &.{}, RunTest.targets[0..1], std.testing.allocator, std.testing.io, "/workspace", "/cache", &environ);
     defer session.deinit();
     session.engine.tok_s = 42;
     session.tok_lane.push(42);
@@ -3171,7 +3165,7 @@ test "run selection launches the Mac and sends one phone request with its model 
     defer net.close(phone);
     var engine_fixture = try RunTest.engineFixture();
     defer engine_fixture.deinit();
-    var session = Session.init(.{ .multi = .race, .engine_bin = engine_fixture.path, .engine_model = RunTest.model.path, .prompt = "shared prompt" }, &peers, &RunTest.targets, std.testing.allocator, std.testing.allocator, std.testing.io, "/workspace", "/cache", &environ);
+    var session = Session.init(.{ .multi = .race, .engine_bin = engine_fixture.path, .engine_model = RunTest.model.path, .prompt = "shared prompt" }, &peers, &RunTest.targets, std.testing.allocator, std.testing.io, "/workspace", "/cache", &environ);
     defer session.deinit();
     session.model_paths[1] = "/data/local/tmp/selected.gguf";
     session.policies[1] = .{ .threads = 2, .n_prompt = 16, .n_generate = 64 };
@@ -3204,7 +3198,7 @@ test "run selection sync failure launches neither device and preserves the previ
     defer net.close(phone);
     var engine_fixture = try RunTest.engineFixture();
     defer engine_fixture.deinit();
-    var session = Session.init(.{ .multi = .race, .engine_bin = engine_fixture.path, .engine_model = "/models/old.gguf" }, &peers, &RunTest.targets, std.testing.allocator, std.testing.allocator, std.testing.io, "/workspace", "/cache", &environ);
+    var session = Session.init(.{ .multi = .race, .engine_bin = engine_fixture.path, .engine_model = "/models/old.gguf" }, &peers, &RunTest.targets, std.testing.allocator, std.testing.io, "/workspace", "/cache", &environ);
     defer session.deinit();
     var requested = RunTest.model;
     requested.path = "/nonexistent-zzzbench-test/requested.gguf";
@@ -3227,7 +3221,7 @@ test "changing comparison devices clears stale results and preserves selected mo
     var environ: std.process.Environ.Map = .init(std.testing.allocator);
     defer environ.deinit();
     var old_peers = [_]Peer{.{ .label = "old", .endpoint = "tcp:8001" }};
-    var session = Session.init(.{ .endpoint = "tcp:8000", .engine_model = "/models/shared.gguf" }, &old_peers, &.{}, std.testing.allocator, std.testing.allocator, std.testing.io, "/workspace", "/cache", &environ);
+    var session = Session.init(.{ .endpoint = "tcp:8000", .engine_model = "/models/shared.gguf" }, &old_peers, &.{}, std.testing.allocator, std.testing.io, "/workspace", "/cache", &environ);
     session.engine.tok_s = 99;
     session.tok_lane.push(99);
     session.model_paths[0] = "/old-device/model.gguf";
@@ -3263,7 +3257,7 @@ test "comparison startup blocks reruns and changes while a peer is loading" {
     var environ: std.process.Environ.Map = .init(std.testing.allocator);
     defer environ.deinit();
     var peers = [_]Peer{.{ .label = "phone", .endpoint = "tcp:8001" }};
-    var session = Session.init(.{ .endpoint = "tcp:8000", .multi = .race }, &peers, &.{}, std.testing.allocator, std.testing.allocator, std.testing.io, "/workspace", "/cache", &environ);
+    var session = Session.init(.{ .endpoint = "tcp:8000", .multi = .race }, &peers, &.{}, std.testing.allocator, std.testing.io, "/workspace", "/cache", &environ);
     session.markRunStarted(1, 64);
     try std.testing.expect(session.isAnyRunning());
     session.startRun();
@@ -3280,7 +3274,7 @@ test "comparison startup blocks reruns and changes while a peer is loading" {
 test "an unsupported model is refused before changing or syncing the active model" {
     var environ: std.process.Environ.Map = .init(std.testing.allocator);
     defer environ.deinit();
-    var session = Session.init(.{ .endpoint = "tcp:8000", .engine_model = "/models/working.gguf" }, &.{}, &.{}, std.testing.allocator, std.testing.allocator, std.testing.io, "/workspace", "/cache", &environ);
+    var session = Session.init(.{ .endpoint = "tcp:8000", .engine_model = "/models/working.gguf" }, &.{}, &.{}, std.testing.allocator, std.testing.io, "/workspace", "/cache", &environ);
     const model: model_catalog.Model = .{
         .path = "/models/bge.gguf",
         .name = "BGE",
@@ -3302,7 +3296,7 @@ test "Mac-only run with missing setup keeps its result and gives one recovery ac
     var environ: std.process.Environ.Map = .init(std.testing.allocator);
     defer environ.deinit();
     const targets = [_]model_sync.Target{.{ .kind = .host, .id = "localhost" }};
-    var session = Session.init(.{}, &.{}, &targets, std.testing.allocator, std.testing.allocator, std.testing.io, "/workspace", "/cache", &environ);
+    var session = Session.init(.{}, &.{}, &targets, std.testing.allocator, std.testing.io, "/workspace", "/cache", &environ);
     session.engine.tok_s = 42;
     session.startRun();
     try std.testing.expectEqualStrings(engine_mod.setup_hint, session.ui.currentFlash().?);
@@ -3314,7 +3308,7 @@ test "comparison keeps the completed host chart and waits for the last device" {
     var environ: std.process.Environ.Map = .init(std.testing.allocator);
     defer environ.deinit();
     var peers = [_]Peer{.{ .label = "phone", .endpoint = "tcp:8001" }};
-    var session = Session.init(.{ .endpoint = "tcp:8000", .multi = .race }, &peers, &.{}, std.testing.allocator, std.testing.allocator, std.testing.io, "/workspace", "/cache", &environ);
+    var session = Session.init(.{ .endpoint = "tcp:8000", .multi = .race }, &peers, &.{}, std.testing.allocator, std.testing.io, "/workspace", "/cache", &environ);
     session.markRunStarted(1, 64);
     var report = std.mem.zeroes(proto.EngineReport);
     report.phase = engine_mod.phase_done;
@@ -3338,7 +3332,7 @@ test "a probe's report without a usable rate is no figure, no history and no res
     var environ: std.process.Environ.Map = .init(std.testing.allocator);
     defer environ.deinit();
     for ([_]f32{ std.math.inf(f32), -std.math.inf(f32), std.math.nan(f32), -5, 0 }) |bad| {
-        var session = Session.init(.{ .endpoint = "tcp:8000" }, &.{}, &.{}, std.testing.allocator, std.testing.allocator, std.testing.io, "/workspace", "/cache", &environ);
+        var session = Session.init(.{ .endpoint = "tcp:8000" }, &.{}, &.{}, std.testing.allocator, std.testing.io, "/workspace", "/cache", &environ);
         var report: proto.EngineReport = .{ .phase = engine_mod.phase_decode, .ts_ns = 1, .token_index = 8, .tokens_total = 64, .decode_tok_s = 30, .prefill_tok_s = 0 };
         session.applyFrame(.{ .engine_report = report });
         report.decode_tok_s = bad;
@@ -3357,7 +3351,7 @@ test "a probe's report without a usable rate is no figure, no history and no res
 test "both hero lanes advance on every telemetry frame, whatever load it carries" {
     var environ: std.process.Environ.Map = .init(std.testing.allocator);
     defer environ.deinit();
-    var session = Session.init(.{ .endpoint = "tcp:8000" }, &.{}, &.{}, std.testing.allocator, std.testing.allocator, std.testing.io, "/workspace", "/cache", &environ);
+    var session = Session.init(.{ .endpoint = "tcp:8000" }, &.{}, &.{}, std.testing.allocator, std.testing.io, "/workspace", "/cache", &environ);
     var frame = proto.sentinelFrame(1);
     for ([_]f32{ 40, std.math.nan(f32), std.math.inf(f32), -std.math.inf(f32) }, 1..) |util, ticks| {
         frame.cpu_util_pct[0] = util;
@@ -3371,7 +3365,7 @@ test "a second r abandons a comparison whose device never reports" {
     var environ: std.process.Environ.Map = .init(std.testing.allocator);
     defer environ.deinit();
     var peers = [_]Peer{.{ .label = "phone", .endpoint = "tcp:8001" }};
-    var session = Session.init(.{ .endpoint = "tcp:8000", .multi = .race }, &peers, &.{}, std.testing.allocator, std.testing.allocator, std.testing.io, "/workspace", "/cache", &environ);
+    var session = Session.init(.{ .endpoint = "tcp:8000", .multi = .race }, &peers, &.{}, std.testing.allocator, std.testing.io, "/workspace", "/cache", &environ);
     // The probe took the run and went silent: no report will ever clear it.
     session.markRunStarted(1, 64);
     session.startRun();
@@ -3397,7 +3391,7 @@ test "an abandoned device's late reports are not drawn as the next run" {
     defer net.close(phone);
     var engine_fixture = try RunTest.engineFixture();
     defer engine_fixture.deinit();
-    var session = Session.init(.{ .multi = .race, .engine_bin = engine_fixture.path, .engine_model = RunTest.model.path }, &peers, &RunTest.targets, std.testing.allocator, std.testing.allocator, std.testing.io, "/workspace", "/cache", &environ);
+    var session = Session.init(.{ .multi = .race, .engine_bin = engine_fixture.path, .engine_model = RunTest.model.path }, &peers, &RunTest.targets, std.testing.allocator, std.testing.io, "/workspace", "/cache", &environ);
     defer session.deinit();
     session.model_paths[1] = "/data/local/tmp/selected.gguf";
     session.policies[1] = .{ .threads = 2, .n_prompt = 16, .n_generate = 64 };
@@ -3446,7 +3440,7 @@ test "an abandoned device's late reports are not drawn as the next run" {
 test "a session drawn before its primary connects has an empty Hello, not stale bytes" {
     var environ: std.process.Environ.Map = .init(std.testing.allocator);
     defer environ.deinit();
-    var session = Session.init(.{ .endpoint = "tcp:8000" }, &.{}, &.{}, std.testing.allocator, std.testing.allocator, std.testing.io, "/workspace", "/cache", &environ);
+    var session = Session.init(.{ .endpoint = "tcp:8000" }, &.{}, &.{}, std.testing.allocator, std.testing.io, "/workspace", "/cache", &environ);
     const hello = session.helloPtr();
     try std.testing.expectEqualStrings("", proto.Hello.nameSlice(&hello.device_name));
     try std.testing.expectEqualStrings("", proto.Hello.nameSlice(&hello.model_name));
@@ -3468,7 +3462,7 @@ test "a kept Android device that dropped off is prepared again, a connected one 
     var environ: std.process.Environ.Map = .init(std.testing.allocator);
     defer environ.deinit();
     var peers = [_]Peer{.{ .label = "phone", .endpoint = "tcp:8001" }};
-    var session = Session.init(.{ .multi = .race }, &peers, &RunTest.targets, std.testing.allocator, std.testing.allocator, std.testing.io, "/workspace", "/cache", &environ);
+    var session = Session.init(.{ .multi = .race }, &peers, &RunTest.targets, std.testing.allocator, std.testing.io, "/workspace", "/cache", &environ);
     defer session.deinit();
     // Replugged: the forward behind `tcp:8001` is gone.
     try std.testing.expect(session.needsPreparing(1));
@@ -3483,7 +3477,7 @@ test "a comparison does not wait on a device that never took the run" {
     var environ: std.process.Environ.Map = .init(std.testing.allocator);
     defer environ.deinit();
     var peers = [_]Peer{.{ .label = "phone", .endpoint = "tcp:8001" }};
-    var session = Session.init(.{ .endpoint = "tcp:8000", .multi = .race }, &peers, &.{}, std.testing.allocator, std.testing.allocator, std.testing.io, "/workspace", "/cache", &environ);
+    var session = Session.init(.{ .endpoint = "tcp:8000", .multi = .race }, &peers, &.{}, std.testing.allocator, std.testing.io, "/workspace", "/cache", &environ);
     // `r` reached the Mac only; the phone's probe was not up to take it.
     session.markRunStarted(0, 64);
     var report = std.mem.zeroes(proto.EngineReport);
@@ -3499,7 +3493,7 @@ test "a comparison does not wait on a device that never took the run" {
 test "a bands session does not feed the split-view series" {
     var environ: std.process.Environ.Map = .init(std.testing.allocator);
     defer environ.deinit();
-    var session = Session.init(.{ .endpoint = "tcp:8000" }, &.{}, &.{}, std.testing.allocator, std.testing.allocator, std.testing.io, "/workspace", "/cache", &environ);
+    var session = Session.init(.{ .endpoint = "tcp:8000" }, &.{}, &.{}, std.testing.allocator, std.testing.io, "/workspace", "/cache", &environ);
     var report = std.mem.zeroes(proto.EngineReport);
     report.phase = engine_mod.phase_decode;
     report.token_index = 8;
@@ -3516,7 +3510,7 @@ test "a device added to a comparison is not seeded with the primary's thread cou
     var environ: std.process.Environ.Map = .init(std.testing.allocator);
     defer environ.deinit();
     var peers = [_]Peer{.{ .label = "phone", .endpoint = "tcp:8001" }};
-    var session = Session.init(.{ .endpoint = "tcp:8000", .multi = .race, .n_generate = 128 }, &peers, &.{}, std.testing.allocator, scratch.allocator(), std.testing.io, "/workspace", "/cache", &environ);
+    var session = Session.init(.{ .endpoint = "tcp:8000", .multi = .race, .n_generate = 128 }, &peers, &.{}, std.testing.allocator, std.testing.io, "/workspace", "/cache", &environ);
     // The operator moved the Mac's thread count in the params grid.
     session.policies[0].threads = 12;
     session.threads_pinned[0] = true;
@@ -3550,7 +3544,7 @@ test "device selection waits for a running peer even when the primary is idle" {
     var environ: std.process.Environ.Map = .init(std.testing.allocator);
     defer environ.deinit();
     var peers = [_]Peer{.{ .label = "phone", .endpoint = "tcp:8001" }};
-    var session = Session.init(.{}, &peers, &.{}, std.testing.allocator, std.testing.allocator, std.testing.io, "/workspace", "/cache", &environ);
+    var session = Session.init(.{}, &peers, &.{}, std.testing.allocator, std.testing.io, "/workspace", "/cache", &environ);
     try std.testing.expect(!session.isAnyRunning());
     peers[0].engine_progress = .{ .have_report = true, .phase = engine_mod.phase_decode };
     try std.testing.expect(session.isAnyRunning());
@@ -3561,7 +3555,7 @@ test "a disconnected manual device is not mistaken for this Mac during compariso
     defer scratch.deinit();
     var environ: std.process.Environ.Map = .init(std.testing.allocator);
     defer environ.deinit();
-    var session = Session.init(.{ .endpoint = "tcp:8100", .engine_bin = "/host/engine" }, &.{}, &.{}, std.testing.allocator, scratch.allocator(), std.testing.io, "/workspace", "/cache", &environ);
+    var session = Session.init(.{ .endpoint = "tcp:8100", .engine_bin = "/host/engine" }, &.{}, &.{}, std.testing.allocator, std.testing.io, "/workspace", "/cache", &environ);
     const current = try session.currentDevices(scratch.allocator());
     try std.testing.expectEqualStrings("tcp:8100", current[0].id);
     try std.testing.expectEqualStrings("manual", current[0].transport);
@@ -3573,7 +3567,7 @@ test "this Mac's probe on a local endpoint is this Mac, whether it samples or no
     var environ: std.process.Environ.Map = .init(std.testing.allocator);
     defer environ.deinit();
     for ([_][]const u8{ proto.source_darwin, "synthetic" }) |source| {
-        var session = Session.init(.{ .endpoint = "tcp:7779", .engine_bin = "/host/engine" }, &.{}, &.{}, std.testing.allocator, scratch.allocator(), std.testing.io, "/workspace", "/cache", &environ);
+        var session = Session.init(.{ .endpoint = "tcp:7779", .engine_bin = "/host/engine" }, &.{}, &.{}, std.testing.allocator, std.testing.io, "/workspace", "/cache", &environ);
         defer session.deinit();
         var fds: [2]std.posix.fd_t = undefined;
         try std.testing.expectEqual(@as(c_int, 0), std.c.socketpair(@intCast(std.posix.AF.UNIX), @intCast(std.posix.SOCK.STREAM), 0, &fds));
@@ -3589,11 +3583,9 @@ test "this Mac's probe on a local endpoint is this Mac, whether it samples or no
 }
 
 test "failed comparison model sync keeps the requested model pending" {
-    var scratch = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer scratch.deinit();
     var environ: std.process.Environ.Map = .init(std.testing.allocator);
     defer environ.deinit();
-    var session = Session.init(.{ .multi = .race, .engine_bin = "/host/engine", .engine_model = "/models/old.gguf" }, &.{}, &.{}, std.testing.allocator, scratch.allocator(), std.testing.io, "/workspace", "/cache", &environ);
+    var session = Session.init(.{ .multi = .race, .engine_bin = "/host/engine", .engine_model = "/models/old.gguf" }, &.{}, &.{}, std.testing.allocator, std.testing.io, "/workspace", "/cache", &environ);
     defer session.deinit();
     const model: model_catalog.Model = .{
         .path = "/nonexistent-zzzbench-test/requested.gguf",
@@ -3662,7 +3654,6 @@ const SelectTest = struct {
             .{ .multi = .race, .endpoint = "ssh:alpha:/srv/zzz", .engine_bin = "/host/engine" },
             self.peers[0 .. count - 1],
             targets[0..count],
-            gpa,
             gpa,
             io,
             root,
@@ -3855,7 +3846,7 @@ test "changing the model many times keeps the memory of one selection" {
     const root = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
     defer std.testing.allocator.free(root);
     var counting: std.testing.FailingAllocator = .init(std.testing.allocator, .{});
-    var session = Session.init(.{ .engine_bin = "/host/engine" }, &.{}, RunTest.targets[0..1], counting.allocator(), counting.allocator(), std.testing.io, root, "/cache", &environ);
+    var session = Session.init(.{ .engine_bin = "/host/engine" }, &.{}, RunTest.targets[0..1], counting.allocator(), std.testing.io, root, "/cache", &environ);
     defer session.deinit();
     try session.selectModelNamed("First-1B");
     const one = counting.allocated_bytes - counting.freed_bytes;
@@ -3986,7 +3977,7 @@ test "an SSH primary never falls back to this Mac's runner" {
         .endpoint = "ssh:pi:/home/pi/.cache/zzzbench/zzz-1a2b3c4d5e6f",
         .engine_bin = engine_fixture.path,
         .engine_model = RunTest.model.path,
-    }, &.{}, &.{}, std.testing.allocator, std.testing.allocator, std.testing.io, "/workspace", "/cache", &environ);
+    }, &.{}, &.{}, std.testing.allocator, std.testing.io, "/workspace", "/cache", &environ);
     defer session.deinit();
     const plan = session.planSinks();
     try std.testing.expectEqual(@as(usize, 0), plan.len);
@@ -4010,7 +4001,7 @@ test "a disconnected SSH host from discovery is prepared again, a manual SSH end
         // Typed by hand with its own directory: only reconnected.
         .{ .kind = .ssh },
     };
-    var session = Session.init(.{ .multi = .race }, &peers, &targets, std.testing.allocator, std.testing.allocator, std.testing.io, "/workspace", "/cache", &environ);
+    var session = Session.init(.{ .multi = .race }, &peers, &targets, std.testing.allocator, std.testing.io, "/workspace", "/cache", &environ);
     defer session.deinit();
     try std.testing.expect(session.needsPreparing(1));
     try std.testing.expect(!session.needsPreparing(2));
