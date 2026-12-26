@@ -380,7 +380,8 @@ fn parseTwoDevices(allocator: std.mem.Allocator) !void {
 }
 
 test "a device list that runs out of memory halfway frees what it read" {
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, parseTwoDevices, .{});
+    const failing_allocator = @import("../failing_allocator.zig");
+    try failing_allocator.checkEach(parseTwoDevices, .{});
 }
 
 test "running out of memory is not a missing devicectl" {

@@ -197,6 +197,7 @@ fn readHosts(gpa: std.mem.Allocator, config_home: []const u8) !void {
 }
 
 test "a config that cannot be read for want of memory is neither absent nor invalid" {
+    const failing_allocator = @import("failing_allocator.zig");
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     try tmp.dir.createDirPath(std.testing.io, "zzzbench");
@@ -206,5 +207,5 @@ test "a config that cannot be read for want of memory is neither absent nor inva
     });
     const config_home = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
     defer std.testing.allocator.free(config_home);
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, readHosts, .{config_home});
+    try failing_allocator.checkEach(readHosts, .{config_home});
 }

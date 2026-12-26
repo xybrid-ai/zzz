@@ -683,7 +683,8 @@ fn parseEveryField(gpa: std.mem.Allocator) !void {
 }
 
 test "a manifest that cannot be read for want of memory is not an invalid one" {
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, parseEveryField, .{});
+    const failing_allocator = @import("failing_allocator.zig");
+    try failing_allocator.checkEach(parseEveryField, .{});
 }
 
 fn parseUnknownField(gpa: std.mem.Allocator) !void {
@@ -698,5 +699,6 @@ fn parseUnknownField(gpa: std.mem.Allocator) !void {
 }
 
 test "a diagnostic that cannot be recorded for want of memory is not an invalid manifest" {
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, parseUnknownField, .{});
+    const failing_allocator = @import("failing_allocator.zig");
+    try failing_allocator.checkEach(parseUnknownField, .{});
 }

@@ -675,7 +675,8 @@ fn expandModelDirs(gpa: std.mem.Allocator) !void {
 }
 
 test "model_dirs that cannot be expanded are freed" {
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, expandModelDirs, .{});
+    const failing_allocator = @import("failing_allocator.zig");
+    try failing_allocator.checkEach(expandModelDirs, .{});
     // The first entry is read, and the second has no home to expand to.
     try std.testing.expectError(error.HomeUnavailable, parseModelDirs(
         std.testing.allocator,
@@ -700,6 +701,7 @@ fn scanFixtures(gpa: std.mem.Allocator, root: []const u8) !void {
 }
 
 test "a scan that runs out of memory fails rather than list fewer models" {
+    const failing_allocator = @import("failing_allocator.zig");
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -715,7 +717,7 @@ test "a scan that runs out of memory fails rather than list fewer models" {
     try tmp.dir.writeFile(io, .{ .sub_path = ".config/zzzbench/config.toml", .data = "model_dirs = [\"~/more\"]\n" });
     const root = try tmp.dir.realPathFileAlloc(io, ".", std.testing.allocator);
     defer std.testing.allocator.free(root);
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, scanFixtures, .{root});
+    try failing_allocator.checkEach(scanFixtures, .{root});
 }
 
 fn selectByPath(gpa: std.mem.Allocator, dir: std.Io.Dir, models: []const Model) !void {
@@ -723,6 +725,7 @@ fn selectByPath(gpa: std.mem.Allocator, dir: std.Io.Dir, models: []const Model) 
 }
 
 test "a path that cannot be resolved for want of memory is not an unknown model" {
+    const failing_allocator = @import("failing_allocator.zig");
     const io = std.testing.io;
     const gpa = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
@@ -731,7 +734,7 @@ test "a path that cannot be resolved for want of memory is not an unknown model"
     const path = try tmp.dir.realPathFileAlloc(io, "Demo-1B-Q4_0.gguf", gpa);
     defer gpa.free(path);
     const models = [_]Model{testModel(path)};
-    try std.testing.checkAllAllocationFailures(gpa, selectByPath, .{ tmp.dir, @as([]const Model, &models) });
+    try failing_allocator.checkEach(selectByPath, .{ tmp.dir, @as([]const Model, &models) });
     const failing_io = @import("failing_io.zig");
     try std.testing.expectError(error.Canceled, select(gpa, failing_io.realPath(error.Canceled), tmp.dir, &models, "Demo-1B-Q4_0.gguf"));
 }

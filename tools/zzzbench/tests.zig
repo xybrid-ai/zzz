@@ -23,6 +23,7 @@ test {
     _ = @import("comparison_receipt.zig");
     _ = @import("engine_parser.zig");
     _ = @import("exec_client.zig");
+    _ = @import("failing_allocator.zig");
     _ = @import("logos_preview.zig");
     _ = @import("peer.zig");
     _ = @import("remote_digest.zig");

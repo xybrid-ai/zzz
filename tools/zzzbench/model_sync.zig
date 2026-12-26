@@ -675,11 +675,12 @@ fn loadSample(gpa: std.mem.Allocator, path: []const u8) !void {
 }
 
 test "a cache that cannot be loaded for want of memory is not an empty one" {
+    const failing_allocator = @import("failing_allocator.zig");
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     const path = try testCacheFile(&tmp, sample_cache);
     defer std.testing.allocator.free(path);
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, loadSample, .{path});
+    try failing_allocator.checkEach(loadSample, .{path});
 }
 
 test "a missing or malformed cache is empty" {
@@ -716,7 +717,8 @@ fn upsertTwice(gpa: std.mem.Allocator) !void {
 }
 
 test "a cache update that fails leaves the cache as it was" {
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, upsertTwice, .{});
+    const failing_allocator = @import("failing_allocator.zig");
+    try failing_allocator.checkEach(upsertTwice, .{});
 }
 
 fn writeSample(gpa: std.mem.Allocator, path: []const u8) !void {
@@ -727,6 +729,7 @@ fn writeSample(gpa: std.mem.Allocator, path: []const u8) !void {
 }
 
 test "the cache file is replaced whole, never rewritten in place" {
+    const failing_allocator = @import("failing_allocator.zig");
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
@@ -736,7 +739,7 @@ test "the cache file is replaced whole, never rewritten in place" {
     // when the bench dies halfway.
     const previous = try std.Io.Dir.cwd().openFile(io, path, .{});
     defer previous.close(io);
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, writeSample, .{path});
+    try failing_allocator.checkEach(writeSample, .{path});
 
     var buf: [1024]u8 = undefined;
     try std.testing.expectEqualStrings("previous", buf[0..try previous.readPositionalAll(io, &buf, 0)]);

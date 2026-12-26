@@ -371,6 +371,7 @@ fn loadFrom(gpa: std.mem.Allocator, path: []const u8) !void {
 }
 
 test "a directory that cannot be listed for want of memory frees the names it read" {
+    const failing_allocator = @import("failing_allocator.zig");
     var directory = std.testing.tmpDir(.{});
     defer directory.cleanup();
     inline for (.{ "one", "two" }) |name| {
@@ -389,5 +390,5 @@ test "a directory that cannot be listed for want of memory frees the names it re
     }
     const path = try directory.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
     defer std.testing.allocator.free(path);
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, loadFrom, .{path});
+    try failing_allocator.checkEach(loadFrom, .{path});
 }

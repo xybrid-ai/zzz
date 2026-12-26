@@ -480,6 +480,7 @@ fn writeWholeReceipt(gpa: std.mem.Allocator, root: []const u8, plan: comparison.
 }
 
 test "a receipt that cannot be written for want of memory says so" {
+    const failing_allocator = @import("failing_allocator.zig");
     var temporary_directory = testing.tmpDir(.{});
     defer temporary_directory.cleanup();
     const root = try temporary_directory.dir.realPathFileAlloc(testing.io, ".", testing.allocator);
@@ -502,5 +503,5 @@ test "a receipt that cannot be written for want of memory says so" {
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
     const result = try comparison.execute(arena.allocator(), plan, EchoTransport.transport(), null);
-    try testing.checkAllAllocationFailures(testing.allocator, writeWholeReceipt, .{ root, plan, result });
+    try failing_allocator.checkEach(writeWholeReceipt, .{ root, plan, result });
 }

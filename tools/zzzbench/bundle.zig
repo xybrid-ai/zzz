@@ -369,6 +369,7 @@ fn resolveFallback(gpa: std.mem.Allocator, executable: []const u8) !void {
 }
 
 test "a bundle that cannot be searched for want of memory is not a missing one" {
+    const failing_allocator = @import("failing_allocator.zig");
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -378,5 +379,5 @@ test "a bundle that cannot be searched for want of memory is not a missing one" 
     defer std.testing.allocator.free(root);
     const executable = try std.fs.path.join(std.testing.allocator, &.{ root, "bin", "zzzbench" });
     defer std.testing.allocator.free(executable);
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, resolveFallback, .{executable});
+    try failing_allocator.checkEach(resolveFallback, .{executable});
 }

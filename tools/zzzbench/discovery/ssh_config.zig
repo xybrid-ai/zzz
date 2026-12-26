@@ -578,6 +578,7 @@ fn listHosts(gpa: std.mem.Allocator, home: []const u8) !void {
 }
 
 test "a config that cannot be read for want of memory neither hides hosts nor shows excluded ones" {
+    const failing_allocator = @import("../failing_allocator.zig");
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -588,7 +589,7 @@ test "a config that cannot be read for want of memory neither hides hosts nor sh
     try tmp.dir.writeFile(io, .{ .sub_path = ".config/zzzbench/config.toml", .data = "ssh_config_exclude = [\"*-hidden\"]\n" });
     const home = try tmp.dir.realPathFileAlloc(io, ".", std.testing.allocator);
     defer std.testing.allocator.free(home);
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, listHosts, .{home});
+    try failing_allocator.checkEach(listHosts, .{home});
 }
 
 test "resolving an alias that runs out of memory fails; one ssh cannot resolve keeps its name" {

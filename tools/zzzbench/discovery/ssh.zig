@@ -416,10 +416,7 @@ test "the identity command reaches the login shell as one quoted word" {
     try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, identity_command, "'"));
 }
 
-fn describeTwoHosts(gpa: std.mem.Allocator) !void {
-    var arena_state = std.heap.ArenaAllocator.init(gpa);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
+fn describeTwoHosts(arena: std.mem.Allocator) !void {
     const pi = try describeIdentity(arena, .{ .model = "Raspberry Pi 5", .soc = "bcm2712", .machine = "aarch64", .nodename = "pi", .system = "Linux" });
     try std.testing.expectEqualStrings("Raspberry Pi 5", pi.model);
     try std.testing.expectEqualStrings("BCM2712", pi.soc);
@@ -429,20 +426,8 @@ fn describeTwoHosts(gpa: std.mem.Allocator) !void {
 }
 
 test "a host that answered is not described without its answer when memory runs out" {
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, describeTwoHosts, .{});
-    // An arena takes several of the texts from one block. Every room short
-    // of enough for all of them fails each text in turn.
-    var buf: [32]u8 = undefined;
-    for (0..buf.len) |room| {
-        var small = std.heap.FixedBufferAllocator.init(buf[0..room]);
-        try std.testing.expectError(error.OutOfMemory, describeIdentity(small.allocator(), .{
-            .model = "Raspberry Pi 5 Model B",
-            .soc = "bcm2712",
-            .machine = "aarch64",
-            .nodename = "pi",
-            .system = "FreeBSD",
-        }));
-    }
+    const failing_allocator = @import("../failing_allocator.zig");
+    try failing_allocator.checkEachInArena(describeTwoHosts, .{});
 }
 
 test "running out of memory is not an unreachable host" {
@@ -470,11 +455,12 @@ fn readConfiguredHosts(gpa: std.mem.Allocator, config_home: []const u8) !void {
 }
 
 test "hosts that cannot be read for want of memory are not no hosts" {
+    const failing_allocator = @import("../failing_allocator.zig");
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     try tmp.dir.createDirPath(std.testing.io, "zzzbench");
     try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "zzzbench/config.toml", .data = "ssh_hosts = [\"example-pi\", \"test-board\"]\n" });
     const config_home = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
     defer std.testing.allocator.free(config_home);
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, readConfiguredHosts, .{config_home});
+    try failing_allocator.checkEach(readConfiguredHosts, .{config_home});
 }
