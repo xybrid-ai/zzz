@@ -400,6 +400,13 @@ const Twenty = struct {
         return .{ .state = "ready", .selectable = true, .soc = host };
     }
 
+    fn rowOf(host: []const u8) usize {
+        for (names, 0..) |id, index| {
+            if (std.mem.eql(u8, ssh.hostOf(id), host)) return index;
+        }
+        unreachable;
+    }
+
     fn refuseThread(_: *Checks) std.Thread.SpawnError!std.Thread {
         return error.ThreadQuotaExceeded;
     }
@@ -434,21 +441,24 @@ test "twenty rows are asked eight at a time, in the order they were requested" {
     for (candidates[0..12]) |candidate| try std.testing.expectEqualStrings(device.state_queued, candidate.transport_state);
     for (0..Twenty.count) |index| try std.testing.expect(checks.busy(index) and candidates[index].unchecked());
 
-    // One answer makes room for one more host.
+    // One answer makes room for one more host. The first eight arrive in any
+    // order, and the last of them to do so is the one that answers.
     try Twenty.crowd.waitArrived(8);
+    const answered = Twenty.rowOf(Twenty.crowd.names[7]);
+    try std.testing.expect(answered >= 12);
     Twenty.crowd.allow(1);
     try Twenty.crowd.waitArrived(9);
     try std.testing.expect(checks.apply(&candidates));
-    try std.testing.expectEqualStrings("ready", candidates[12].transport_state);
+    try std.testing.expectEqualStrings("ready", candidates[answered].transport_state);
     try std.testing.expectEqualStrings(device.state_checking, candidates[11].transport_state);
     try std.testing.expectEqual(@as(usize, 11), Twenty.countIn(&candidates, device.state_queued));
-    try std.testing.expect(!checks.busy(12) and checks.busy(11) and checks.busy(0));
+    try std.testing.expect(!checks.busy(answered) and checks.busy(11) and checks.busy(0));
     try std.testing.expect(!checks.apply(&candidates));
 
     Twenty.crowd.allow(Twenty.count);
     checks.runNow(&candidates, &Twenty.every);
     try std.testing.expectEqual(@as(usize, 8), Twenty.crowd.most_present);
-    // The last hosts asked answered first, each into its own row.
+    // Each host has answered into its own row.
     try Twenty.expectAllAnswered(&candidates);
     for (Twenty.crowd.names[8..Twenty.count], 0..) |host, i| {
         try std.testing.expectEqualStrings(ssh.hostOf(Twenty.names[11 - i]), host);
