@@ -44,7 +44,7 @@ pub fn prepare(
         return error.UnsupportedAndroidArchitecture;
     }
     // Unknown CPU features select the baseline; never guess from a phone name.
-    const cpuinfo = deviceOutput(gpa, io, &.{ "adb", "-s", serial, "shell", "cat", "/proc/cpuinfo" }) catch null;
+    const cpuinfo = try answered([]u8, deviceOutput(gpa, io, &.{ "adb", "-s", serial, "shell", "cat", "/proc/cpuinfo" }));
     defer if (cpuinfo) |bytes| gpa.free(bytes);
     const tier: bundle.Tier = if (cpuinfo) |bytes| bundle.deviceTier(bytes) else .baseline;
     const probe_path = try bundle.supplied(gpa, io, exe_buf[0..exe_len], .probe, tier, bundle.android_overrides);
@@ -68,9 +68,9 @@ pub fn prepare(
     // drive.
     const running_hello = wire.probeHello(endpoint);
     var running_buf: ProbeBuffers = undefined;
-    const running = findRunningProbe(gpa, io, serial, &running_buf);
+    const running = try findRunningProbe(gpa, io, serial, &running_buf);
     if (running_hello) |hello| {
-        const adopt = adoptRunning(gpa, io, serial, .{
+        const adopt = try adoptRunning(gpa, io, serial, .{
             .hello = hello,
             .running = running,
             .probe_path = probe_path,
@@ -96,10 +96,22 @@ pub fn prepare(
 
     var attempt: usize = 0;
     while (attempt < 20) : (attempt += 1) {
-        std.Io.sleep(io, .fromMilliseconds(50), .awake) catch {};
+        try std.Io.sleep(io, .fromMilliseconds(50), .awake);
         if (wire.probeHealthy(endpoint)) return .{ .endpoint = endpoint, .bootstrapped = true };
     }
     return error.ProbeBootstrapFailed;
+}
+
+/// Failures of this machine, which say nothing about the device it asked.
+const LocalError = error{ OutOfMemory, Canceled };
+
+/// What the device answered, or null when it could not be asked or would not
+/// say.
+fn answered(comptime T: type, result: anyerror!T) LocalError!?T {
+    return result catch |err| switch (err) {
+        error.OutOfMemory, error.Canceled => |e| return e,
+        else => null,
+    };
 }
 
 /// What `adoptRunning` weighs.
@@ -114,12 +126,12 @@ const Adoption = struct {
 
 /// Whether to keep the probe that answered Hello instead of launching
 /// ours. Says why when it will not.
-fn adoptRunning(gpa: std.mem.Allocator, io: std.Io, serial: []const u8, c: Adoption) bool {
+fn adoptRunning(gpa: std.mem.Allocator, io: std.Io, serial: []const u8, c: Adoption) LocalError!bool {
     if (c.hello.proto_version < proto.run_spec_min_version or c.hello.has_engine != 1) {
         std.debug.print("zzzbench: {s}: replacing probe without run-time model support\n", .{serial});
         return false;
     }
-    switch (reuseDecisionFor(gpa, io, serial, c.running, c.probe_path, c.engine_path)) {
+    switch (try reuseDecisionFor(gpa, io, serial, c.running, c.probe_path, c.engine_path)) {
         .reuse => {},
         .replace_stale => {
             std.debug.print("zzzbench: {s}: replacing probe — the one running is a different binary\n", .{serial});
@@ -157,7 +169,7 @@ fn clearPort(
     foreign: ForeignProbe,
 ) !void {
     var buf: ProbeBuffers = undefined;
-    const running = findRunningProbe(gpa, io, serial, &buf);
+    const running = try findRunningProbe(gpa, io, serial, &buf);
     // Ours or a stranger's? An exact match on the full remote path,
     // not a prefix: `zzz-abc-backup` starts with `zzz-abc`, and a
     // prefix test would classify a neighbouring workspace's probe
@@ -177,7 +189,7 @@ fn clearPort(
     // another workspace was not touched, so go straight to asking.
     const probe = if (ours) null else running;
     if (probe == null) {
-        if (stillHeld(gpa, io, serial, endpoint)) return error.IncompatibleProbeRunning;
+        if (try stillHeld(gpa, io, serial, endpoint)) return error.IncompatibleProbeRunning;
         return;
     }
     if (!mayStopForeign(gpa, io, serial, probe.?, foreign)) return error.IncompatibleProbeRunning;
@@ -185,22 +197,22 @@ fn clearPort(
         std.debug.print("  it changed while you were asked; nothing was stopped — retry\n", .{});
         return error.IncompatibleProbeRunning;
     }
-    if (stillHeld(gpa, io, serial, endpoint)) return error.IncompatibleProbeRunning;
+    if (try stillHeld(gpa, io, serial, endpoint)) return error.IncompatibleProbeRunning;
 }
 
 /// Whether a probe holds device port 7779, busy or idle. `ps` first,
 /// because a probe serving another client never answers our Hello.
-fn portHeld(gpa: std.mem.Allocator, io: std.Io, serial: []const u8, endpoint: []const u8) bool {
+fn portHeld(gpa: std.mem.Allocator, io: std.Io, serial: []const u8, endpoint: []const u8) LocalError!bool {
     var buf: ProbeBuffers = undefined;
-    if (findRunningProbe(gpa, io, serial, &buf) != null) return true;
+    if (try findRunningProbe(gpa, io, serial, &buf) != null) return true;
     return wire.probeHealthy(endpoint);
 }
 
 /// Give a just-signalled probe about a second to release the port.
-fn stillHeld(gpa: std.mem.Allocator, io: std.Io, serial: []const u8, endpoint: []const u8) bool {
+fn stillHeld(gpa: std.mem.Allocator, io: std.Io, serial: []const u8, endpoint: []const u8) LocalError!bool {
     var attempt: usize = 0;
-    while (attempt < 10 and portHeld(gpa, io, serial, endpoint)) : (attempt += 1) {
-        std.Io.sleep(io, .fromMilliseconds(25), .awake) catch {};
+    while (attempt < 10 and try portHeld(gpa, io, serial, endpoint)) : (attempt += 1) {
+        try std.Io.sleep(io, .fromMilliseconds(25), .awake);
     }
     return portHeld(gpa, io, serial, endpoint);
 }
@@ -217,7 +229,7 @@ fn killIfStillHolder(
     serial: []const u8,
     probe: RunningProbe,
 ) !bool {
-    const ps = devicePs(gpa, io, serial) orelse return false;
+    const ps = try devicePs(gpa, io, serial) orelse return false;
     defer gpa.free(ps);
     if (!soleHolder(ps, device_endpoint, probe)) return false;
     try killProbeTree(gpa, io, serial, probe.pid);
@@ -236,11 +248,12 @@ const max_tree = 32;
 /// decoding beside the replacement and take cores from its first
 /// measurement.
 /// The probe is frozen first so it cannot start another child between
-/// reading the tree and killing it.
+/// reading the tree and killing it, and thawed if it is not killed.
 fn killProbeTree(gpa: std.mem.Allocator, io: std.Io, serial: []const u8, pid: []const u8) !void {
     try adbChecked(gpa, io, &.{ "adb", "-s", serial, "shell", "kill", "-STOP", pid });
+    errdefer adbChecked(gpa, io, &.{ "adb", "-s", serial, "shell", "kill", "-CONT", pid }) catch {};
     // Without the table, kill the probe alone rather than leave it frozen.
-    const table = deviceOutput(gpa, io, &.{ "adb", "-s", serial, "shell", "ps -A -o PID,PPID" }) catch null;
+    const table = try answered([]u8, deviceOutput(gpa, io, &.{ "adb", "-s", serial, "shell", "ps -A -o PID,PPID" }));
     defer if (table) |bytes| gpa.free(bytes);
     var tree_buf: [max_tree][]const u8 = undefined;
     const tree = if (table) |bytes| processTree(bytes, pid, &tree_buf) else blk: {
@@ -532,7 +545,7 @@ fn reuseDecisionFor(
     found: ?RunningProbe,
     probe_path: []const u8,
     engine_path: []const u8,
-) Reuse {
+) LocalError!Reuse {
     const running = found orelse return .replace_unverifiable;
 
     // `/proc/<pid>/exe`, not the pathname. A path can be replaced
@@ -545,8 +558,8 @@ fn reuseDecisionFor(
     const running_exe = std.fmt.bufPrint(&exe_buf, "/proc/{s}/exe", .{running.pid}) catch
         return .replace_unverifiable;
     const probe = reuseDecision(
-        bundle.sha256File(io, probe_path) catch null,
-        remoteSha256(gpa, io, serial, running_exe) catch null,
+        try answered([32]u8, bundle.sha256File(io, probe_path)),
+        try answered([32]u8, remoteSha256(gpa, io, serial, running_exe)),
     );
     if (probe != .reuse) return probe;
 
@@ -556,8 +569,8 @@ fn reuseDecisionFor(
     // one a run would load.
     if (running.engine.len == 0) return .replace_unverifiable;
     return reuseDecision(
-        bundle.sha256File(io, engine_path) catch null,
-        remoteSha256(gpa, io, serial, running.engine) catch null,
+        try answered([32]u8, bundle.sha256File(io, engine_path)),
+        try answered([32]u8, remoteSha256(gpa, io, serial, running.engine)),
     );
 }
 
@@ -583,8 +596,8 @@ fn findRunningProbe(
     io: std.Io,
     serial: []const u8,
     buf: *ProbeBuffers,
-) ?RunningProbe {
-    const ps = devicePs(gpa, io, serial) orelse return null;
+) LocalError!?RunningProbe {
+    const ps = try devicePs(gpa, io, serial) orelse return null;
     defer gpa.free(ps);
 
     // `path` is written into the caller's buffer; `pid` still slices
@@ -606,7 +619,7 @@ fn findRunningProbe(
 
 /// The device's `ps -A -o PID,ARGS`, or null when it cannot be read.
 /// The caller frees it.
-fn devicePs(gpa: std.mem.Allocator, io: std.Io, serial: []const u8) ?[]u8 {
+fn devicePs(gpa: std.mem.Allocator, io: std.Io, serial: []const u8) LocalError!?[]u8 {
     // One argv element for the whole remote command: `adb shell` joins
     // its arguments with no quoting, so a multi-word command passed as
     // separate arguments silently does the wrong thing on device.
@@ -614,7 +627,10 @@ fn devicePs(gpa: std.mem.Allocator, io: std.Io, serial: []const u8) ?[]u8 {
         .argv = &.{ "adb", "-s", serial, "shell", "ps -A -o PID,ARGS" },
         .stdout_limit = .limited(1024 * 1024),
         .stderr_limit = .limited(64 * 1024),
-    }) catch return null;
+    }) catch |err| switch (err) {
+        error.OutOfMemory, error.Canceled => |e| return e,
+        else => return null,
+    };
     gpa.free(result.stderr);
     if (result.term != .exited or result.term.exited != 0) {
         gpa.free(result.stdout);
@@ -838,7 +854,7 @@ fn pushVerified(
     remote_path: []const u8,
 ) !void {
     const expected = try bundle.sha256File(io, local_path);
-    const current = remoteSha256(gpa, io, serial, remote_path) catch null;
+    const current = try answered([32]u8, remoteSha256(gpa, io, serial, remote_path));
     const plan = syncPlan(expected, current);
     if (plan.upload) {
         const temp_path = try std.fmt.allocPrint(gpa, "{s}.upload", .{remote_path});
@@ -936,4 +952,41 @@ test "matching remote binary still receives executable permissions" {
     const plan = syncPlan(digest, digest);
     try std.testing.expect(!plan.upload);
     try std.testing.expect(plan.chmod);
+}
+
+test "running out of memory is not a free port, nor a probe of unknown origin" {
+    const failing_io = @import("../failing_io.zig");
+    const gpa = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "zzzprobe", .data = "example" });
+    const local = try tmp.dir.realPathFileAlloc(std.testing.io, "zzzprobe", gpa);
+    defer gpa.free(local);
+    const running: RunningProbe = .{ .pid = "4830", .path = "/data/local/tmp/zzzprobe", .engine = "/data/local/tmp/zzz" };
+    var buf: ProbeBuffers = undefined;
+    inline for (.{ error.OutOfMemory, error.Canceled }) |failure| {
+        const io = failing_io.spawn(failure);
+        try std.testing.expectError(failure, findRunningProbe(gpa, io, "test0001", &buf));
+        try std.testing.expectError(failure, portHeld(gpa, io, "test0001", "tcp:1"));
+        try std.testing.expectError(failure, killIfStillHolder(gpa, io, "test0001", running));
+        try std.testing.expectError(failure, reuseDecisionFor(gpa, io, "test0001", running, local, local));
+        // Going on would upload the file, which ends in another error.
+        try std.testing.expectError(failure, pushVerified(gpa, failing_io.spawnAfter(&.{}, failure), "test0001", local, "/data/local/tmp/zzzprobe"));
+    }
+    // A device that cannot be asked has no probe this can name or verify.
+    const no_adb = failing_io.spawn(error.FileNotFound);
+    try std.testing.expectEqual(@as(?RunningProbe, null), try findRunningProbe(gpa, no_adb, "test0001", &buf));
+    try std.testing.expectEqual(Reuse.replace_unverifiable, try reuseDecisionFor(gpa, no_adb, "test0001", running, local, local));
+}
+
+test "a probe frozen to be killed runs again when the kill cannot be prepared" {
+    const failing_io = @import("../failing_io.zig");
+    const gpa = std.testing.allocator;
+    // The freeze succeeds; reading the process table runs out of memory.
+    const io = failing_io.spawnAfter(&.{"exit 0"}, error.OutOfMemory);
+    try std.testing.expectError(error.OutOfMemory, killProbeTree(gpa, io, "test0001", "4830"));
+    try std.testing.expectEqualStrings("adb -s test0001 shell kill -CONT 4830", failing_io.lastCommand());
+    // A table the device does not give leaves the probe itself to kill.
+    try killProbeTree(gpa, failing_io.spawnAfter(&.{ "exit 0", "exit 1", "exit 0" }, error.OutOfMemory), "test0001", "4830");
+    try std.testing.expectEqualStrings("adb -s test0001 shell kill -9 4830", failing_io.lastCommand());
 }
