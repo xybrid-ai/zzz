@@ -414,8 +414,9 @@ and receipt in full.
 | Model upload record | `$XDG_CACHE_HOME/zzzbench/pushed.json`, else `~/.cache/zzzbench/pushed.json` |
 
 Each receipt holds the plan, the raw output of every process, the result JSON,
-and a `SUMMARY.md`. Receipts can contain local paths, device identifiers, and
-configuration; review them before sharing.
+and a `SUMMARY.md`. It has a directory of its own, named for the time in UTC and
+the run, with `-2` and so on after it if that name is taken. Receipts can contain
+local paths, device identifiers, and configuration; review them before sharing.
 
 A comparison that cannot save all of its receipt still runs and prints its
 numbers. stderr names what is missing after them, and also before the first run

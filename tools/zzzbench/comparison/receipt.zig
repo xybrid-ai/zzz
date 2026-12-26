@@ -40,10 +40,15 @@ pub const Receipt = struct {
     /// callback, which cannot return it, is returned by the next write.
     canceled: bool = false,
 
+    /// How many comparisons can have the same name for their directory before
+    /// one goes without a receipt.
+    const directory_tries = 16;
+
     pub const Part = enum { directory, plan, output, result, summary };
 
-    /// `stamp` is supplied by the caller rather than read from a clock
-    /// here, so a test can pin a directory name.
+    /// Makes `root/STAMP-RUN_ID` for it, or that with `-2`, `-3` and so on
+    /// after it when another comparison has the name: what is there already is
+    /// never written to. Borrows `engine_ids`; the caller calls `deinit`.
     pub fn create(
         gpa: std.mem.Allocator,
         io: std.Io,
@@ -52,14 +57,40 @@ pub const Receipt = struct {
         run_id: u64,
         engine_ids: []const []const u8,
     ) error{ OutOfMemory, Canceled }!Receipt {
-        const directory = try std.fmt.allocPrint(gpa, "{s}/{s}-{x}", .{ root, stamp, run_id });
-        errdefer gpa.free(directory);
-        var receipt: Receipt = .{ .gpa = gpa, .io = io, .root = directory, .engine_ids = engine_ids };
-        receipt.dir = std.Io.Dir.cwd().createDirPathOpen(io, directory, .{}) catch |err| opened: {
-            try receipt.keep(.directory, err);
-            break :opened null;
+        var receipt: Receipt = .{
+            .gpa = gpa,
+            .io = io,
+            .root = try std.fmt.allocPrint(gpa, "{s}/{s}-{x}", .{ root, stamp, run_id }),
+            .engine_ids = engine_ids,
         };
-        return receipt;
+        errdefer gpa.free(receipt.root);
+        var count: usize = 1;
+        while (true) {
+            receipt.dir = createNew(io, receipt.root) catch |err| {
+                if (err == error.PathAlreadyExists and count < directory_tries) {
+                    count += 1;
+                    const next = try std.fmt.allocPrint(gpa, "{s}/{s}-{x}-{d}", .{ root, stamp, run_id, count });
+                    gpa.free(receipt.root);
+                    receipt.root = next;
+                    continue;
+                }
+                try receipt.keep(.directory, err);
+                return receipt;
+            };
+            return receipt;
+        }
+    }
+
+    /// Makes the directory `path`, and those it is in, or fails if anything is
+    /// there.
+    fn createNew(io: std.Io, path: []const u8) !std.Io.Dir {
+        const cwd = std.Io.Dir.cwd();
+        cwd.createDir(io, path, .default_dir) catch |err| {
+            if (err != error.FileNotFound) return err;
+            try cwd.createDirPath(io, std.fs.path.dirname(path) orelse return err);
+            try cwd.createDir(io, path, .default_dir);
+        };
+        return cwd.openDir(io, path, .{});
     }
 
     pub fn deinit(self: *Receipt) void {
@@ -513,6 +544,39 @@ test "a comparison whose receipt directory cannot be made still runs, and says i
         \\zzzbench compare: this comparison has no receipt
         \\
     );
+}
+
+test "a receipt never goes into a directory that is there already" {
+    var temporary_directory = testing.tmpDir(.{ .iterate = true });
+    defer temporary_directory.cleanup();
+    const root = try std.fmt.allocPrint(testing.allocator, ".zig-cache/tmp/{s}/runs", .{temporary_directory.sub_path});
+    defer testing.allocator.free(root);
+
+    var names: [Receipt.directory_tries][]const u8 = undefined;
+    var receipts: [Receipt.directory_tries]Receipt = undefined;
+    var made: usize = 0;
+    defer for (receipts[0..made]) |*receipt| receipt.deinit();
+    for (&names, &receipts, 1..) |*name, *receipt, count| {
+        receipt.* = try Receipt.create(testing.allocator, testing.io, root, "20260826-120000", 0x2a, &.{"echo"});
+        made += 1;
+        name.* = receipt.root[root.len + 1 ..];
+        var expected_buf: [64]u8 = undefined;
+        // The first has the name every receipt used to have.
+        const expected = if (count == 1) "20260826-120000-2a" else try std.fmt.bufPrint(&expected_buf, "20260826-120000-2a-{d}", .{count});
+        try testing.expectEqualStrings(expected, name.*);
+        try testing.expect(receipt.complete());
+        try receipt.dir.?.writeFile(testing.io, .{ .sub_path = "plan.json", .data = name.* });
+    }
+    // One more has nowhere to go, and says so rather than taking a place.
+    var none = try Receipt.create(testing.allocator, testing.io, root, "20260826-120000", 0x2a, &.{"echo"});
+    defer none.deinit();
+    try testing.expectEqual(error.PathAlreadyExists, none.lost.get(.directory).?);
+    try none.writePlan(echo_plan, &.{"/etc/engines/echo.toml"});
+    for (receipts, names) |receipt, name| {
+        const plan = try readReceiptFile(receipt.root, "plan.json");
+        defer testing.allocator.free(plan);
+        try testing.expectEqualStrings(name, plan);
+    }
 }
 
 test "a canceled run is no failure to save its receipt" {
