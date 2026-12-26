@@ -278,6 +278,18 @@ See [Engine adapters](adapters.md) for the manifest format.
 > length, generation length, context depth, warmup, and threads before reading
 > a ratio between engines.
 
+To show a rate you already have beside the dashboard's own, name it with
+`--compare`. `--engine` does the same for the headline figure until a run
+replaces it:
+
+```sh
+zig build zzzbench -Doptimize=ReleaseFast -- --compare example-engine:18.5
+```
+
+Both take `NAME:RATE` and measure nothing. The name must not be empty, and the
+rate is a decimal number of tokens per second above zero. Anything else, such as
+`0`, `inf`, or `1_000`, is refused before device discovery starts.
+
 ## Results
 
 | Output | Location |

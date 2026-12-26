@@ -1055,6 +1055,83 @@ test "tall viewport stays within the fixed frame buffer" {
     try std.testing.expect(renderedRowCount(out.buffered()) <= 250);
 }
 
+test "telemetry and rates at the edges of their types draw a frame that fits" {
+    // A probe's frames are read as they arrive, so any bit pattern of any
+    // field can get here. None may stop the dashboard or widen a row.
+    var hello: proto.Hello = .{};
+    fillName(&hello.device_name, "phone");
+    var mac: proto.Hello = .{ .platform = proto.platform_darwin };
+    fillName(&mac.source, proto.source_darwin);
+    var ios: proto.Hello = .{};
+    fillName(&ios.source, "ios network");
+
+    const max_u32 = std.math.maxInt(u32);
+    const largest = std.math.floatMax(f32);
+    const utils = [_]f32{ std.math.nan(f32), std.math.inf(f32), -std.math.inf(f32), -1, 5e9, largest, -largest };
+    for (utils, 0..) |util, i| {
+        var frame = proto.sentinelFrame(std.math.maxInt(u64));
+        frame.cpu_util_pct = @splat(util);
+        frame.cpu_freq_mhz = @splat(max_u32);
+        frame.proc_rss_mb = max_u32;
+        frame.sys_used_mb = max_u32;
+        frame.sys_total_mb = if (i % 2 == 0) 1 else max_u32;
+        frame.skin_temp_mc = std.math.maxInt(i32);
+        frame.soc_temp_mc = std.math.minInt(i32) + 1;
+        frame.power_mw = max_u32 - 1;
+
+        // The figures an engine report may carry; `Progress.update` has
+        // already dropped a rate that is not one.
+        var engine: engine_mod.Engine = .{ .name = "zzz", .tok_s = largest };
+        engine.progress.update(.{
+            .phase = engine_mod.phase_done,
+            .ts_ns = std.math.maxInt(u64),
+            .token_index = max_u32,
+            .tokens_total = max_u32,
+            .decode_tok_s = largest,
+            .prefill_tok_s = largest,
+        });
+        var idle: Peer = .{ .label = "a", .endpoint = "tcp:7780", .sock_opt = 0 };
+        _ = idle.applyFrame(.{ .telemetry = frame });
+        var done = idle;
+        _ = done.applyFrame(.{ .engine_report = .{
+            .phase = engine_mod.phase_done,
+            .ts_ns = std.math.maxInt(u64),
+            .token_index = max_u32,
+            .tokens_total = max_u32,
+            .decode_tok_s = largest,
+            .prefill_tok_s = largest,
+        } });
+        const peers = [_]Peer{ idle, done };
+        var lane: Series = .{};
+        lane.push(util);
+        lane.push(largest);
+
+        for ([_]*const proto.Hello{ &hello, &mac, &ios }) |from| {
+            for ([_]cli.Multi{ .bands, .race }) |multi| {
+                for ([_]u16{ 60, 80, 132, 200 }) |cols| {
+                    var ui: UiState = .{};
+                    var buf: [frame_buf_size]u8 = undefined;
+                    var out: std.Io.Writer = .fixed(&buf);
+                    const view = tui.Viewport.fromWinsize(.{ .col = cols, .row = 60, .xpixel = 0, .ypixel = 0 }, theme.limits);
+                    try draw(.{
+                        .frame = &frame,
+                        .tok_lane = &lane,
+                        .prime_lane = &lane,
+                        .engine = engine,
+                        .compare = .{ .name = "b", .tok_s = std.math.floatTrueMin(f32) },
+                        .hello = from,
+                        .hardware_info = null,
+                        .peers = &peers,
+                        .multi = multi,
+                    }, &ui, view, &out);
+                    try expectFits(out.buffered(), cols, 60, view.content_w, "extreme telemetry");
+                    try std.testing.expect(std.mem.indexOf(u8, out.buffered(), "inf") == null);
+                }
+            }
+        }
+    }
+}
+
 fn renderedRowCount(rendered: []const u8) usize {
     return std.mem.count(u8, rendered, "\n") + 1;
 }

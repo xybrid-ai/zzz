@@ -22,6 +22,7 @@ const tui = @import("tuiz");
 const engine_mod = @import("../engine.zig");
 const Peer = @import("../peer.zig").Peer;
 const run_policy = @import("../run_policy.zig");
+const stats = @import("stats.zig");
 const theme = @import("theme.zig");
 const wire = @import("../wire.zig");
 
@@ -295,14 +296,15 @@ fn writeDerivation(lw: anytype, progress: engine_mod.Progress, avail: usize) !vo
 fn writeTelemetry(lw: anytype, p: *const Peer) !void {
     const frame = &p.current;
     const ios_probe = p.have_hello and wire.isIosProbe(p.helloPtr());
-    if (ios_probe or std.math.isNan(frame.cpu_util_pct[0])) {
-        try lw.print("{s}     —{s}", .{ theme.faint, theme.reset });
-    } else {
+    const util = if (ios_probe) null else stats.displayPct(frame.cpu_util_pct[0]);
+    if (util) |pct| {
         // A Mac sends its performance cores' average there, not a core.
         const label: []const u8 = if (p.have_hello and wire.isSampledMac(p.helloPtr())) "P-core" else "prime";
         try lw.print("{s}{d: >5.0}%{s} {s}{s}{s}", .{
-            theme.mid, frame.cpu_util_pct[0], theme.reset, theme.label, label, theme.reset,
+            theme.mid, pct, theme.reset, theme.label, label, theme.reset,
         });
+    } else {
+        try lw.print("{s}     —{s}", .{ theme.faint, theme.reset });
     }
 }
 

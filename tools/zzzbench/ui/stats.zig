@@ -172,18 +172,29 @@ fn writeChipRow(lw: anytype, ctx: Context) !void {
     try lw.writeAll(theme.reset);
 }
 
+/// Highest load drawn as a number. A core reads 0..100, and an app 100 for
+/// each core it keeps busy; anything past this is a corrupt frame.
+const max_display_pct: f32 = 9999;
+
+/// A reported load as it can be drawn: null when it is no reading, and
+/// otherwise a number that fits a meter and a column.
+pub fn displayPct(util: f32) ?f32 {
+    if (!std.math.isFinite(util)) return null;
+    return std.math.clamp(util, 0, max_display_pct);
+}
+
 /// ` name   {heat bar} NN%  N.NN GHz`, sentinel-aware. `util` is NaN
 /// before the first jiffy delta accumulates; `freq_mhz` is 0 when the
 /// sysfs node isn't readable. Idle dims the percent readout.
 fn writeCoreRow(lw: anytype, name: []const u8, util: f32, freq_mhz: u32, idle: bool) !void {
     try lw.print(" {s}{s: <6} {s}", .{ theme.mid, name, theme.reset });
-    if (std.math.isNan(util)) {
+    if (displayPct(util)) |pct| {
+        const t = std.math.clamp(pct / 100.0, 0, 1);
+        try tui.meter.write(lw, @intFromFloat(pct), theme.heat_ramp.at(t), theme.meter_track);
+        try lw.print(" {s}{d: >3.0}%{s}", .{ if (idle) theme.sub else theme.text, pct, theme.reset });
+    } else {
         try tui.meter.write(lw, 0, theme.heat_ramp.at(0), theme.meter_track);
         try lw.print(" {s}  —%{s}", .{ theme.faint, theme.reset });
-    } else {
-        const t = std.math.clamp(util / 100.0, 0, 1);
-        try tui.meter.write(lw, @intFromFloat(util), theme.heat_ramp.at(t), theme.meter_track);
-        try lw.print(" {s}{d: >3.0}%{s}", .{ if (idle) theme.sub else theme.text, util, theme.reset });
     }
     if (freq_mhz == 0) {
         try lw.print("  {s}— GHz{s}", .{ theme.faint, theme.reset });
@@ -288,7 +299,9 @@ pub fn writeMemCell(lw: anytype, row: usize, ctx: Context) !void {
             }
             try lw.writeAll(" ");
             const fill = if (ctx.idle) theme.memory_fill_idle else theme.memory_fill;
-            try tui.meter.write(lw, frame.sys_used_mb * 100 / frame.sys_total_mb, fill, theme.meter_track);
+            // In u64: a u32 overflows from 42 TB up.
+            const used_pct = @min(@as(u64, frame.sys_used_mb) * 100 / frame.sys_total_mb, 100);
+            try tui.meter.write(lw, @intCast(used_pct), fill, theme.meter_track);
             try lw.print(" {s}{d:.2}{s}/{d:.2} GB{s}", .{
                 if (ctx.idle) theme.sub else theme.text,
                 @as(f64, @floatFromInt(frame.sys_used_mb)) / 1024.0,
@@ -355,6 +368,48 @@ test "writeMemCell hides battery on the sentinel frame" {
     });
 
     try std.testing.expect(std.mem.indexOf(u8, writer.buffered(), "batt") == null);
+}
+
+test "a load is drawn between 0 and its display limit, or not at all" {
+    const inf = std.math.inf(f32);
+    for ([_][2]f32{
+        .{ 0, 0 },  .{ 37.4, 37.4 },   .{ 250, 250 },                     .{ 9999, 9999 },
+        .{ -1, 0 }, .{ 10_000, 9999 }, .{ std.math.floatMax(f32), 9999 },
+    }) |case| try std.testing.expectEqual(@as(?f32, case[1]), displayPct(case[0]));
+    for ([_]f32{ std.math.nan(f32), inf, -inf }) |util| {
+        try std.testing.expectEqual(@as(?f32, null), displayPct(util));
+    }
+
+    // The readout past the meter, for a core that reports each.
+    const Case = struct { util: f32, readout: []const u8 };
+    for ([_]Case{
+        .{ .util = 37.4, .readout = " 37%" },
+        .{ .util = 5e9, .readout = "9999%" },
+        .{ .util = -1, .readout = "  0%" },
+        .{ .util = inf, .readout = "  —%" },
+    }) |case| {
+        var buf: [tui.scratch_len]u8 = undefined;
+        var writer: std.Io.Writer = .fixed(&buf);
+        try writeCoreRow(&writer, "prime", case.util, 0, false);
+        try std.testing.expect(std.mem.indexOf(u8, writer.buffered(), case.readout) != null);
+    }
+}
+
+test "the memory meter reaches full for any size a frame can carry" {
+    const hello = proto.Hello{};
+    const full = tui.meter.glyphs(100);
+    // The last used size whose hundredfold fits a u32, the next, the largest.
+    for ([_]u32{ 42_949_672, 42_949_673, std.math.maxInt(u32) }) |mb| {
+        var frame = proto.sentinelFrame(0);
+        frame.sys_used_mb = mb;
+        for ([_]u32{ mb, 1 }) |total| {
+            frame.sys_total_mb = total;
+            var buf: [tui.scratch_len]u8 = undefined;
+            var writer: std.Io.Writer = .fixed(&buf);
+            try writeMemCell(&writer, 1, .{ .frame = &frame, .hello = &hello, .hardware_info = null, .ios_probe = false, .idle = false });
+            try std.testing.expect(std.mem.indexOf(u8, writer.buffered(), full) != null);
+        }
+    }
 }
 
 test "writeCpuCell keeps an unknown machine id out of the chip name" {

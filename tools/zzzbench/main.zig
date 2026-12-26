@@ -945,18 +945,19 @@ const Session = struct {
             engine_mod.validTokS(self.engine.tok_s)) self.engine.tok_s else 0;
         self.tok_lane.push(rate);
         const util = self.current.cpu_util_pct[0];
-        self.prime_lane.push(if (std.math.isNan(util)) 0 else util);
+        self.prime_lane.push(if (std.math.isFinite(util)) util else 0);
     }
 
     fn applyEngineReport(self: *Session, rep: proto.EngineReport) void {
         // Not the run on screen if the operator abandoned the one this
         // device is still finishing — see `Progress.take`.
         if (!self.engine.progress.take(rep)) return;
-        if (self.multi == .race and engine_mod.validTokS(rep.decode_tok_s)) self.race_tok_series.push(rep.decode_tok_s);
-        if (engine_mod.validTokS(rep.decode_tok_s) or rep.phase == engine_mod.phase_done) {
-            self.engine.tok_s = rep.decode_tok_s;
+        const rate = self.engine.progress.decode_tok_s;
+        if (self.multi == .race and engine_mod.validTokS(rate)) self.race_tok_series.push(rate);
+        if (engine_mod.validTokS(rate) or rep.phase == engine_mod.phase_done) {
+            self.engine.tok_s = rate;
         }
-        if (rep.phase == engine_mod.phase_done) self.noteRunFinished(rep.decode_tok_s);
+        if (rep.phase == engine_mod.phase_done) self.noteRunFinished(rate);
     }
 
     /// Settle engine state after a host-local run ends without a
@@ -994,7 +995,11 @@ const Session = struct {
         // load keeps ticking below them. Clearing a lane here — or
         // swapping the panel to a different series — is what made the
         // chart jump at the end of every run.
-        self.ui.flashFmt("engine done — {d:.2} tok/s", .{tok_s});
+        if (self.engine.progress.state() == .complete) {
+            self.ui.flashFmt("engine done — {d:.2} tok/s", .{tok_s});
+        } else {
+            self.ui.flash("engine finished without a result");
+        }
     }
 
     /// Counted against the devices that took the run, not the devices
@@ -2599,7 +2604,7 @@ fn drainReports(session: *Session) error{InvalidReport}!bool {
                     return error.InvalidReport;
                 if (rep.phase == engine_mod.phase_done) {
                     if (rep.token_index == 0 or rep.token_index > rep.tokens_total or rep.ts_ns == 0 or
-                        !std.math.isFinite(rep.decode_tok_s) or rep.decode_tok_s <= 0) return error.InvalidReport;
+                        !engine_mod.validTokS(rep.decode_tok_s)) return error.InvalidReport;
                     session.runner.terminal = rep;
                 } else {
                     session.applyEngineReport(rep);
@@ -3230,6 +3235,39 @@ test "comparison keeps the completed host chart and waits for the last device" {
     try std.testing.expectEqualStrings("comparison complete · 2 devices", session.ui.currentFlash().?);
     session.resetRun();
     try std.testing.expectEqual(@as(usize, 0), session.race_tok_series.count);
+}
+
+test "a probe's report without a usable rate is no figure, no history and no result" {
+    var environ: std.process.Environ.Map = .init(std.testing.allocator);
+    defer environ.deinit();
+    for ([_]f32{ std.math.inf(f32), -std.math.inf(f32), std.math.nan(f32), -5, 0 }) |bad| {
+        var session = Session.init(.{ .endpoint = "tcp:8000" }, &.{}, &.{}, std.testing.allocator, std.testing.allocator, std.testing.io, "/workspace", "/cache", &environ);
+        var report: proto.EngineReport = .{ .phase = engine_mod.phase_decode, .ts_ns = 1, .token_index = 8, .tokens_total = 64, .decode_tok_s = 30, .prefill_tok_s = 0 };
+        session.applyFrame(.{ .engine_report = report });
+        report.decode_tok_s = bad;
+        session.applyFrame(.{ .engine_report = report });
+        try std.testing.expectEqual(@as(f32, 30), session.engine.tok_s);
+
+        report.phase = engine_mod.phase_done;
+        report.token_index = 64;
+        session.applyFrame(.{ .engine_report = report });
+        try std.testing.expectEqual(@as(f32, 0), session.engine.tok_s);
+        try std.testing.expectEqual(engine_mod.State.failed, session.engine.progress.state());
+        try std.testing.expectEqualStrings("engine finished without a result", session.ui.currentFlash().?);
+    }
+}
+
+test "both hero lanes advance on every telemetry frame, whatever load it carries" {
+    var environ: std.process.Environ.Map = .init(std.testing.allocator);
+    defer environ.deinit();
+    var session = Session.init(.{ .endpoint = "tcp:8000" }, &.{}, &.{}, std.testing.allocator, std.testing.allocator, std.testing.io, "/workspace", "/cache", &environ);
+    var frame = proto.sentinelFrame(1);
+    for ([_]f32{ 40, std.math.nan(f32), std.math.inf(f32), -std.math.inf(f32) }, 1..) |util, ticks| {
+        frame.cpu_util_pct[0] = util;
+        session.applyFrame(.{ .telemetry = frame });
+        try std.testing.expectEqual(ticks, session.tok_lane.count);
+        try std.testing.expectEqual(ticks, session.prime_lane.count);
+    }
 }
 
 test "a second r abandons a comparison whose device never reports" {

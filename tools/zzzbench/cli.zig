@@ -134,6 +134,8 @@ pub const usage =
     \\  --prompt TEXT                     Generate from text instead of benchmark tokens
     \\  --show-output                     Show generated text
     \\  --engine-bin PATH                 Host engine executable
+    \\  --engine NAME:RATE                Engine name and tok/s shown until a run replaces it
+    \\  --compare NAME:RATE               Known tok/s to show beside the engine's
     \\
     \\Compare:
     \\  --vs ID[,ID...]                   Engines measured against zzz
@@ -186,8 +188,8 @@ pub const Diagnostic = union(enum) {
         switch (self) {
             .none => {},
             .bad_ssh_check => std.debug.print("usage: zzzbench ssh check HOST [--json]\nHOST is an SSH alias or [user@]hostname; configure ports/IPv6 in ~/.ssh/config\n", .{}),
-            .bad_engine_spec => |s| std.debug.print("zzzbench: bad --engine spec '{s}', expected NAME:TOK_S\n", .{s}),
-            .bad_compare_spec => |s| std.debug.print("zzzbench: bad --compare spec '{s}', expected NAME:TOK_S\n", .{s}),
+            .bad_engine_spec => |s| std.debug.print("zzzbench: bad --engine '{s}', expected " ++ engine_mod.spec_format ++ "\n", .{s}),
+            .bad_compare_spec => |s| std.debug.print("zzzbench: bad --compare '{s}', expected " ++ engine_mod.spec_format ++ "\n", .{s}),
             .bad_probe_spec => |s| std.debug.print("zzzbench: bad --probe spec '{s}', expected LABEL:ENDPOINT\n", .{s}),
             .too_many_probes => |n| std.debug.print("zzzbench: too many --probe entries (max {d})\n", .{n}),
             .missing_value => |flag| std.debug.print("zzzbench: {s} requires a value\n", .{flag}),
@@ -621,6 +623,21 @@ test "a malformed engine spec is rejected rather than defaulted" {
 
     const opts = parseForTest(&.{ "zzzbench", "--engine", "zzz:20.41" }, &peers).?;
     try std.testing.expectEqualStrings("zzz", opts.engine.name);
+}
+
+test "manual rates share one rule, and each flag names its own bad spec" {
+    var peers: [max_peers]Peer = undefined;
+    for ([_][]const u8{ "zzz:inf", "zzz:nan", "zzz:-1", "zzz:0", "zzz:1e39", ":20", " :20" }) |spec| {
+        var diag: Diagnostic = .none;
+        try std.testing.expect(parse(&.{ "zzzbench", "--engine", spec }, &peers, &diag) == null);
+        try std.testing.expectEqualStrings(spec, diag.bad_engine_spec);
+        diag = .none;
+        try std.testing.expect(parse(&.{ "zzzbench", "--compare", spec }, &peers, &diag) == null);
+        try std.testing.expectEqualStrings(spec, diag.bad_compare_spec);
+    }
+    const both = parseForTest(&.{ "zzzbench", "--engine", "zzz:20.41", "--compare", "llama.cpp:5" }, &peers).?;
+    try std.testing.expectEqual(@as(f32, 20.41), both.engine.tok_s);
+    try std.testing.expectEqual(@as(f32, 5), both.compare.?.tok_s);
 }
 
 test "unified discovery flags compose with manual peers" {

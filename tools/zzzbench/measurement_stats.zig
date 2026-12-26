@@ -1,6 +1,7 @@
 //! Descriptive statistics over measured repetitions, never over progress ticks.
 //! A range describes observed variation; it is not a confidence interval.
 const std = @import("std");
+const engine = @import("engine.zig");
 
 pub const Summary = struct {
     count: usize,
@@ -17,7 +18,7 @@ pub fn summarize(values: []const f64) ?Summary {
     var high = values[0];
     var mean: f64 = 0;
     for (values, 0..) |value, i| {
-        if (!std.math.isFinite(value) or value <= 0) return null;
+        if (!engine.validTokS(value)) return null;
         low = @min(low, value);
         high = @max(high, value);
         mean += (value - mean) / @as(f64, @floatFromInt(i + 1));
@@ -44,4 +45,6 @@ test "one repetition cannot establish stability and invalid samples cannot becom
     try std.testing.expect(summarize(&.{ 100, 0 }) == null);
     try std.testing.expect(summarize(&.{ 100, std.math.nan(f64) }) == null);
     try std.testing.expect(summarize(&.{ 100, std.math.inf(f64) }) == null);
+    // Finite here, infinite in the f32 a report or the screen would hold.
+    try std.testing.expect(summarize(&.{ 100, 1e39 }) == null);
 }
