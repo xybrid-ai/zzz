@@ -69,7 +69,7 @@ pub const PreparedComparison = struct {
         var receipt: receipt_mod.Receipt = try .create(gpa, io, self.receipt_root, self.stamp, self.plan.run_id, self.engine_ids);
         errdefer receipt.deinit();
         try receipt.writePlan(self.plan, self.sources);
-        std.debug.print("{f}", .{std.fmt.alt(receipt, .writeLost)});
+        tty.diag("{f}", .{std.fmt.alt(receipt, .writeLost)});
         return receipt;
     }
 };
