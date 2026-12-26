@@ -399,6 +399,7 @@ lost, cut without saying so, or shown as it came:
 | A device's label in `--probe-test` | Cut at 48 characters | Whole |
 | A message that quotes `adb`, `devicectl`, `ssh`, or a probe | Ran its lines together, and cut long text without saying so | Starts each line after the first with `\|`, and says how much it cut, as in `[88 B more]` |
 | The name of a command that ran out of time | Cut without saying so when too long to print | Ends in `...` when cut |
+| A phone or SSH host that could not be set up | The name of an error, as in `device setup failed: AdbTimeout` | Says what to do about it, unless the message above it has |
 | `compare` with an engine it cannot use | The name of an error, as in `zzzbench compare: FileNotFound` | Names the engine, and `--engine-bin` |
 | `compare` with a run an engine does not support | Gave the reason twice | Gives it once |
 | DEL and the characters U+0080 to U+009F in `compare --json`, `result.json`, and `plan.json` | Written as they came | Written as `\u` escapes, which a JSON reader turns back into the same characters |
