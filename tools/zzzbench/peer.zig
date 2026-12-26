@@ -21,7 +21,7 @@ const Output = @import("output.zig").Output;
 /// than filling the row; the tok/s floor keeps a slow engine from
 /// looking pegged.
 const prime_floor: f32 = 50;
-const tok_floor: f32 = 20;
+pub const tok_floor: f32 = 20;
 
 pub const Peer = struct {
     /// User-supplied label (the LABEL part of `LABEL:ENDPOINT`).

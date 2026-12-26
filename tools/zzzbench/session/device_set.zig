@@ -87,11 +87,9 @@ pub const DeviceSet = struct {
         return self.peers[index - 1].sock_opt;
     }
 
-    /// The policy for one socket. Indexes past the array fall back to
-    /// the primary's, which is also what a manual session with no
-    /// discovery metadata gets.
+    /// What device `index` is asked to run.
     pub fn policyFor(self: *const DeviceSet, index: usize) RunPolicy {
-        return self.policies[@min(index, self.policies.len - 1)];
+        return self.policies[index];
     }
 
     /// What to call device `index` in the params grid: the name its

@@ -111,8 +111,8 @@ fn choose(session: *Session) !void {
     try install(session, current, candidates, selected);
 }
 
-/// The session's devices as rows of the picker, in `arena`. An endpoint is
-/// borrowed from the session.
+/// The session's devices as rows of the picker, in `arena`. An id and an
+/// endpoint are borrowed from the session.
 fn currentCandidates(session: *const Session, arena: std.mem.Allocator) ![]device.Candidate {
     const current = try arena.alloc(device.Candidate, session.devices.count());
     for (current, 0..) |*candidate, index| {

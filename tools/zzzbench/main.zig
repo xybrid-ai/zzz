@@ -20,7 +20,7 @@
 //!   probe_test.zig     --probe-test wire diagnostic
 //!   logos_preview.zig  --logos artwork availability
 //!   wire.zig           socket plumbing + frame extraction
-//!   discovery/         --auto-android / --auto-ios device discovery
+//!   discovery/         finding devices and setting up their probes
 //!   ui/                everything that draws (see ui/dashboard.zig)
 //!   tuiz package      the reusable terminal toolkit ui/ draws with
 //!

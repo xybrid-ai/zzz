@@ -125,7 +125,7 @@ pub fn start(session: *Session) void {
 
 // Keep terminal input at the boundary so the complete selection-to-run
 // transition can also be exercised without an interactive terminal.
-pub fn startWithPicker(session: *Session, comptime pick: fn (*Session) bool) void {
+fn startWithPicker(session: *Session, comptime pick: fn (*Session) bool) void {
     if (session.multi == .race and session.isAnyRunning()) {
         // A comparison is not restarted under the devices still in
         // it. But refusal alone left no way out when one of them

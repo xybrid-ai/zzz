@@ -30,6 +30,11 @@ const Peer = @import("../peer.zig").Peer;
 const Series = @import("../series.zig").Series;
 const UiState = @import("../ui/state.zig").UiState;
 
+comptime {
+    // `DeviceSet` has a place in every list for the primary and each peer.
+    std.debug.assert(model_sync.max_targets == cli.max_peers + 1);
+}
+
 /// Live state for one bench session: the devices, the sample histories, the
 /// engine, and everything the UI reads.
 ///
@@ -70,8 +75,10 @@ pub const Session = struct {
     /// the picker, applied once the alternate screen is up.
     pending_model: []const u8,
 
-    // The primary's figures. They come from its probe or from `host_run`,
-    // never from both at once: `runs.start` sees to that.
+    // The primary's figures. Those of a run (`engine`, `output` and
+    // `race_tok_series`) come from its probe or from `host_run`, never from
+    // both at once: `runs.start` sees to that. The rest comes from its probe,
+    // also while the host engine runs.
 
     /// `engine.model` borrows from the primary's Hello, from
     /// `fallback_model_name`, or from what that borrows from.
@@ -183,8 +190,9 @@ pub const Session = struct {
         self.adoptHelloModelName();
     }
 
-    /// Mark the probe as disconnected and arm the next reconnect
-    /// attempt. Idempotent on there being no connection already.
+    /// Mark the probe as disconnected and put the next attempt to reconnect
+    /// off. Also for one that never connected: that is a failure too, and the
+    /// wait grows with each (`Link.drop`).
     pub fn scheduleReconnect(self: *Session) void {
         self.devices.primary.drop();
         if (!self.host_run.isRunning() and self.engine.progress.isRunning()) self.engine.progress.markFailed();
@@ -206,7 +214,7 @@ pub const Session = struct {
 
     /// Hello's model name wins over the local-engine fallback — the
     /// probe knows what file it is actually going to spawn. The slice
-    /// points into the connection, which lives as long as the session.
+    /// points into the connection, so this has to follow every Hello taken.
     pub fn adoptHelloModelName(self: *Session) void {
         const hello = self.devices.primary.hello();
         const name = proto.Hello.nameSlice(&hello.model_name);

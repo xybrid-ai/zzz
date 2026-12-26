@@ -22,7 +22,7 @@ const report_burst_frames: usize = 64;
 /// may touch it.
 pub const HostRun = struct {
     /// The executable, or "" when none was found. Borrowed from the command
-    /// line or the process arena.
+    /// line, the environment or the process arena.
     engine_bin: []const u8,
     /// The model file it is given, or "" until one is chosen. Borrowed from
     /// the command line, or from the session's `selection`, which must then

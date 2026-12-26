@@ -210,24 +210,6 @@ pub fn close(fd: fd_t) void {
     _ = std.c.close(fd);
 }
 
-/// Remove a filesystem path. Used to clear a stale Unix-domain socket
-/// node before re-binding (the listener path must not already exist).
-/// `std.fs.deleteFileAbsolute` was removed in 0.16; this is the raw
-/// `unlink(2)` equivalent. Errors are intentionally swallowed by the
-/// single caller (a missing path is the common, fine case).
-pub fn unlink(path: []const u8) void {
-    var buf: [std.fs.max_path_bytes]u8 = undefined;
-    if (path.len >= buf.len) return;
-    @memcpy(buf[0..path.len], path);
-    buf[path.len] = 0;
-    const z: [*:0]const u8 = @ptrCast(&buf);
-    if (is_linux) {
-        _ = linux.unlink(z);
-        return;
-    }
-    _ = std.c.unlink(z);
-}
-
 /// Set `O_NONBLOCK` on `fd` via `fcntl`. Used by the engine-stdout pipe
 /// in zzzprobe and the Darwin `accept` path above.
 pub fn setNonBlocking(fd: fd_t) Error!void {

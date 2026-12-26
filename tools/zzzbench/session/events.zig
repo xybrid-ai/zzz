@@ -2,8 +2,11 @@
 //! fold what arrives into the session; redraw on event edges.
 //!
 //! It is one thread, and nothing it calls between two polls may wait long. The
-//! exceptions are what the operator asked for and watches: a picker, a model
-//! on its way to a device, a login.
+//! exceptions are what the operator asked for and watches — a picker, a model
+//! on its way to a device, a login — and a lost probe being connected again:
+//! one that accepts and says nothing holds the loop for the time
+//! `wire.connectAndReadHello` gives its Hello, about a second, or
+//! `ssh_transport.hello_timeout_ns` over SSH.
 
 const builtin = @import("builtin");
 const std = @import("std");
