@@ -20,7 +20,7 @@ const target_frames: usize = 10;
 const telemetry_deadline_ns: i128 = @as(i128, std.time.ns_per_s) * 2;
 
 /// Returns 0 if every probe passed both Hello and telemetry, 1
-/// otherwise. The caller handles `std.process.exit`.
+/// otherwise.
 pub fn run(primary_endpoint: []const u8, peers: []const Peer) !u8 {
     try tty.diagLine("zzzbench probe-test\n===================\n\n", .{});
 

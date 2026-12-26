@@ -60,8 +60,8 @@ The program must exit successfully and write one JSON object to stdout, for exam
 These are illustrative values, not a performance claim. Send diagnostics to stderr.
 Both metric mappings are required in the manifest. They name top-level keys, not
 JSON paths. The output may omit a metric; at least one mapped metric must be present.
-Present values must be finite positive numbers or numeric strings; zero, negative,
-null, and malformed values are rejected.
+Present values must be positive decimal numbers, or strings holding one, within the
+range of a 32-bit float. Zero, negative, null, and malformed values are rejected.
 
 After configuring your adapter and supplying the required binaries, a host
 comparison looks like this (start the probe in a separate terminal):
