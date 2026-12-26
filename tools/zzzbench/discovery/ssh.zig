@@ -46,7 +46,7 @@ pub fn configuredHosts(
     const text = (config_file.read(gpa, io, home, config_home) catch |err| switch (err) {
         error.OutOfMemory, error.Canceled => |e| return e,
         else => |e| {
-            std.debug.print("zzzbench: config.toml unreadable ({s}); no SSH hosts\n", .{@errorName(e)});
+            std.debug.print("zzzbench: config.toml unreadable ({s}); no SSH hosts\n", .{config_file.describe(e)});
             return &.{};
         },
     }) orelse return &.{};
@@ -54,7 +54,7 @@ pub fn configuredHosts(
     const parsed = parseHosts(arena, text) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => |e| {
-            std.debug.print("zzzbench: config.toml: ssh_hosts is not a list of strings ({s})\n", .{@errorName(e)});
+            std.debug.print("zzzbench: config.toml: ssh_hosts ignored: {s}\n", .{config_file.describe(e)});
             return &.{};
         },
     };

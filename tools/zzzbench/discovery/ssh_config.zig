@@ -149,7 +149,7 @@ fn excludePatterns(
     return config_file.stringArray(arena, text, "ssh_config_exclude") catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => |e| {
-            std.debug.print("zzzbench: config.toml: ssh_config_exclude is not a list of strings ({s})\n", .{@errorName(e)});
+            std.debug.print("zzzbench: config.toml: ssh_config_exclude ignored: {s}\n", .{config_file.describe(e)});
             return &.{};
         },
     };

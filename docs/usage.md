@@ -91,8 +91,8 @@ does. The engine and probe come from the runtime bundle or the
 Hosts in `~/.ssh/config` are listed under one row at the bottom of the picker.
 Open it with **Space** or **→**; each host is contacted only then. zzzbench asks
 eight hosts at a time, and the others show `queued` until their turn. Hosts you
-use often can be named in `config.toml` instead, and are checked as soon as the
-picker opens:
+use often can be named in `config.toml` instead, up to 256 of them, and are
+checked as soon as the picker opens:
 
 ```toml
 ssh_hosts = ["bench@board.example"]
