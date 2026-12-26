@@ -283,20 +283,22 @@ const Collecting = struct {
     stderr_limit: usize = default_output_limit,
     overflow: Overflow = .fail,
     answer_bytes: ?usize = null,
+    /// How long a gone child's pipes are read for what it left in them, which
+    /// is a pipe's worth. Only a process it started that goes on writing gets
+    /// there.
+    drain_ms: u32 = std.time.ms_per_s,
 };
 
 /// The longest wait for output: a quiet child's exit and the interrupt flag
 /// are seen this soon.
 const longest_wait_ns: i128 = 100 * std.time.ns_per_ms;
 
-/// How long a gone child's pipes are read for what it left in them, which is
-/// a pipe's worth. Only a process it started that goes on writing gets there.
-const longest_drain_ns: i128 = std.time.ns_per_s;
-
 /// The child decides when this is over, not its pipes. One that closes them
 /// and runs on is waited for, within the limits. One that exits while a
 /// process it started still holds them is done: what it wrote is in the pipes
-/// by then and is read, and what that process may yet write is not its output.
+/// by then and is read, and that process is not waited for. What it writes
+/// meanwhile cannot be told from the child's own output, and counts towards
+/// the same limits: cut off at them, the child's own could be missing its end.
 fn collectWith(gpa: std.mem.Allocator, io: std.Io, child: *std.process.Child, options: Collecting) !Output {
     var streams: std.Io.File.MultiReader.Buffer(2) = undefined;
     var reader: std.Io.File.MultiReader = undefined;
@@ -312,14 +314,17 @@ fn collectWith(gpa: std.mem.Allocator, io: std.Io, child: *std.process.Child, op
         // Before the limits, so an exit that lands on one still counts.
         if (exit == null) {
             exit = try poll(child);
-            if (exit != null) drained_ns = now() + longest_drain_ns;
+            if (exit != null) drained_ns = now() + nanoseconds(options.drain_ms);
         }
         if (exit != null and (!reading or now() >= drained_ns)) break;
         var wait_ns: i128 = 0;
+        // Judged once the pipes have been read and any look due has been
+        // taken: this thread may have been late, not the child.
+        var stalled = false;
         if (exit == null) {
             try options.limits.check();
             const now_ns = now();
-            if (now_ns >= stalled_ns) return error.Stalled;
+            stalled = now_ns >= stalled_ns;
             const next_ns = @min(options.limits.deadline_ns, stalled_ns, look_ns);
             wait_ns = std.math.clamp(next_ns - now_ns, 0, longest_wait_ns);
         }
@@ -340,6 +345,7 @@ fn collectWith(gpa: std.mem.Allocator, io: std.Io, child: *std.process.Child, op
             try reader.checkAnyError();
             if (options.idle_ms) |ms| if (kept(&reader) > before) {
                 stalled_ns = now() + nanoseconds(ms);
+                stalled = false;
             };
             try limitOutput(reader.reader(0), options.stdout_limit, options.overflow);
             try limitOutput(reader.reader(1), options.stderr_limit, options.overflow);
@@ -353,9 +359,11 @@ fn collectWith(gpa: std.mem.Allocator, io: std.Io, child: *std.process.Child, op
             const left_ms = std.math.clamp(@divTrunc(left_ns, std.time.ns_per_ms), 1, std.math.maxInt(u32));
             if (try watch.advanced(watch.context, @intCast(left_ms))) {
                 if (options.idle_ms) |ms| stalled_ns = now() + nanoseconds(ms);
+                stalled = false;
             }
             look_ns = now() + nanoseconds(watch.interval_ms);
         }
+        if (stalled) return error.Stalled;
     }
     // A stream someone else still holds has a read outstanding into the buffer
     // handed over here.
@@ -494,13 +502,49 @@ test "a process the child leaves behind with its pipes does not hold up its resu
     try std.testing.expectEqual(@as(u8, 3), quiet.term.exited);
     try std.testing.expectEqualStrings("out\n", quiet.stdout);
     try std.testing.expectEqualStrings("err\n", quiet.stderr);
-    // Nor does one that never stops writing to them.
+    // Nor does one that goes on writing to them.
     const noisy = try run(gpa, io, &.{ "tool", "noisy" }, .{ .timeout_ms = 4000, .overflow = .drop_oldest, .environ_map = &tool.environ });
     defer noisy.deinit(gpa);
     try std.testing.expect(now() - started < 3 * std.time.ns_per_s);
     try std.testing.expectEqual(@as(u8, 3), noisy.term.exited);
     try std.testing.expectEqualStrings("err\n", noisy.stderr);
     try tool.expectNothingLeft();
+}
+
+/// `std.testing.io`, except that a wait for output lasts until some comes: a
+/// stream somebody still writes to never looks drained.
+fn patientIo() std.Io {
+    const Patient = struct {
+        var vtable: std.Io.VTable = undefined;
+
+        fn wait(userdata: ?*anyopaque, batch: *std.Io.Batch, _: std.Io.Timeout) std.Io.Batch.AwaitConcurrentError!void {
+            return std.testing.io.vtable.batchAwaitConcurrent(userdata, batch, .{ .duration = .{ .raw = .fromSeconds(5), .clock = .awake } });
+        }
+    };
+    Patient.vtable = std.testing.io.vtable.*;
+    Patient.vtable.batchAwaitConcurrent = Patient.wait;
+    return .{ .userdata = std.testing.io.userdata, .vtable = &Patient.vtable };
+}
+
+test "a gone child's pipes are read for so long and no longer, whoever goes on writing to them" {
+    const gpa = std.testing.allocator;
+    // What it leaves behind has some 10 MB to say, and then says it is done.
+    var tool: StandIn = try .init("tool",
+        \\{ i=0; while [ $i -lt 2000000 ]; do echo noise; i=$((i+1)); done; echo >"$STAND_IN/done"; } &
+        \\echo $! >"$STAND_IN/left"; exit 3
+    );
+    defer tool.deinit();
+    var buf: [16]u8 = undefined;
+    defer {
+        const left = std.mem.trim(u8, tool.read("left", &buf) catch "", "\n");
+        if (std.fmt.parseInt(std.posix.pid_t, left, 10)) |pid| std.posix.kill(pid, .KILL) catch {} else |_| {}
+    }
+    var child = try spawn(std.testing.io, .{ .argv = &.{"tool"}, .environ_map = &tool.environ, .stdin = .ignore, .stdout = .pipe, .stderr = .pipe });
+    defer cleanup(&child, std.testing.io);
+    const result = try collectWith(gpa, patientIo(), &child, .{ .limits = .{}, .stdout_limit = 1024, .overflow = .drop_oldest, .drain_ms = 20 });
+    defer result.deinit(gpa);
+    try std.testing.expectEqual(@as(u8, 3), result.term.exited);
+    try std.testing.expectEqualStrings("", try tool.read("done", &buf));
 }
 
 /// 1 MiB, past any pipe, to the streams named in `$1`, then a last line.
@@ -560,25 +604,105 @@ test "output is taken up to its limit, and one byte past it ends the run" {
     try std.testing.expectError(error.StreamTooLong, run(gpa, io, &.{ "tool", "30" }, .{ .stdout_limit = 4, .stderr_limit = 3, .environ_map = &tool.environ }));
     try std.testing.expectError(error.StreamTooLong, run(gpa, io, &.{ "tool", "30" }, .{ .stdout_limit = 5, .stderr_limit = 2, .environ_map = &tool.environ }));
     try std.testing.expect(now() - started < 2 * std.time.ns_per_s);
+    // Nor is the output of a child that is gone by the time it is read cut
+    // short to fit.
+    var gone = try spawn(io, .{ .argv = &.{ "tool", "0" }, .environ_map = &tool.environ, .stdin = .ignore, .stdout = .pipe, .stderr = .pipe });
+    defer cleanup(&gone, io);
+    try std.Io.sleep(io, .fromMilliseconds(50), .awake);
+    try std.testing.expectError(error.StreamTooLong, collect(gpa, io, &gone, 4, .within(5 * std.time.ns_per_s)));
+    cleanup(&gone, io);
     try tool.expectNothingLeft();
 }
 
+/// `cat`, and a `Watch` that has it print: each look gives it another line to
+/// repeat, and one more ends its input. A look finds no news itself.
+const Prompted = struct {
+    cat: std.process.Child,
+    lines: usize,
+    /// Each look lasts until its line is there and the time left is over.
+    overstays: bool = false,
+
+    /// `cat` has repeated one line when this returns: it is running.
+    fn init(script: []const u8, lines: usize) !Prompted {
+        const io = std.testing.io;
+        var self: Prompted = .{ .lines = lines, .cat = try spawn(io, .{
+            .argv = &.{ "/bin/sh", "-c", script },
+            .stdin = .pipe,
+            .stdout = .pipe,
+            .stderr = .pipe,
+        }) };
+        errdefer cleanup(&self.cat, io);
+        try self.cat.stdin.?.writeStreamingAll(io, "line\n");
+        try self.awaitOutput();
+        return self;
+    }
+
+    /// Wait until there is output to read, and leave it there.
+    fn awaitOutput(self: *Prompted) !void {
+        var fds = [_]std.posix.pollfd{
+            .{ .fd = self.cat.stdout.?.handle, .events = std.posix.POLL.IN, .revents = 0 },
+            .{ .fd = self.cat.stderr.?.handle, .events = std.posix.POLL.IN, .revents = 0 },
+        };
+        if (try std.posix.poll(&fds, 5000) == 0) return error.Timeout;
+    }
+
+    fn deinit(self: *Prompted) void {
+        cleanup(&self.cat, std.testing.io);
+    }
+
+    fn collectIdle(self: *Prompted, idle_ms: u32, limits: Limits) !Output {
+        return collectWith(std.testing.allocator, std.testing.io, &self.cat, .{
+            .limits = limits,
+            .idle_ms = idle_ms,
+            .watch = .{ .context = self, .interval_ms = 20, .advanced = advanced },
+            .stdout_limit = 1024,
+        });
+    }
+
+    fn advanced(context: *anyopaque, left_ms: u32) error{ OutOfMemory, Canceled }!bool {
+        const self: *Prompted = @ptrCast(@alignCast(context));
+        const io = std.testing.io;
+        const stdin = self.cat.stdin orelse return false;
+        if (self.lines == 0) {
+            stdin.close(io);
+            self.cat.stdin = null;
+            return false;
+        }
+        self.lines -= 1;
+        stdin.writeStreamingAll(io, "line\n") catch return error.Canceled;
+        if (self.overstays) {
+            self.awaitOutput() catch return error.Canceled;
+            try std.Io.sleep(io, .fromMilliseconds(left_ms + 5), .awake);
+        }
+        return false;
+    }
+};
+
 test "output on either stream restarts the idle limit, but not the deadline" {
     const gpa = std.testing.allocator;
-    const io = std.testing.io;
-    var tool: StandIn = try .init("tool",
-        \\i=0
-        \\while [ $i -lt "$1" ]; do sleep 0.04; echo o; sleep 0.04; echo e >&2; i=$((i+1)); done
-    );
-    defer tool.deinit();
-    const started = now();
-    const slow = try run(gpa, io, &.{ "tool", "6" }, .{ .timeout_ms = null, .idle_ms = 200, .environ_map = &tool.environ });
-    defer slow.deinit(gpa);
-    try std.testing.expect(slow.succeeded());
-    try std.testing.expectEqualStrings("o\n" ** 6, slow.stdout);
-    try std.testing.expect(now() - started > 2 * 200 * std.time.ns_per_ms);
-    try std.testing.expectError(error.Timeout, run(gpa, io, &.{ "tool", "100" }, .{ .timeout_ms = 100, .idle_ms = 200, .environ_map = &tool.environ }));
-    try tool.expectNothingLeft();
+    for ([_][]const u8{ "exec cat", "exec cat >&2" }) |script| {
+        var prompted: Prompted = try .init(script, 10);
+        defer prompted.deinit();
+        const started = now();
+        const slow = try prompted.collectIdle(200, .{});
+        defer slow.deinit(gpa);
+        try std.testing.expect(now() - started > 200 * std.time.ns_per_ms);
+        try std.testing.expect(slow.succeeded());
+        try std.testing.expectEqual(11 * "line\n".len, slow.stdout.len + slow.stderr.len);
+    }
+    var endless: Prompted = try .init("exec cat", std.math.maxInt(usize));
+    defer endless.deinit();
+    try std.testing.expectError(error.Timeout, endless.collectIdle(200, .within(100 * std.time.ns_per_ms)));
+}
+
+test "output that came during a look is read before the child is called stalled" {
+    var prompted: Prompted = try .init("exec cat", 1);
+    defer prompted.deinit();
+    prompted.overstays = true;
+    const result = try prompted.collectIdle(200, .{});
+    defer result.deinit(std.testing.allocator);
+    try std.testing.expect(result.succeeded());
+    try std.testing.expectEqualStrings("line\nline\n", result.stdout);
 }
 
 /// A `Watch` that finds news for its first `news` looks.
@@ -590,7 +714,7 @@ const TestWatch = struct {
     interrupts_at: usize = std.math.maxInt(usize),
 
     fn watch(self: *TestWatch) Watch {
-        return .{ .context = self, .interval_ms = 20, .advanced = advanced };
+        return .{ .context = self, .interval_ms = 10, .advanced = advanced };
     }
 
     fn advanced(context: *anyopaque, left_ms: u32) error{ OutOfMemory, Canceled }!bool {
@@ -602,35 +726,45 @@ const TestWatch = struct {
     }
 };
 
-test "a silent child lasts as long as its watch finds news, and is interrupted at once" {
+test "a silent child lasts as long as its watch finds news" {
     const gpa = std.testing.allocator;
-    const io = std.testing.io;
-    // Streams closed or open, it says nothing.
-    var tool: StandIn = try .init("tool", "[ $1 != closed ] || exec 1>&- 2>&-; exec sleep \"${2:-30}\"");
+    var tool: StandIn = try .init("tool", "exec sleep 0.25");
     defer tool.deinit();
-    // News throughout takes it past several idle limits, to its exit.
     var busy: TestWatch = .{ .news = std.math.maxInt(usize) };
-    const begun = now();
-    const done = try run(gpa, io, &.{ "tool", "open", "0.4" }, .{ .timeout_ms = null, .idle_ms = 150, .watch = busy.watch(), .environ_map = &tool.environ });
+    const started = now();
+    const done = try run(gpa, std.testing.io, &.{"tool"}, .{ .timeout_ms = null, .idle_ms = 100, .watch = busy.watch(), .environ_map = &tool.environ });
     defer done.deinit(gpa);
     try std.testing.expect(done.succeeded());
-    try std.testing.expect(now() - begun >= 2 * 150 * std.time.ns_per_ms);
+    // Past two idle limits, to its exit.
+    try std.testing.expect(now() - started >= 2 * 100 * std.time.ns_per_ms);
+    try tool.expectNothingLeft();
+}
+
+test "a silent child is stalled once its watch finds no more news, its streams open or closed" {
+    var tool: StandIn = try .init("tool", "[ $1 != closed ] || exec 1>&- 2>&-; exec sleep 30");
+    defer tool.deinit();
     for ([_][]const u8{ "open", "closed" }) |streams| {
         var watched: TestWatch = .{ .news = 5 };
         const started = now();
-        try std.testing.expectError(error.Stalled, run(gpa, io, &.{ "tool", streams }, .{
+        try std.testing.expectError(error.Stalled, run(std.testing.allocator, std.testing.io, &.{ "tool", streams }, .{
             .timeout_ms = null,
             .idle_ms = 100,
             .watch = watched.watch(),
             .environ_map = &tool.environ,
         }));
-        // Five looks 20 ms apart, then 100 ms in which the rest found nothing.
-        try std.testing.expect(now() - started >= 200 * std.time.ns_per_ms);
+        // Five looks 10 ms apart, then 100 ms in which the rest found nothing.
+        try std.testing.expect(now() - started >= 150 * std.time.ns_per_ms);
         try std.testing.expect(watched.looks > 5);
         try std.testing.expect(watched.least_left_ms >= 1 and watched.least_left_ms < 100);
     }
+    try tool.expectNothingLeft();
+}
+
+test "a silent child is ended by an interrupt at once" {
+    var tool: StandIn = try .init("tool", "exec sleep 30");
+    defer tool.deinit();
     var interrupting: TestWatch = .{ .news = 0, .interrupts_at = 3 };
-    try std.testing.expectError(error.Interrupted, run(gpa, io, &.{ "tool", "open" }, .{
+    try std.testing.expectError(error.Interrupted, run(std.testing.allocator, std.testing.io, &.{"tool"}, .{
         .interrupted = &interrupting.interrupted,
         .watch = interrupting.watch(),
         .environ_map = &tool.environ,
@@ -640,19 +774,19 @@ test "a silent child lasts as long as its watch finds news, and is interrupted a
 }
 
 fn captureFlood(gpa: std.mem.Allocator, tool: *StandIn) !void {
-    const result = try run(gpa, std.testing.io, &.{"tool"}, .{ .environ_map = &tool.environ });
+    const result = try run(gpa, std.testing.io, &.{"tool"}, .{ .timeout_ms = 2000, .stdout_limit = 200_000, .environ_map = &tool.environ });
     defer result.deinit(gpa);
-    try std.testing.expectEqual(@as(usize, 64 * 1024), result.stdout.len);
+    try std.testing.expectEqual(@as(usize, 200_000), result.stdout.len);
     try std.testing.expectEqual(@as(usize, 1024), result.stderr.len);
 }
 
 test "running out of memory for output is not the child running out of time" {
     const failing_allocator = @import("failing_allocator.zig");
-    var tool: StandIn = try .init("tool", "printf '%01024d' 0 >&2; printf '%065536d' 0");
+    // More than a pipe holds: unread, the child is still writing when its
+    // time is up.
+    var tool: StandIn = try .init("tool", "printf '%01024d' 0 >&2; printf '%0200000d' 0");
     defer tool.deinit();
-    const started = now();
     try failing_allocator.checkEach(captureFlood, .{&tool});
-    try std.testing.expect(now() - started < 5 * std.time.ns_per_s);
     try tool.expectNothingLeft();
 }
 
