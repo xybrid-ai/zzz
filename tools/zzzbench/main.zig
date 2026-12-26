@@ -271,18 +271,14 @@ fn bench(init: std.process.Init) !cli.ExitStatus {
     var model_target_buf: [model_sync.max_targets]model_sync.Target = @splat(.{ .kind = .unsupported });
     var model_target_count: usize = @min(opts.peer_count + 1, model_target_buf.len);
     if (opts.auto) {
-        const home = init.environ_map.get("HOME");
-        const config_home = init.environ_map.get("XDG_CONFIG_HOME");
-        const ssh_hosts = try ssh_discovery.configuredHosts(allocator, init.arena.allocator(), init.io, home, config_home);
-        const discovered = discovery_setup.run(
+        const discovered = discoverDevices(
             allocator,
             init.arena.allocator(),
             init.io,
             workspace_path,
+            init.environ_map,
             opts,
             &peer_buf,
-            ssh_hosts,
-            try ssh_config.hosts(allocator, init.arena.allocator(), init.io, home, config_home, ssh_hosts),
         ) catch |err| {
             reportDiscoveryError(err, opts);
             return discoveryStatus(err);
@@ -393,6 +389,22 @@ fn bench(init: std.process.Init) !cli.ExitStatus {
         else => return err,
     };
     return .success;
+}
+
+/// Finds the devices this session opens, configured SSH hosts among them, and
+/// sets them up. `arena` owns the strings it adds to the result and `peer_buf`.
+fn discoverDevices(
+    gpa: std.mem.Allocator,
+    arena: std.mem.Allocator,
+    io: std.Io,
+    workspace_path: []const u8,
+    environ: *const std.process.Environ.Map,
+    opts: cli.Options,
+    peer_buf: []Peer,
+) !discovery_setup.Result {
+    const ssh_hosts = try ssh_discovery.configuredHosts(gpa, arena, io, environ.get("HOME"), environ.get("XDG_CONFIG_HOME"));
+    const config_hosts = try ssh_config.hosts(gpa, arena, io, environ.get("HOME"), environ.get("XDG_CONFIG_HOME"), ssh_hosts);
+    return discovery_setup.run(gpa, arena, io, workspace_path, opts, peer_buf, ssh_hosts, config_hosts);
 }
 
 /// A picker closed without a choice is an answer; every other way device
