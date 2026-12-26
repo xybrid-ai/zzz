@@ -53,9 +53,13 @@ local dashboard has a direct engine runner; these are distinct execution paths.
 
 | Location | Responsibility |
 |---|---|
-| `tools/zzzbench/main.zig`, `cli.zig` | Application setup, command parsing, event loop |
-| `tools/zzzbench/list_command.zig` | The `devices`, `models` and `engines` listings |
+| `tools/zzzbench/main.zig`, `cli.zig` | Process setup, command parsing, one switch over the command |
+| `tools/zzzbench/dashboard_command.zig`, `list_command.zig` | Launching the dashboard; the `devices`, `models` and `engines` listings |
 | `tools/zzzbench/open_devices.zig`, `host_engine.zig` | The devices and the host engine a command line names or finds |
+| `tools/zzzbench/session/session.zig` | A running dashboard: its state, reconnecting, what a frame is drawn from |
+| `tools/zzzbench/session/connection.zig`, `device_set.zig`, `host_run.zig` | The parts of that state: a probe connection, the devices, the host engine's run |
+| `tools/zzzbench/session/models.zig`, `devices.zig`, `runs.zig` | Choosing a model, changing the devices, starting and completing a run |
+| `tools/zzzbench/session/events.zig` | The event loop: poll, fold in what arrived, handle keys, redraw |
 | `tools/zzzbench/compare_command.zig` | `zzzbench compare` and `--vs`: one comparison, run and printed |
 | `tools/zzzbench/comparison/plan.zig`, `run.zig`, `aggregate.zig` | Policy and ordering, repetitions and their events, rates and ratios |
 | `tools/zzzbench/comparison/result.zig` | The measured result, the only one every output reads |
@@ -82,6 +86,26 @@ renderer, imported as `tuiz`. Its URL and content hash are pinned in `build.zig.
 Engine and probe implementations remain outside this package and are never linked
 into the application. See [BINARY_CONTRACT.md](../BINARY_CONTRACT.md) for the zzz
 executable interface; other adapters use their own commands and output formats.
+
+## The Dashboard Session
+
+A running dashboard is one `Session`, used by one thread. It holds three parts
+that each own a resource and close it: the device set (every probe connection, and
+the memory of a set chosen with `c`), the host run (the engine process and its
+pipes), and the model selection (the chosen model and its path on each device).
+The rest of its fields are the primary device's figures and the display options.
+
+`models.zig`, `devices.zig`, `runs.zig`, and `events.zig` are functions over the
+session, and each uses only the ones named before it. The event loop waits for the
+probes, the keyboard, and the host engine in one `poll`, hands what arrives to the
+others, and redraws when something changed; every frame goes through
+`Session.render`. The primary and the other devices read their sockets and time
+their reconnects through the same `Link`; what a frame means to each is its own.
+
+The session must stay where it is once it has connected, because the model name on
+screen can point into the last Hello it received. Changing devices therefore
+rebuilds it in place: the new devices are prepared first, then the old connections
+are closed, and the model selection is carried over.
 
 ## Current Boundaries
 

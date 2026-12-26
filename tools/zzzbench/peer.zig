@@ -9,8 +9,8 @@
 const std = @import("std");
 const proto = @import("proto");
 const net = @import("net_compat");
-const time_compat = @import("time_compat");
 
+const connection = @import("session/connection.zig");
 const engine = @import("engine.zig");
 const wire = @import("wire.zig");
 const Series = @import("series.zig").Series;
@@ -32,23 +32,12 @@ pub const Peer = struct {
     sock_opt: ?std.posix.fd_t = null,
     hello_buf: [@sizeOf(proto.Hello)]u8 align(@alignOf(proto.Hello)) = undefined,
     have_hello: bool = false,
-    /// Sized for the largest frame the probe can interleave on the
-    /// wire. Magic-dispatch picks the size once the first 4 bytes land
-    /// — and for TokenText, once its header has.
-    read_buf: [proto.max_frame_bytes]u8 align(@alignOf(proto.TelemetryFrame)) = undefined,
-    read_pos: usize = 0,
-    /// When anything last arrived on the connection: the measure of a
-    /// session gone quiet (`wire.silentTooLong`).
-    last_heard_ns: i128 = 0,
+    /// What was read of `sock_opt`, and when to try a lost one again.
+    link: connection.Link = .{},
     current: proto.TelemetryFrame = std.mem.zeroes(proto.TelemetryFrame),
     have_frame: bool = false,
     hardware_info: proto.HardwareInfo = .{},
     have_hardware_info: bool = false,
-    /// Per-connection retry state. The primary probe keeps its own
-    /// pair in the event loop; peers carry theirs inline so the loop
-    /// services them uniformly.
-    next_retry_at_ns: i128 = 0,
-    backoff_ms: i64 = wire.reconnect_min_ms,
     prime_series: Series = .{ .floor = prime_floor },
     /// Engine tok/s history, populated when the probe was started with
     /// `--engine` + `--model` and is forwarding EngineReport frames.
@@ -122,9 +111,7 @@ pub const Peer = struct {
     }
 
     pub fn scheduleReconnect(self: *Peer) void {
-        if (self.sock_opt) |s| net.close(s);
-        self.sock_opt = null;
-        self.read_pos = 0;
+        self.link.drop(&self.sock_opt);
         self.hardware_info = .{};
         self.have_hardware_info = false;
         // Engine reports from the previous connection are stale on
@@ -133,28 +120,20 @@ pub const Peer = struct {
         // data" instead of the last value from a dead session.
         self.resetRun();
         self.engine_progress.connectionLost();
-        self.next_retry_at_ns = time_compat.nanoTimestamp() +
-            @as(i128, self.backoff_ms) * std.time.ns_per_ms;
-        self.backoff_ms = @min(self.backoff_ms * 2, wire.reconnect_max_ms);
     }
 
+    /// Connect, unless the last failure was too short a while ago.
     pub fn tryReconnect(self: *Peer) void {
-        const now = time_compat.nanoTimestamp();
-        if (now < self.next_retry_at_ns) return;
-        if (wire.connectAndReadHello(self.endpoint, &self.hello_buf)) |fd| {
-            wire.requestHardwareInfo(fd) catch {};
-            self.sock_opt = fd;
-            // After the connect, which over SSH can take seconds.
-            self.last_heard_ns = time_compat.nanoTimestamp();
-            self.have_hello = true;
-            self.backoff_ms = wire.reconnect_min_ms;
-            self.read_pos = 0;
-            self.hardware_info = .{};
-            self.have_hardware_info = false;
-        } else |_| {
-            self.next_retry_at_ns = now + @as(i128, self.backoff_ms) * std.time.ns_per_ms;
-            self.backoff_ms = @min(self.backoff_ms * 2, wire.reconnect_max_ms);
-        }
+        self.sock_opt = self.link.reopen(self.endpoint, &self.hello_buf) orelse return;
+        self.have_hello = true;
+        self.hardware_info = .{};
+        self.have_hardware_info = false;
+    }
+
+    /// Service the socket, which must be open, after `poll` returned
+    /// `revents` for it. Returns true when a redraw is warranted.
+    pub fn pump(self: *Peer, revents: i16) bool {
+        return self.link.pump(self.sock_opt.?, revents, self);
     }
 
     pub fn deinit(self: *Peer) void {

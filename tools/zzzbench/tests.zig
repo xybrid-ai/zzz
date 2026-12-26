@@ -20,6 +20,14 @@ test {
     _ = @import("config_file.zig");
     _ = @import("main.zig");
     _ = @import("open_devices.zig");
+    _ = @import("session/connection.zig");
+    _ = @import("session/device_set.zig");
+    _ = @import("session/devices.zig");
+    _ = @import("session/events.zig");
+    _ = @import("session/host_run.zig");
+    _ = @import("session/models.zig");
+    _ = @import("session/runs.zig");
+    _ = @import("session/session.zig");
     _ = @import("device_comparison.zig");
     _ = @import("cli.zig");
     _ = @import("engine.zig");

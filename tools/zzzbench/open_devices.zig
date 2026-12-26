@@ -2,7 +2,8 @@
 //! with discovery those it finds and the operator selects.
 //!
 //! This is setup only, before there is a session: nothing here keeps a
-//! connection open.
+//! connection open. Changing the devices of a running session is
+//! `session/devices.zig`.
 
 const std = @import("std");
 
@@ -114,7 +115,7 @@ fn typedSsh(
 /// The model target of a typed endpoint once `discovery_setup.resolveSshEndpoint` has run;
 /// `staged_host` is set when it was typed as `ssh:HOST` and staged. That
 /// one is named `ssh:HOST`, as discovery names a host, so it is staged
-/// again if it drops off (`Session.needsPreparing`). An `ssh:HOST:DIR`
+/// again if it drops off (`DeviceSet.needsPreparing`). An `ssh:HOST:DIR`
 /// names its own directory and has no id: it is only ever reconnected.
 /// Both take models, which go to the host in the endpoint.
 fn typedSshTarget(
