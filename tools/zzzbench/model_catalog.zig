@@ -184,6 +184,17 @@ fn readConfiguredDirs(
     return parseModelDirs(arena, text, options.home);
 }
 
+/// What an error from `scan` says, for a diagnostic. One in config.toml is
+/// named with the file and the key. The text is static, or `buf`'s.
+pub fn describeError(buf: []u8, err: anyerror) []const u8 {
+    const problem = config_file.describe(err);
+    return switch (err) {
+        error.ConfigTooLarge => std.fmt.bufPrint(buf, "config.toml is {s}", .{problem}),
+        error.ConfigListTooLong, error.InvalidConfig => std.fmt.bufPrint(buf, "model_dirs in config.toml: {s}", .{problem}),
+        else => problem,
+    } catch problem;
+}
+
 pub fn parseModelDirs(arena: std.mem.Allocator, text: []const u8, home: ?[]const u8) ![][]const u8 {
     const paths = try config_file.stringArray(arena, text, "model_dirs");
     errdefer {
@@ -683,6 +694,33 @@ test "model_dirs that cannot be expanded are freed" {
         "model_dirs = [\"/one\", \"~/two\"]\n",
         null,
     ));
+}
+
+test "a model_dirs or config.toml past its limit is refused by name" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", arena_state.allocator());
+    try tmp.dir.createDirPath(io, "zzzbench");
+    const options: ScanOptions = .{ .workspace_path = root, .home = null, .config_home = root };
+    const entry = "\"/nonexistent-zzzbench\",";
+    var buf: [128]u8 = undefined;
+    inline for (.{
+        .{ "model_dirs = [" ++ entry ** 257 ++ "]\n", error.ConfigListTooLong, "model_dirs in config.toml: more than 256 entries" },
+        .{ "model_dirs = \"/models\"\n", error.InvalidConfig, "model_dirs in config.toml: not a list of plain strings" },
+        .{ "#" ** (1024 * 1024 + 1), error.ConfigTooLarge, "config.toml is larger than 1024 KiB" },
+    }) |case| {
+        const text, const failure, const message = case;
+        try tmp.dir.writeFile(io, .{ .sub_path = "zzzbench/config.toml", .data = text });
+        try std.testing.expectError(failure, scan(gpa, arena_state.allocator(), io, options));
+        try std.testing.expectEqualStrings(message, describeError(&buf, failure));
+    }
+    try tmp.dir.writeFile(io, .{ .sub_path = "zzzbench/config.toml", .data = "model_dirs = [" ++ entry ** 256 ++ "]\n" });
+    try std.testing.expectEqual(@as(usize, 0), (try scan(gpa, arena_state.allocator(), io, options)).len);
+    try std.testing.expectEqualStrings("SystemResources", describeError(&buf, error.SystemResources));
 }
 
 /// The smallest GGUF: version 3, no tensors, no metadata.

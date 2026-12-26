@@ -192,7 +192,8 @@ fn bench(init: std.process.Init) !cli.ExitStatus {
     }
     if (opts.command == .models) {
         listModels(allocator, init.arena.allocator(), init.io, workspace_path, init.environ_map, opts.json) catch |err| {
-            std.debug.print("zzzbench: model discovery failed: {s}\n", .{@errorName(err)});
+            var reason_buf: [128]u8 = undefined;
+            std.debug.print("zzzbench: model discovery failed: {s}\n", .{model_catalog.describeError(&reason_buf, err)});
             return .setup;
         };
         return .success;
@@ -1612,7 +1613,8 @@ const Session = struct {
             .home = self.home,
             .config_home = self.config_home,
         }) catch |err| {
-            self.ui.flashFmt("model scan failed: {s}", .{@errorName(err)});
+            var reason_buf: [128]u8 = undefined;
+            self.ui.flashFmt("model scan failed: {s}", .{model_catalog.describeError(&reason_buf, err)});
             return false;
         };
         if (models.len == 0) {
@@ -1661,8 +1663,10 @@ const Session = struct {
             .home = self.home,
             .config_home = self.config_home,
         }) catch |err| {
-            self.ui.flashFmt("model scan failed: {s}", .{@errorName(err)});
-            try tty.diagLine("zzzbench: model scan failed: {s}\n", .{@errorName(err)});
+            var reason_buf: [128]u8 = undefined;
+            const reason = model_catalog.describeError(&reason_buf, err);
+            self.ui.flashFmt("model scan failed: {s}", .{reason});
+            try tty.diagLine("zzzbench: model scan failed: {s}\n", .{reason});
             return error.ModelScanFailed;
         };
         // A path first, resolved on both sides, so an ordinary relative

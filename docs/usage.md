@@ -91,8 +91,8 @@ does. The engine and probe come from the runtime bundle or the
 Hosts in `~/.ssh/config` are listed under one row at the bottom of the picker.
 Open it with **Space** or **→**; each host is contacted only then. zzzbench asks
 eight hosts at a time, and the others show `queued` until their turn; those you
-launch are asked next. Hosts you use often can be named in `config.toml` instead,
-up to 256 of them, and are checked as soon as the picker opens:
+launch are asked next. Hosts you use often can be named in `config.toml` instead
+and are checked as soon as the picker opens:
 
 ```toml
 ssh_hosts = ["bench@board.example"]
@@ -173,6 +173,10 @@ zzzbench lists GGUF models from the Hugging Face cache
 ```toml
 model_dirs = ["/absolute/path/to/models"]
 ```
+
+Each list in `config.toml` holds up to 256 entries. A longer `ssh_hosts` or
+`ssh_config_exclude` is ignored, and with a longer `model_dirs` no models are
+listed; the message names the list.
 
 ```sh
 zig build zzzbench -Doptimize=ReleaseFast -- models --json   # list what zzzbench found
