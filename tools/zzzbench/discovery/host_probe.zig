@@ -639,7 +639,24 @@ test "a port another program holds is named, with that program" {
     try std.testing.expect(problem == .taken);
 }
 
+fn readSampleLsof(arena: std.mem.Allocator) !void {
+    const holders = try parseLsof(arena, sample_lsof, 7779, 1);
+    try std.testing.expectEqualStrings("zzzprobe", holders.listener.?.command);
+    try std.testing.expectEqualStrings("zzzbench", holders.clients[0].command);
+}
+
+fn describeExample(arena: std.mem.Allocator) !void {
+    const failing_io = @import("../failing_io.zig");
+    const io = failing_io.spawnAfter(&.{"echo 'Mon Jan  1 12:00:00 2024 /opt/example/zzzprobe tcp:7779'"}, error.AccessDenied);
+    const detail = (try describe(std.testing.allocator, arena, io, 1, null)).?;
+    try std.testing.expectEqualStrings("Mon Jan  1 12:00:00 2024", detail.started);
+    try std.testing.expectEqualStrings("/opt/example/zzzprobe tcp:7779", detail.args);
+}
+
 test "a reason that cannot be found for want of memory is not guessed at" {
+    const failing_allocator = @import("../failing_allocator.zig");
+    try failing_allocator.checkEachInArena(readSampleLsof, .{});
+    try failing_allocator.checkEachInArena(describeExample, .{});
     const failing_io = @import("../failing_io.zig");
     const gpa = std.testing.allocator;
     var arena_state = std.heap.ArenaAllocator.init(gpa);
@@ -662,4 +679,23 @@ test "a reason that cannot be found for want of memory is not guessed at" {
     try std.testing.expectError(error.OutOfMemory, lastLogLine(none.allocator(), std.testing.io, log));
     try std.testing.expectEqualStrings("zzzprobe: bind failed", try lastLogLine(arena, std.testing.io, log));
     try std.testing.expectEqualStrings("", try lastLogLine(arena, std.testing.io, "/nonexistent-zzzbench/host-probe.log"));
+}
+
+test "a cancelled start is neither a missing probe nor one without a log" {
+    const failing_io = @import("../failing_io.zig");
+    const gpa = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const endpoint = try std.fmt.allocPrint(arena, "tcp:{d}", .{try freePort()});
+    try std.testing.expectError(error.Canceled, prepare(gpa, arena, failing_io.access(error.Canceled), endpoint));
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(std.testing.io, ".", gpa);
+    defer gpa.free(root);
+    const log = try std.fs.path.join(arena, &.{ root, "logs", "host-probe.log" });
+    try std.testing.expectError(error.Canceled, openLog(failing_io.createFile(error.Canceled), log));
+    // A log that cannot be made is one the probe runs without.
+    try std.testing.expectEqual(@as(?std.Io.File, null), try openLog(failing_io.createFile(error.AccessDenied), log));
 }

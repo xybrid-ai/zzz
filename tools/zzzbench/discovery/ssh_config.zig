@@ -592,7 +592,18 @@ test "a config that cannot be read for want of memory neither hides hosts nor sh
     try failing_allocator.checkEach(listHosts, .{home});
 }
 
+fn resolveExample(arena: std.mem.Allocator) !void {
+    const failing_io = @import("../failing_io.zig");
+    const io = failing_io.spawnAfter(&.{"printf 'user pi\\nhostname 192.0.2.11\\nport 2222\\n'"}, error.AccessDenied);
+    var host: Host = .{ .alias = "example-pi" };
+    try resolve(std.testing.allocator, arena, io, "/usr/bin/ssh", &host);
+    try std.testing.expectEqualStrings("192.0.2.11", host.hostname);
+    try std.testing.expectEqualStrings("pi@192.0.2.11:2222", host.address);
+}
+
 test "resolving an alias that runs out of memory fails; one ssh cannot resolve keeps its name" {
+    const failing_allocator = @import("../failing_allocator.zig");
+    try failing_allocator.checkEachInArena(resolveExample, .{});
     const failing_io = @import("../failing_io.zig");
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
@@ -615,4 +626,8 @@ test "a cancelled read is not a missing config" {
         .home = null,
         .user_config = "/nonexistent-zzzbench/config",
     }));
+    try std.testing.expectError(error.Canceled, globPaths(arena_state.allocator(), failing_io.openDir(error.Canceled), "/nonexistent-zzzbench/*"));
+    // A directory that cannot be opened matches nothing.
+    const none = try globPaths(arena_state.allocator(), failing_io.openDir(error.AccessDenied), "/nonexistent-zzzbench/*");
+    try std.testing.expectEqual(@as(usize, 0), none.len);
 }

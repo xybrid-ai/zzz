@@ -71,6 +71,33 @@ pub fn openFile(comptime failure: std.Io.File.OpenError) std.Io {
     }.fail);
 }
 
+/// Every file creation fails with `failure`; directories can still be made.
+pub fn createFile(comptime failure: std.Io.File.OpenError) std.Io {
+    return replacing("dirCreateFile", struct {
+        fn fail(_: ?*anyopaque, _: std.Io.Dir, _: []const u8, _: std.Io.Dir.CreateFileOptions) std.Io.File.OpenError!std.Io.File {
+            return failure;
+        }
+    }.fail);
+}
+
+/// Every directory open fails with `failure`, whether it exists or not.
+pub fn openDir(comptime failure: std.Io.Dir.OpenError) std.Io {
+    return replacing("dirOpenDir", struct {
+        fn fail(_: ?*anyopaque, _: std.Io.Dir, _: []const u8, _: std.Io.Dir.OpenOptions) std.Io.Dir.OpenError!std.Io.Dir {
+            return failure;
+        }
+    }.fail);
+}
+
+/// Every access check fails with `failure`, whatever the path.
+pub fn access(comptime failure: std.Io.Dir.AccessError) std.Io {
+    return replacing("dirAccess", struct {
+        fn fail(_: ?*anyopaque, _: std.Io.Dir, _: []const u8, _: std.Io.Dir.AccessOptions) std.Io.Dir.AccessError!void {
+            return failure;
+        }
+    }.fail);
+}
+
 /// The table outlives the returned `Io`: there is one per operation and
 /// replacement.
 fn replacing(comptime operation: []const u8, comptime replacement: anytype) std.Io {

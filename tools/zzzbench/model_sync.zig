@@ -753,6 +753,81 @@ test "the cache file is replaced whole, never rewritten in place" {
     try std.testing.expectEqual(@as(usize, 1), count);
 }
 
+test "the first upload recorded on a machine creates the cache directory" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(root);
+    const cache_root = try std.fs.path.join(gpa, &.{ root, "home", ".cache" });
+    defer gpa.free(cache_root);
+    const path = try cachePath(gpa, cache_root);
+    defer gpa.free(path);
+    try writeSample(gpa, path);
+    var buf: [1024]u8 = undefined;
+    try std.testing.expectEqualStrings(sample_cache, try std.Io.Dir.cwd().readFile(io, path, &buf));
+}
+
+/// A model no test reads: only its name and size reach a device.
+const sample_model: catalog.Model = .{
+    .path = "/nonexistent-zzzbench/Demo-1B-Q4_0.gguf",
+    .name = "Demo-1B",
+    .quant = "Q4_0",
+    .architecture = "llama",
+    .parameter_count = 1,
+    .size_bytes = 42,
+    .source = .workspace,
+};
+
+test "running out of memory while asking a device what it has uploads nothing" {
+    const failing_io = @import("failing_io.zig");
+    const gpa = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const digest: [32]u8 = @splat(0xab);
+
+    // An earlier upload the cache records: its size is asked, not its digest.
+    var root_buf: [96]u8 = undefined;
+    const recorded = try std.fmt.allocPrint(arena, "{s}/models/abababababab/Demo-1B-Q4_0.gguf", .{bootstrap_android.remoteWorkspacePath("/workspace", &root_buf)});
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cached_root = try tmp.dir.realPathFileAlloc(std.testing.io, ".", arena);
+    try writeCache(gpa, std.testing.io, try cachePath(arena, cached_root), &.{
+        .{ .serial = "test0001", .sha256 = "ab" ** 32, .remote_path = recorded, .size_bytes = sample_model.size_bytes },
+    });
+
+    ssh_transport.setClient(.{ .path = "/usr/bin/ssh", .failure = null });
+    defer ssh_transport.setClient(.{});
+    const endpoint = try ssh_transport.parse("ssh:example-pi:/srv/zzz");
+    // A file of the right size is there; whether it is the model is asked next.
+    const slot = "printf '" ++ ssh_store.marker ++ "\\n/srv/zzz/models/abababababab/Demo-1B-Q4_0.gguf\\n42\\n/dev/sda1 9 1 8 1%% /srv\\n'";
+
+    inline for (.{ error.OutOfMemory, error.Canceled }) |failure| {
+        // The directory is made, and the question after it fails. An upload
+        // would need another process, which fails otherwise.
+        const made = failing_io.spawnAfter(&.{"exit 0"}, failure);
+        try std.testing.expectError(failure, prepareAndroid(gpa, arena, made, "/workspace", "/nonexistent-zzzbench", "test0001", sample_model, digest, null));
+        try std.testing.expect(std.mem.indexOf(u8, failing_io.lastCommand(), "shell sha256sum") != null);
+        const known = failing_io.spawnAfter(&.{"exit 0"}, failure);
+        try std.testing.expectError(failure, prepareAndroid(gpa, arena, known, "/workspace", cached_root, "test0001", sample_model, digest, null));
+        try std.testing.expect(std.mem.indexOf(u8, failing_io.lastCommand(), "shell stat") != null);
+        const answered = failing_io.spawnAfter(&.{slot}, failure);
+        try std.testing.expectError(failure, prepareSsh(gpa, arena, answered, "/nonexistent-zzzbench", endpoint, sample_model, digest, null));
+    }
+}
+
+test "an upload is stopped when its progress can no longer be read" {
+    const failing_io = @import("failing_io.zig");
+    const ssh_process = @import("ssh_process.zig");
+    const started = ssh_process.now();
+    // Quiet for longer than one progress poll, then a success.
+    const io = failing_io.spawnAfter(&.{"exec sleep 2"}, error.OutOfMemory);
+    try std.testing.expectError(error.OutOfMemory, push(std.testing.allocator, io, "test0001", sample_model, "/data/model.gguf.upload", null));
+    try std.testing.expect(ssh_process.now() - started < 2 * std.time.ns_per_s);
+}
+
 test "an ssh target syncs to its endpoint; without one it is refused before a transfer" {
     const model: catalog.Model = .{
         .path = "/nonexistent/Qwen3-0.6B-Q4_0.gguf",

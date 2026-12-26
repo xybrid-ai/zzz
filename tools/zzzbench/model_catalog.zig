@@ -737,4 +737,5 @@ test "a path that cannot be resolved for want of memory is not an unknown model"
     try failing_allocator.checkEach(selectByPath, .{ tmp.dir, @as([]const Model, &models) });
     const failing_io = @import("failing_io.zig");
     try std.testing.expectError(error.Canceled, select(gpa, failing_io.realPath(error.Canceled), tmp.dir, &models, "Demo-1B-Q4_0.gguf"));
+    try std.testing.expectError(error.Canceled, select(gpa, failing_io.access(error.Canceled), tmp.dir, &models, "elsewhere.gguf"));
 }

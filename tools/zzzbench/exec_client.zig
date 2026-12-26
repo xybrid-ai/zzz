@@ -1263,6 +1263,20 @@ test "exec is gated on the probe advertising it" {
     try testing.expect(!available(&hello));
 }
 
+test "telemetry counters stop at their limit instead of wrapping" {
+    const limit = std.math.maxInt(u32);
+    var seen: Telemetry = .{ .samples = limit - 1, .firmware_samples = limit - 1, .swap_samples = limit - 1 };
+    var frame = proto.sentinelFrame(1);
+    frame.linux_flags = proto.linux_flag_firmware_sampled | proto.linux_flag_swap_sampled;
+    // Up to the limit, and one frame past it.
+    for (0..2) |_| {
+        seen.observe(&frame);
+        try testing.expectEqual(limit, seen.samples);
+        try testing.expectEqual(limit, seen.firmware_samples);
+        try testing.expectEqual(limit, seen.swap_samples);
+    }
+}
+
 test "a probe with no readable sensors reports absent, not zero" {
     var probe = try FakeProbe.init();
     defer probe.deinit();

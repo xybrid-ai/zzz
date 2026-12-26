@@ -395,6 +395,11 @@ test "running out of memory is not a missing adb, nor a phone without a probe" {
         try std.testing.expectError(failure, discover(gpa, arena, io, &peers));
         try std.testing.expectError(failure, probeState(gpa, io, "test0001"));
         try std.testing.expectError(failure, appendCandidates(gpa, arena, io, &entries, &candidates));
+        // Only reading its SoC fails: the probe query after it finds no adb.
+        try std.testing.expectError(failure, appendCandidates(gpa, arena, failing_io.spawnAfter(&.{}, failure), &entries, &candidates));
+        // The phone is listed; forwarding its port fails.
+        const listed = failing_io.spawnAfter(&.{"printf 'List of devices attached\\ntest0001\\tdevice\\n'"}, failure);
+        try std.testing.expectError(failure, discover(gpa, arena, listed, &peers));
     }
     // Without adb the phone is still a phone, about which nothing is known.
     const no_adb = failing_io.spawn(error.FileNotFound);
