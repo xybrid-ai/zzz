@@ -17,7 +17,7 @@ pub const ProbeTransport = struct {
     /// unset: its row already shows the run as started and unfinished.
     busy_notice: ?exec_client.Wait.Notice = null,
     /// Time this comparison has waited for the device so far, the digests
-    /// included: one limit for the whole run.
+    /// included: one limit for the whole comparison.
     busy_waited_ms: u64 = 0,
     /// The live view's `q`, so a stopped comparison stops waiting.
     busy_stop: ?exec_client.Wait.Stop = null,
@@ -50,7 +50,7 @@ pub const ProbeTransport = struct {
     }
 
     /// Headless: one stderr line per wait, so a quiet minute is explained.
-    /// `label` must outlive the run.
+    /// `label` must outlive the comparison.
     pub fn waitingNotice(label: *const []const u8) exec_client.Wait.Notice {
         return .{ .context = @ptrCast(@constCast(label)), .waiting = printWaiting };
     }

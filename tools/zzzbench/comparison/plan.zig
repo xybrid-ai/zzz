@@ -46,9 +46,9 @@ pub const ArmPlan = struct {
     argv: []const []const u8,
     /// `KEY=VALUE` entries, already in the shape the wire carries.
     environment: []const []const u8 = &.{},
-    /// Digest of the executable `argv[0]` selected, when the host can
-    /// read it. Empty for a device-side binary this host cannot hash —
-    /// recorded as empty rather than as the digest of something else.
+    /// Digest of the executable `argv[0]` selected, taken where it runs: by
+    /// this host or by the device. Empty if that could not hash it — recorded
+    /// as empty rather than as the digest of something else.
     binary_sha256: []const u8 = "",
 };
 

@@ -35,7 +35,8 @@ const builtin_zzz = "builtin:zzz.toml";
 /// differ only in what they draw — a second resolution path is a second
 /// set of numbers waiting to disagree.
 ///
-/// Owns the connection; the rest is the arena's it was prepared with.
+/// Owns the connection. The rest belongs to the arena it was prepared with or
+/// borrows from the options, and both must outlive it.
 pub const PreparedComparison = struct {
     connection: exec_client.Connection,
     telemetry_available: bool,
@@ -73,9 +74,10 @@ pub const PreparedComparison = struct {
     }
 };
 
-/// The caller owns what is returned and releases it with `deinit`. `arena`
-/// must outlive it. Anything wrong with the request has been explained on
-/// stderr by the time it is an error; see `compare_command.reportComparisonError`.
+/// The caller owns what is returned and releases it with `deinit`. `arena` and
+/// the strings of `opts` must outlive it. The errors that
+/// `compare_command.reportComparisonError` passes over have been explained on
+/// stderr already; it names every other.
 pub fn prepareComparison(
     gpa: std.mem.Allocator,
     arena: std.mem.Allocator,
@@ -493,12 +495,9 @@ fn comparisonRunId() u64 {
     return ((seconds & 0xFFFF_FFFF) << 20) | (monotonic % (1 << 20));
 }
 
-/// Digest of a file *if this host can read the path*. On Android the
-/// paths name files on the device, which the host cannot hash from here;
-/// those digests come from the push manifest, and reach this once
-/// `compare` is given the device serial rather than a bare endpoint. An
-/// empty digest is recorded as empty rather than as a hash of something
-/// else.
+/// Digest of a file on this computer, empty if it cannot be read: unknown,
+/// not the digest of something else. The files of a phone or a Linux host
+/// are hashed there, by `deviceDigests`.
 ///
 /// Distinct from `model_sync`'s hashing, which interleaves progress
 /// reporting for a multi-gigabyte push; this one is silent and only runs

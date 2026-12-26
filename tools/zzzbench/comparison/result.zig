@@ -1,6 +1,6 @@
 //! What a comparison measured. The terminal table, the live screen,
-//! `result.json` and `SUMMARY.md` all read this and work out no number of
-//! their own, so they cannot disagree about one.
+//! `result.json` and `SUMMARY.md` all read this and work out no rate, ratio or
+//! spread of their own, so they cannot disagree about one.
 
 const std = @import("std");
 const proto = @import("proto");
