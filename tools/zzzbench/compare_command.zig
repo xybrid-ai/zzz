@@ -18,7 +18,6 @@ const receipt_mod = @import("comparison/receipt.zig");
 const result_mod = @import("comparison/result.zig");
 const run = @import("comparison/run.zig");
 const table = @import("comparison/table.zig");
-const Peer = @import("peer.zig").Peer;
 const tty = @import("tty.zig");
 const comparison_screen = @import("ui/comparison_screen.zig");
 
@@ -37,10 +36,10 @@ pub fn runComparison(
     io: std.Io,
     environ: *const std.process.Environ.Map,
     workspace_path: []const u8,
-    opts: cli.Options,
-    peers: []const Peer,
+    opts: cli.Comparison,
+    json_output: bool,
 ) !void {
-    var prepared = try prepare.prepareComparison(gpa, arena, io, environ, workspace_path, opts, peers);
+    var prepared = try prepare.prepareComparison(gpa, arena, io, environ, workspace_path, opts);
     defer prepared.deinit();
     var receipt = try prepared.startReceipt(gpa, io);
     defer receipt.deinit();
@@ -49,7 +48,7 @@ pub fn runComparison(
     transport.busy_notice = ProbeTransport.waitingNotice(&prepared.plan.device);
     const result = try run.execute(gpa, arena, prepared.plan, transport.transport(), receipt.recorder());
     try receipt.writeResult(result);
-    try printResult(io, result, receipt, if (opts.json) .json else .table);
+    try printResult(io, result, receipt, if (json_output) .json else .table);
 }
 
 /// The dashboard's `--vs`: the same plan, transport and receipt the
@@ -67,10 +66,9 @@ pub fn runComparisonScreen(
     io: std.Io,
     environ: *const std.process.Environ.Map,
     workspace_path: []const u8,
-    opts: cli.Options,
-    peers: []const Peer,
+    opts: cli.Comparison,
 ) !void {
-    var prepared = try prepare.prepareComparison(gpa, arena, io, environ, workspace_path, opts, peers);
+    var prepared = try prepare.prepareComparison(gpa, arena, io, environ, workspace_path, opts);
     defer prepared.deinit();
     var receipt = try prepared.startReceipt(gpa, io);
     defer receipt.deinit();
@@ -180,17 +178,8 @@ pub fn reportComparisonError(err: anyerror) void {
         error.ExecUnavailable,
         error.UnknownEngine,
         error.PlatformUnavailable,
-        error.MultiDeviceCompare,
         error.ModelUnreadable,
         => {},
-        error.ModelRequired => std.debug.print(
-            "zzzbench compare: --model PATH is required (the path on the device)\n",
-            .{},
-        ),
-        error.NoComparators => std.debug.print(
-            "zzzbench compare: --vs ID is required, e.g. --vs llamacpp\n",
-            .{},
-        ),
         else => std.debug.print("zzzbench compare: {s}\n", .{@errorName(err)}),
     }
 }

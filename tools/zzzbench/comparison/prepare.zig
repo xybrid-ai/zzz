@@ -18,7 +18,6 @@ const engine_registry = @import("../engine_registry.zig");
 const exec_client = @import("../exec_client.zig");
 const model_catalog = @import("../model_catalog.zig");
 const model_sync = @import("../model_sync.zig");
-const Peer = @import("../peer.zig").Peer;
 const remote_digest = @import("../remote_digest.zig");
 const ssh_store = @import("../ssh_store.zig");
 const ssh_transport = @import("../ssh_transport.zig");
@@ -80,34 +79,18 @@ pub fn prepareComparison(
     io: std.Io,
     environ: *const std.process.Environ.Map,
     workspace_path: []const u8,
-    opts: cli.Options,
-    peers: []const Peer,
+    opts: cli.Comparison,
 ) !PreparedComparison {
-    if (opts.model.len == 0) return error.ModelRequired;
-    if (opts.comparator_count == 0) return error.NoComparators;
-
     var diagnostic: engine_manifest.Diagnostic = .{};
     const manifests = engine_registry.load(gpa, arena, io, .{
         .home = environ.get("HOME"),
         .config_home = environ.get("XDG_CONFIG_HOME"),
-        .engine_dirs = opts.engine_dirs[0..opts.engine_dir_count],
+        .engine_dirs = opts.engine_dirs.slice(),
     }, &diagnostic) catch |err| {
         reportEngineRegistryError(err, diagnostic);
         return error.InvalidManifest;
     };
 
-    // `--probe` names extra peers for the dashboard. A comparison runs
-    // on exactly one device, and silently benchmarking the first peer
-    // instead of the endpoint the operator typed would record the run
-    // against the wrong phone.
-    if (peers.len > 0) {
-        std.debug.print(
-            "zzzbench compare: runs one device at a time — pass it as the endpoint" ++
-                " (zzzbench compare {f} ...), not as --probe\n",
-            .{tty.safe(peers[0].endpoint)},
-        );
-        return error.MultiDeviceCompare;
-    }
     // `compare ssh:HOST` stages the probe and engine first, like the
     // dashboard does for a discovered host.
     const endpoint = try discovery_setup.resolveSshEndpoint(gpa, arena, io, workspace_path, opts.endpoint);
@@ -185,18 +168,18 @@ pub fn prepareComparison(
         .reps = opts.reps,
         .warmup = true,
         .stat = opts.stat,
-        .threads = opts.threads,
-        .n_prompt = opts.n_prompt,
-        .n_generate = opts.n_generate,
+        .threads = opts.workload.policy().threads,
+        .n_prompt = opts.workload.n_prompt,
+        .n_generate = opts.workload.n_generate,
     };
-    const arms = try arena.alloc(plan_mod.ArmPlan, 1 + opts.comparator_count);
+    const arms = try arena.alloc(plan_mod.ArmPlan, 1 + opts.comparators.len);
     const sources = try arena.alloc([]const u8, arms.len);
     const engine_ids = try arena.alloc([]const u8, arms.len);
     // The baseline is first by construction: every ratio is against it.
     // `--vs` has already refused the baseline and duplicates at parse
     // time, so every id here is a distinct comparator.
     engine_ids[0] = cli.baseline_engine_id;
-    @memcpy(engine_ids[1..], opts.comparators[0..opts.comparator_count]);
+    @memcpy(engine_ids[1..], opts.comparators.slice());
     for (arms, sources, engine_ids) |*arm, *source, id| {
         const manifest = try findManifest(manifests, id, platform);
         source.* = manifest.source;
@@ -212,8 +195,8 @@ pub fn prepareComparison(
             .threads = policy.threads,
             .n_prompt = policy.n_prompt,
             .n_generate = policy.n_generate,
-            .prompt = opts.prompt,
-            .kernel = opts.kernel.label(),
+            .prompt = opts.workload.prompt,
+            .kernel = opts.workload.kernel.label(),
             .workspace = workspace,
         });
     }

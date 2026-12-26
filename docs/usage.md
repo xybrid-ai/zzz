@@ -25,7 +25,8 @@ automatically. A missing probe is expected in a source-only checkout; see
 
 The examples below use the source launcher. With a runtime bundle, replace
 `zig build zzzbench -Doptimize=ReleaseFast --` with `bin/zzzbench`; with
-zzzbench on your `PATH`, use `zzzbench`. Add `--help` for a summary of the options.
+zzzbench on your `PATH`, use `zzzbench`. Add `--help` for a summary of the options,
+or see [Commands and Options](#commands-and-options).
 
 ## Pick a Device
 
@@ -82,6 +83,20 @@ Use comma-separated IDs for several devices, or `--all` for all available device
 
 ```sh
 zig build zzzbench -Doptimize=ReleaseFast -- tcp:17879
+```
+
+Add other devices whose probes are running with `--probe LABEL:ENDPOINT`:
+
+```sh
+zig build zzzbench -Doptimize=ReleaseFast -- tcp:17879 --probe phone:tcp:17880
+```
+
+When a device does not connect, `--probe-test` checks that its probe answers and
+streams telemetry. It prints the result without opening the dashboard, and exits
+with `1` if a probe fails:
+
+```sh
+zig build zzzbench -Doptimize=ReleaseFast -- --probe-test tcp:17879
 ```
 
 ## SSH Hosts
@@ -260,8 +275,10 @@ zig build zzzbench -Doptimize=ReleaseFast -- tcp:17879 --engine-bin /absolute/pa
   --model /absolute/path/to/model.gguf --vs llamacpp --reps 3
 ```
 
-Both comparison modes connect to an already running probe; they do not perform
-device discovery. Model and executable paths must be accessible on the machine
+Both comparison modes connect to an already running probe, on one device. They do
+not perform device discovery, so they refuse options such as `--platform`,
+`--devices`, and `--probe`: name the device by its endpoint. Without one they use
+`tcp:7779`. Model and executable paths must be accessible on the machine
 running that probe. An SSH host is the exception: `compare ssh:HOST` stages the
 host first, and syncs a `--model` this computer can read:
 
@@ -307,6 +324,64 @@ Both take `NAME:RATE` and measure nothing. The name must not be empty, and the
 rate is a decimal number of tokens per second above zero. Anything else, such as
 `0`, `inf`, or `1_000`, is refused before device discovery starts.
 
+Typed rates are for the dashboard only. A comparison, a listing, `ssh check`, and
+`--probe-test` refuse them, so one never reaches a measured result or a receipt.
+
+## Commands and Options
+
+A command goes first, as in `zzzbench devices --json`. With no command, zzzbench
+opens the dashboard, or the live comparison when you pass `--vs`. An option the
+command does not take is refused before any device is contacted, and the message
+names what does take it.
+
+| Option | Purpose | Taken by |
+|--------|---------|----------|
+| `--platform NAME` | Limit discovery to `android`, `ios`, `host`, or `linux` (default `all`) | dashboard, `--probe-test`, `devices` |
+| `--devices ID[,ID...]`, `--all` | Select devices without the picker | dashboard, `--probe-test` |
+| `--replace-probe` | Stop another workspace's probe on an Android phone | dashboard, `--probe-test` |
+| `--probe LABEL:ENDPOINT` | Add a device whose probe is running, up to four | dashboard, `--probe-test` |
+| `--model`, `--prompt`, `--threads`, `--n-prompt-tokens`, `--n-generate-tokens` | [Run parameters](#run-parameters) | dashboard, comparisons |
+| `--kernel NAME` | CPU kernel to ask the engine for: `auto`, `sdot`, `vector`, or `scalar` | dashboard, comparisons |
+| `--engine-bin PATH` | Host engine executable | dashboard, comparisons |
+| `--engine-model PATH` | Model the Mac's own engine starts with | dashboard |
+| `--show-output` | Show generated text | dashboard |
+| `--multi NAME` | Layout for several devices: `bands` or `race` | dashboard |
+| `--engine NAME:RATE`, `--compare NAME:RATE` | [Rates you already have](#compare-engines) | dashboard |
+| `--vs ID[,ID...]` | Engines measured against zzz, up to four | comparisons |
+| `--reps N` | Measured repetitions per engine, 1 to 16 (default 3) | comparisons |
+| `--stat NAME` | How repetitions become one number: `mean` or `best` (default `mean`) | comparisons |
+| `--engine-dir DIR` | Additional adapter manifests | comparisons, `engines` |
+| `--json` | Print JSON | `compare`, `devices`, `models`, `engines`, `ssh check` |
+
+"Comparisons" means both `compare` and `--vs` without it. `--auto-android` and
+`--auto-ios` are older names for a platform filter, and `--auto` asks for discovery
+as well as the endpoint you typed. `--logo`, `--logo-at`, and `--credit` are for
+artwork, which this build does not include.
+
+An endpoint is `tcp:PORT` on this computer, `tcp:HOST:PORT`, `ssh:HOST`,
+`ssh:HOST:DIR`, or the path of a Unix socket. A path needs a slash, as in
+`./probe.sock`, so that a mistyped command is not taken for one. The dashboard,
+comparisons, and `--probe-test` take one endpoint; the other commands take none.
+
+### Command-Line Changes
+
+Earlier versions ignored most of what a command had no use for. Now it is refused
+with exit status `2`, and a few other command lines have changed:
+
+| Before | Now |
+|--------|-----|
+| `zzzbench compare tcp:17879 --model PATH --vs llamacpp --engine zzz:20` ran without the typed rate | Leave it out, or show it on the dashboard: `zzzbench --engine zzz:20` |
+| `zzzbench compare --platform android --model PATH --vs llamacpp` compared on `tcp:7779` | Name the device: `zzzbench compare tcp:17879 --model PATH --vs llamacpp` |
+| `zzzbench tcp:17879 --reps 5` opened the dashboard | Name the engine to compare with: `zzzbench tcp:17879 --model PATH --vs llamacpp --reps 5` |
+| `zzzbench --model PATH --vs llamacpp --json` drew the comparison | Use the command that prints: `zzzbench compare --model PATH --vs llamacpp --json` |
+| `zzzbench devices --threads 4` listed the devices | Leave out what a listing has no use for: `zzzbench devices` |
+| `zzzbench --probe-test tcp:17879 --model NAME` tested the probe | `zzzbench --probe-test tcp:17879` |
+| `zzzbench --json devices` took `devices` for a socket | The command goes first: `zzzbench devices --json` |
+| `zzzbench probe.sock` connected to a socket in the current directory | `zzzbench ./probe.sock` |
+| `zzzbench tcp:17879 tcp:17880` connected to the last one | `zzzbench tcp:17879 --probe phone:tcp:17880` |
+| `zzzbench devices help` listed the devices | Prints the help, as `--help` does wherever it stands |
+| `zzzbench ssh check --json my-pi` was refused | Runs, as `zzzbench ssh check my-pi --json` does |
+
 ## Results
 
 | Output | Location |
@@ -328,7 +403,7 @@ skips unchanged uploads.
 | Exit | Meaning |
 |------|---------|
 | `0` | The command finished, or you closed the device picker without choosing |
-| `1` | The work ran and failed, such as an `ssh check` case or a broken dashboard session |
+| `1` | The work ran and failed, such as an `ssh check` case, a `--probe-test`, or a broken dashboard session |
 | `2` | Bad usage, or something the command needs is missing, unreadable, or refused |
 | `130` | `ssh check` was interrupted |
 

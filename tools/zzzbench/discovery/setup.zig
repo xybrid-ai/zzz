@@ -36,43 +36,46 @@ pub const Target = struct {
     model: model_sync.Target = .{ .kind = .unsupported },
 };
 
+/// `endpoint` and `probes` are the ones typed on the command line.
 pub fn run(
     gpa: std.mem.Allocator,
     arena: std.mem.Allocator,
     io: std.Io,
     workspace_path: []const u8,
-    opts: cli.Options,
+    discovery: cli.Discovery,
+    endpoint: ?[]const u8,
+    probes: []const cli.Probe,
     peer_buf: []Peer,
     ssh_hosts: []const []const u8,
     config_hosts: []const ssh_config.Host,
 ) !Result {
-    var search_status = picker.SearchStatus.begin(searchScope(opts.platform, ssh_hosts.len + config_hosts.len > 0));
+    var search_status = picker.SearchStatus.begin(searchScope(discovery.platform, ssh_hosts.len + config_hosts.len > 0));
     defer search_status.clear();
-    const inventory = try catalog.scan(gpa, arena, io, catalogFilter(opts.platform), ssh_hosts, config_hosts);
+    const inventory = try catalog.scan(gpa, arena, io, catalogFilter(discovery.platform), ssh_hosts, config_hosts);
     const candidates = inventory.candidates;
     search_status.clear();
     // Without a picker, or once it has closed, this is where it can be read.
     const notice = inventory.unlisted.notice();
     if (notice) |text| std.debug.print("zzzbench: {s}\n", .{text});
-    if (candidates.len == 0 and !allowsEmptyDiscovery(opts)) return error.NoDevices;
+    if (candidates.len == 0 and !allowsEmptyDiscovery(endpoint, probes)) return error.NoDevices;
     var checks = try ssh_checks.Checks.init(gpa, arena, io, candidates);
     // No check outlives the picker: preparing a host starts its own ssh.
     defer checks.finish(candidates);
     const picked: picker.Selection = if (candidates.len == 0)
         .{}
-    else if (opts.devices.len > 0)
-        try selectNamed(&checks, arena, candidates, opts.devices)
-    else if (opts.select_all)
+    else if (discovery.devices.len > 0)
+        try selectNamed(&checks, arena, candidates, discovery.devices)
+    else if (discovery.select_all)
         picker.selectAll(candidates)
     else
-        try picker.interactive(arena, candidates, .{ .expanded = opts.platform == .linux, .checks = &checks, .notice = notice });
+        try picker.interactive(arena, candidates, .{ .expanded = discovery.platform == .linux, .checks = &checks, .notice = notice });
     checks.finish(candidates);
     // The local runner writes the primary's results. Use the same ordering
     // at startup as the dashboard's device picker, even with phone-first IDs.
     const selection = device_comparison.hostFirst(candidates, picked);
-    const total_targets = targetCount(selection.len, opts.peer_count, opts.explicit_endpoint);
+    const total_targets = targetCount(selection.len, probes.len, endpoint != null);
     if (total_targets > picker.max_selected) return error.TooManyDevices;
-    if (opts.select_all and candidates.len > picker.max_selected) {
+    if (discovery.select_all and candidates.len > picker.max_selected) {
         std.debug.print(
             "zzzbench: {d} devices found; --all uses the first {d} (dashboard limit)\n",
             .{ candidates.len, picker.max_selected },
@@ -83,7 +86,7 @@ pub fn run(
     var prepared_len: usize = 0;
     var bootstrapped: usize = 0;
     const foreign = foreignProbePolicy(
-        opts.replace_probe,
+        discovery.replace_probe,
         std.c.isatty(std.posix.STDIN_FILENO) != 0 and std.c.isatty(std.posix.STDERR_FILENO) != 0,
     );
     for (selection.indices[0..selection.len]) |index| {
@@ -104,17 +107,16 @@ pub fn run(
         prepared[prepared_len] = target;
         prepared_len += 1;
     }
-    if (prepared_len == 0 and selection.len > 0 and !allowsEmptyDiscovery(opts)) return error.NoDevicesSelected;
+    if (prepared_len == 0 and selection.len > 0 and !allowsEmptyDiscovery(endpoint, probes)) return error.NoDevicesSelected;
 
-    const manual_count = opts.peer_count;
     var manual: [cli.max_peers]Target = undefined;
-    for (peer_buf[0..manual_count], 0..) |peer, index| {
-        manual[index] = .{ .label = peer.label, .endpoint = peer.endpoint };
+    for (probes, manual[0..probes.len]) |probe, *target| {
+        target.* = .{ .label = probe.label, .endpoint = probe.endpoint };
     }
     const assembled = try compose(
-        if (opts.explicit_endpoint) .{ .label = "primary", .endpoint = opts.endpoint } else null,
+        if (endpoint) |typed| .{ .label = "primary", .endpoint = typed } else null,
         prepared[0..prepared_len],
-        manual[0..manual_count],
+        manual[0..probes.len],
         peer_buf,
     );
     return .{
@@ -174,8 +176,8 @@ test "a foreign probe is stopped only when someone said so" {
     try std.testing.expectEqual(bootstrap_android.ForeignProbe.refuse, foreignProbePolicy(false, false));
 }
 
-fn allowsEmptyDiscovery(opts: cli.Options) bool {
-    return opts.explicit_endpoint or opts.peer_count > 0;
+fn allowsEmptyDiscovery(endpoint: ?[]const u8, probes: []const cli.Probe) bool {
+    return endpoint != null or probes.len > 0;
 }
 
 pub fn searchScope(filter: cli.PlatformFilter, has_ssh_hosts: bool) []const u8 {
@@ -403,13 +405,9 @@ test "manual peer becomes primary when discovery is empty" {
 }
 
 test "manual targets allow an empty discovery result" {
-    var opts: cli.Options = .{};
-    try std.testing.expect(!allowsEmptyDiscovery(opts));
-    opts.explicit_endpoint = true;
-    try std.testing.expect(allowsEmptyDiscovery(opts));
-    opts.explicit_endpoint = false;
-    opts.peer_count = 1;
-    try std.testing.expect(allowsEmptyDiscovery(opts));
+    try std.testing.expect(!allowsEmptyDiscovery(null, &.{}));
+    try std.testing.expect(allowsEmptyDiscovery("tcp:9000", &.{}));
+    try std.testing.expect(allowsEmptyDiscovery(null, &.{.{ .label = "pi", .endpoint = "tcp:3" }}));
 }
 
 test "composition rejects more targets than the dashboard can render" {
