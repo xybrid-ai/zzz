@@ -205,6 +205,10 @@ pub const Invocation = struct {
 /// How a repetition actually gets run. Injected so the fairness rules
 /// above are testable without a device: the coordinator is the part
 /// that has to be right, and it never talks to a socket itself.
+///
+/// A repetition is over when `execute` returns. Its sink can still be called,
+/// from the same thread, while the comparison's arena lives; the bytes are
+/// dropped.
 pub const Transport = struct {
     context: *anyopaque,
     execute: *const fn (
@@ -356,11 +360,14 @@ fn runOnce(
         .depth = requestedDepth(arm, plan.policy),
     }, parse_buffer);
 
-    var feed: ParserSink = .{
+    // In the arena, so that a sink used after its repetition still finds it.
+    const feed = try arena.create(ParserSink);
+    feed.* = .{
         .parser = &parser,
         .recorder = recorder,
         .invocation = invocation,
     };
+    defer feed.parser = null;
     const outcome = transport.execute(transport.context, invocation, feed.sink()) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         // The run never reached a verdict: the probe went away, or the
@@ -497,7 +504,9 @@ fn firmwareNames(out: *std.Io.Writer, bits: u8) !void {
 /// and a number lifted out of a progress line is not the number the tool
 /// reported. Both streams reach the receipt verbatim.
 const ParserSink = struct {
-    parser: *parser_mod.Parser,
+    /// Null once the repetition is over. Whatever arrives then belongs to no
+    /// repetition: the parse buffer is the next one's.
+    parser: ?*parser_mod.Parser,
     recorder: ?Recorder,
     invocation: Invocation,
     last_progress: ?parser_mod.Progress = null,
@@ -508,13 +517,14 @@ const ParserSink = struct {
 
     fn write(context: *anyopaque, stream: proto.RawOutput.Stream, bytes: []const u8) void {
         const self: *ParserSink = @ptrCast(@alignCast(context));
-        if (stream == .stdout) self.parser.push(bytes);
+        const parser = self.parser orelse return;
+        if (stream == .stdout) parser.push(bytes);
         if (self.recorder) |watch| {
             watch.output(watch.context, self.invocation, stream, bytes);
             // Streaming adapters advance `latest` as frames arrive; a
             // summary adapter leaves it null and the UI says so rather
             // than animating a number it does not have.
-            if (self.parser.latest) |update| {
+            if (parser.latest) |update| {
                 if (!std.meta.eql(self.last_progress, update)) {
                     self.last_progress = update;
                     watch.progress(watch.context, self.invocation, update);
@@ -1843,7 +1853,10 @@ test "the largest comparison holds its results, not its output" {
 /// Answers each repetition with the next of `runs`.
 const Replay = struct {
     runs: []const Run,
+    /// Written to each repetition's sink once the next one is running.
+    late: []const u8 = "",
     next: usize = 0,
+    last_sink: ?exec_client.Sink = null,
 
     const Run = struct {
         stdout: []const u8,
@@ -1858,15 +1871,22 @@ const Replay = struct {
         const self: *Replay = @ptrCast(@alignCast(context));
         const run = self.runs[self.next];
         self.next += 1;
+        self.writeLate();
+        self.last_sink = sink;
         sink.write(sink.context, .stdout, run.stdout);
         return .{ .kind = .exited, .reason = .none, .telemetry = run.telemetry };
     }
 
+    fn writeLate(self: *Replay) void {
+        const sink = self.last_sink orelse return;
+        if (self.late.len > 0) sink.write(sink.context, .stdout, self.late);
+    }
+
     /// Runs one arm once per entry of `runs` and checks what each came to.
-    fn check(self: *Replay, arena: std.mem.Allocator, parser: manifest_mod.Parser) !void {
+    fn check(self: *Replay, arena: std.mem.Allocator, parser: manifest_mod.Parser, recorder: ?Recorder) !void {
         var plan = testPlan(.{ .reps = @intCast(self.runs.len), .warmup = false });
         plan.arms = &.{testArm(parser)};
-        const result = try execute(testing.allocator, arena, plan, .{ .context = self, .execute = send }, null);
+        const result = try execute(testing.allocator, arena, plan, .{ .context = self, .execute = send }, recorder);
         for (self.runs, result.arms[0].repetitions, 1..) |run, repetition, round| {
             errdefer std.debug.print("{s}, round {d}\n", .{ parser.label(), round });
             try testing.expectEqual(run.failure, repetition.failure);
@@ -1898,7 +1918,7 @@ test "no repetition reads what an earlier one printed" {
             .{ .stdout = "{\"decode_tps\": 7}", .decode_tps = 7 },
         },
     };
-    try json.check(arena.allocator(), .json_object);
+    try json.check(arena.allocator(), .json_object, null);
 
     const report = std.mem.asBytes(&finalReport(100, 50));
     const text: proto.TokenText = .{ .seq = 0, .byte_len = 0, .flags = proto.TokenText.flag_final };
@@ -1912,7 +1932,32 @@ test "no repetition reads what an earlier one printed" {
         .{ .stdout = "decode 50 tok/s\n", .failure = .malformed },
         .{ .stdout = report, .prefill_tps = 100, .decode_tps = 50 },
     } };
-    try binary.check(arena.allocator(), .zzz_binary);
+    try binary.check(arena.allocator(), .zzz_binary, null);
+}
+
+test "output that arrives after its repetition is over is dropped" {
+    const Tally = struct {
+        bytes: usize = 0,
+
+        fn output(context: *anyopaque, _: Invocation, _: proto.RawOutput.Stream, bytes: []const u8) void {
+            const self: *@This() = @ptrCast(@alignCast(context));
+            self.bytes += bytes.len;
+        }
+    };
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const report = std.mem.asBytes(&finalReport(100, 50));
+    const summary = "{\"prefill_tps\": 100, \"decode_tps\": 50}";
+    for ([_]manifest_mod.Parser{ .zzz_binary, .json_object }, [_][]const u8{ report, summary }) |parser, output| {
+        var tally: Tally = .{};
+        const recorder: Recorder = .{ .context = &tally, .output = Tally.output };
+        const run: Replay.Run = .{ .stdout = output, .prefill_tps = 100, .decode_tps = 50 };
+        var replay: Replay = .{ .runs = &.{ run, run, run }, .late = output };
+        try replay.check(arena.allocator(), parser, recorder);
+        // The same once the whole comparison is over.
+        replay.writeLate();
+        try testing.expectEqual(3 * output.len, tally.bytes);
+    }
 }
 
 test "a result holds no memory that running used, and its JSON is exact" {
