@@ -324,7 +324,7 @@ pub fn drawDeviceList(
     };
     if (list.lines.len == 0) try canvas.rowPrint("{s}{s}No devices found.{s}", .{ theme.margin_pad, theme.faint, theme.reset });
     try canvas.blank();
-    var explain_buf: [256]u8 = undefined;
+    var explain_buf: [explanation_bytes_max]u8 = undefined;
     const explanation = explain(list, &explain_buf);
     if (comparison_mode) {
         try compareFooter(&canvas, list.picked.len, explanation, v.content_w);
@@ -381,6 +381,10 @@ fn groupSummary(list: DeviceList, buf: []u8) []const u8 {
     return w.buffered();
 }
 
+/// Room for the longest explanation with as much of a name as goes in one.
+const explanation_bytes_max = 256;
+const explained_name_cells = 40;
+
 /// What the line under the cursor needs said, or the picker's own note.
 fn explain(list: DeviceList, buf: []u8) ?[]const u8 {
     if (list.note) |note| return note;
@@ -400,9 +404,10 @@ fn explain(list: DeviceList, buf: []u8) ?[]const u8 {
 /// Why a device row reads as it does, when its state needs words: a login
 /// to come, a check in flight, a host the bundle cannot serve. In `buf`, or
 /// part of the row itself.
-pub fn explainDevice(candidate: device.Candidate, buf: []u8) ?[]const u8 {
+fn explainDevice(candidate: device.Candidate, buf: []u8) ?[]const u8 {
     const state = candidate.transport_state;
-    const name = candidate.name;
+    var name_buf: [4 * explained_name_cells]u8 = undefined;
+    const name = tty.fitted(&name_buf, candidate.name, explained_name_cells);
     if (std.mem.eql(u8, state, "password"))
         return std.fmt.bufPrint(buf, "{s} asks for a password — you type it once, at ssh's own prompt, after enter", .{name}) catch null;
     if (std.mem.eql(u8, state, "new-host-key"))
@@ -1000,6 +1005,24 @@ test "hosts waiting their turn are counted apart from those being asked, and say
     try std.testing.expectEqualStrings("example-pi is asked what it is once the hosts before it have answered", explainDevice(candidates[2], &buf).?);
     // Nobody has asked it what it runs yet, so the row does not claim to know.
     try std.testing.expectEqualStrings("", candidates[2].platformName());
+}
+
+test "a row's explanation keeps its words whatever the length of the name" {
+    const states = [_][]const u8{ "password", "new-host-key", device.state_checking, device.state_queued, device.state_unchecked };
+    const words = [_][]const u8{ " asks for a password", " is new to this Mac", " what it is…", " is asked what it is once", " has not answered yet" };
+    // Of one byte to the cell, then of four, which is the most a name takes up.
+    for ([_][]const u8{ "h" ** 255, "\u{1d5c1}" ** 100, "e\u{301}" ** 200, "\x1b" ** 255 }) |name| {
+        for (states, words) |state, expected| {
+            errdefer std.debug.print("{s}\n", .{state});
+            var buf: [explanation_bytes_max]u8 = undefined;
+            const text = explainDevice(.{ .platform = .linux, .id = "ssh:h", .name = name, .transport = "ssh", .transport_state = state }, &buf).?;
+            try std.testing.expect(std.mem.indexOf(u8, text, expected) != null);
+            try std.testing.expect(std.unicode.utf8ValidateSlice(text));
+        }
+        var buf: [explanation_bytes_max]u8 = undefined;
+        const text = explainDevice(.{ .platform = .linux, .id = "ssh:h", .name = name, .transport = "ssh", .transport_state = device.state_unchecked, .route = .command }, &buf).?;
+        try std.testing.expect(std.mem.endsWith(u8, text, " is reached through a ProxyCommand — it is asked what it is when you launch it"));
+    }
 }
 
 const TestDeviceSelection = struct {
