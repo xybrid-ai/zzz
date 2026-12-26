@@ -399,6 +399,7 @@ lost, cut without saying so, or shown as it came:
 | A device's label in `--probe-test` | Cut at 48 characters | Whole |
 | A message that quotes `adb`, `devicectl`, `ssh`, or a probe | Ran its lines together, and cut long text without saying so | Starts each line after the first with `\|`, and says how much it cut, as in `[88 B more]` |
 | The name of a command that ran out of time | Cut without saying so when too long to print | Ends in `...` when cut |
+| DEL and the characters U+0080 to U+009F in `compare --json`, `result.json`, and `plan.json` | Written as they came | Written as `\u` escapes, which a JSON reader turns back into the same characters |
 | The live comparison, and the progress of a model upload | Long names and narrow terminals wrapped their rows | Names are cut to the row; on a narrow terminal the comparison closes up its columns and leaves out words, never part of a number |
 
 The table a live comparison prints when it closes still names the device, model,

@@ -43,11 +43,49 @@ const value_safe_environment = [_][]const u8{
     "ZZZ_THREADS",
 };
 
+/// Passes JSON on to `out` with DEL and U+0080 to U+009F as `\u` escapes: a
+/// terminal may act on them, and `std.json` leaves them as they are. JSON has
+/// them only inside strings, where a reader takes the escape for the character.
+///
+/// Unbuffered, so each write arrives whole, and `std.json` never ends one
+/// inside a character: it breaks a string only at the ASCII it escapes.
+const ControlEscaper = struct {
+    interface: std.Io.Writer = .{
+        .vtable = &.{ .drain = drain, .rebase = std.Io.Writer.failingRebase },
+        .buffer = &.{},
+    },
+    out: *std.Io.Writer,
+
+    fn drain(interface: *std.Io.Writer, data: []const []const u8, splat: usize) std.Io.Writer.Error!usize {
+        const self: *ControlEscaper = @alignCast(@fieldParentPtr("interface", interface));
+        for (data[0 .. data.len - 1]) |text| try self.pass(text);
+        for (0..splat) |_| try self.pass(data[data.len - 1]);
+        return std.Io.Writer.countSplat(data, splat);
+    }
+
+    fn pass(self: *ControlEscaper, text: []const u8) std.Io.Writer.Error!void {
+        var passed: usize = 0;
+        for (text, 0..) |byte, index| {
+            const start = switch (byte) {
+                0x7f => index,
+                // In UTF-8, 0xC2 and then the code point itself.
+                0x80...0x9f => if (index > 0 and text[index - 1] == 0xc2) index - 1 else continue,
+                else => continue,
+            };
+            try self.out.writeAll(text[passed..start]);
+            try self.out.print("\\u{x:0>4}", .{byte});
+            passed = index + 1;
+        }
+        try self.out.writeAll(text[passed..]);
+    }
+};
+
 /// The `result.json` schema, shared by the receipt on disk and by
 /// `zzzbench compare --json`. One schema, so a scripted consumer and a
 /// stored receipt never drift apart.
 pub fn writeResult(writer: *std.Io.Writer, result: result_mod.Result) std.Io.Writer.Error!void {
-    var json: std.json.Stringify = .{ .writer = writer, .options = .{ .whitespace = .indent_2 } };
+    var escaper: ControlEscaper = .{ .out = writer };
+    var json: std.json.Stringify = .{ .writer = &escaper.interface, .options = .{ .whitespace = .indent_2 } };
     try json.beginObject();
     try json.objectField("run_id");
     try json.write(result.run_id);
@@ -169,7 +207,8 @@ pub fn writePlan(
     plan: plan_mod.Plan,
     sources: []const []const u8,
 ) std.Io.Writer.Error!void {
-    var json: std.json.Stringify = .{ .writer = writer, .options = .{ .whitespace = .indent_2 } };
+    var escaper: ControlEscaper = .{ .out = writer };
+    var json: std.json.Stringify = .{ .writer = &escaper.interface, .options = .{ .whitespace = .indent_2 } };
     try json.beginObject();
     try json.objectField("run_id");
     try json.write(plan.run_id);
@@ -376,4 +415,33 @@ test "a result is recorded byte for byte, each phase under its own name" {
     defer out.deinit();
     try writeResult(&out.writer, fixture.result);
     try std.testing.expectEqualStrings(@embedFile("../testdata/comparison-fixture-result.json"), out.written());
+}
+
+test "a character only a terminal acts on is escaped, and nothing else in the bytes changes" {
+    const fixture = @import("fixture.zig");
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    // The first and last of them, their neighbours, and longer characters made
+    // of the same bytes.
+    const name = "~\x7f\u{80}\u{9b}2J\u{9f}\u{a0}\u{fff}\u{1f07f}\x1b\n";
+    const escaped = "~\\u007f\\u0080\\u009b2J\\u009f\u{a0}\u{fff}\u{1f07f}\\u001b\\n";
+    var plan = fixture.plan;
+    plan.device = name;
+    var plan_out: std.Io.Writer.Allocating = .init(arena);
+    try writePlan(&plan_out.writer, plan, &fixture.sources);
+    var result = fixture.result;
+    result.device = name;
+    var result_out: std.Io.Writer.Allocating = .init(arena);
+    try writeResult(&result_out.writer, result);
+
+    const Case = struct { text: []const u8, plain: []const u8 };
+    for ([_]Case{
+        .{ .text = plan_out.written(), .plain = @embedFile("../testdata/comparison-plan.json") },
+        .{ .text = result_out.written(), .plain = @embedFile("../testdata/comparison-fixture-result.json") },
+    }) |case| {
+        try std.testing.expectEqualStrings(try std.mem.replaceOwned(u8, arena, case.plain, "test-device", escaped), case.text);
+        const read = try std.json.parseFromSliceLeaky(struct { device: []const u8 }, arena, case.text, .{ .ignore_unknown_fields = true });
+        try std.testing.expectEqualStrings(name, read.device);
+    }
 }
