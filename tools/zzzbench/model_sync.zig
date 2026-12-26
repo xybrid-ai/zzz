@@ -5,11 +5,13 @@
 
 const std = @import("std");
 
+const android = @import("discovery/android.zig");
 const bootstrap_android = @import("discovery/bootstrap_android.zig");
 const catalog = @import("model_catalog.zig");
 const device_picker = @import("device_picker.zig");
 const ssh_store = @import("ssh_store.zig");
 const ssh_transport = @import("ssh_transport.zig");
+const StandIn = @import("stand_in.zig").StandIn;
 
 /// One entry per device the dashboard can drive, so this array and the
 /// device selection can never disagree about the cap.
@@ -158,6 +160,7 @@ pub fn prepare(
                     gpa,
                     arena,
                     io,
+                    .{},
                     workspace_path,
                     cache_root,
                     target.id,
@@ -180,6 +183,7 @@ fn prepareAndroid(
     gpa: std.mem.Allocator,
     arena: std.mem.Allocator,
     io: std.Io,
+    adb: android.Adb,
     workspace_path: []const u8,
     cache_root: []const u8,
     serial: []const u8,
@@ -204,7 +208,7 @@ fn prepareAndroid(
     const remote_dir = try std.fmt.allocPrint(gpa, "{s}/models/{s}", .{ workspace_root, hex[0..12] });
     defer gpa.free(remote_dir);
     const remote_path = try std.fmt.allocPrint(arena, "{s}/{s}", .{ remote_dir, name });
-    try adbChecked(gpa, io, &.{ "adb", "-s", serial, "shell", "mkdir", "-p", remote_dir });
+    try adbChecked(gpa, io, adb, &.{ "adb", "-s", serial, "shell", "mkdir", "-p", remote_dir });
 
     const cache_path = try cachePath(gpa, cache_root);
     defer gpa.free(cache_path);
@@ -212,17 +216,18 @@ fn prepareAndroid(
     defer deinitCache(gpa, &cache);
     const digest_text = hex[0..64];
     const known = cacheContains(cache.items, serial, digest_text, remote_path, model.size_bytes);
-    // A file the device cannot stat or hash is not there yet: upload it.
+    // A file the device cannot stat or hash is not there yet: upload it. A
+    // device that has stopped answering would not take it.
     const remote_matches = blk: {
         if (known) {
-            const size = remoteSize(gpa, io, serial, remote_path) catch |err| switch (err) {
-                error.OutOfMemory, error.Canceled => |e| return e,
+            const size = android.fileSize(gpa, io, adb, serial, remote_path) catch |err| switch (err) {
+                error.OutOfMemory, error.Canceled, error.AdbTimeout => |e| return e,
                 else => break :blk false,
             };
             break :blk size == model.size_bytes;
         }
-        const remote_digest = remoteSha256(gpa, io, serial, remote_path) catch |err| switch (err) {
-            error.OutOfMemory, error.Canceled => |e| return e,
+        const remote_digest = android.sha256(gpa, io, adb, serial, remote_path) catch |err| switch (err) {
+            error.OutOfMemory, error.Canceled, error.AdbTimeout => |e| return e,
             else => break :blk false,
         };
         break :blk std.mem.eql(u8, &digest, &remote_digest);
@@ -233,21 +238,46 @@ fn prepareAndroid(
         // top of that frame.
         const upload = try std.fmt.allocPrint(gpa, "{s}.upload", .{remote_path});
         defer gpa.free(upload);
-        try push(gpa, io, serial, model, upload, reporter);
+        var progress: PushProgress = .{ .reporter = reporter, .status = .{
+            .phase = .uploading,
+            .model = model.name,
+            .device = serial,
+            .total_bytes = model.size_bytes,
+        } };
+        report(reporter, progress.status);
+        try android.push(gpa, io, adb, serial, model.path, upload, progress.sink());
         report(reporter, .{
             .phase = .verifying,
             .model = model.name,
             .device = serial,
             .total_bytes = model.size_bytes,
         });
-        const uploaded = try remoteSha256(gpa, io, serial, upload);
+        const uploaded = try android.sha256(gpa, io, adb, serial, upload);
         if (!std.mem.eql(u8, &digest, &uploaded)) return error.UploadChecksumMismatch;
-        try adbChecked(gpa, io, &.{ "adb", "-s", serial, "shell", "mv", upload, remote_path });
+        try adbChecked(gpa, io, adb, &.{ "adb", "-s", serial, "shell", "mv", upload, remote_path });
     }
     try upsertCache(gpa, &cache, serial, digest_text, remote_path, model.size_bytes);
     try writeCache(gpa, io, cache_path, cache.items);
     return remote_path;
 }
+
+/// Upload progress for the sync screen from a phone, repainted at every look
+/// at the file there: a stalled upload still ticks, and shows the last size.
+const PushProgress = struct {
+    reporter: ?Reporter,
+    status: Status,
+
+    fn sink(self: *PushProgress) android.UploadProgress {
+        return .{ .context = self, .arrived = arrived };
+    }
+
+    fn arrived(context: *anyopaque, bytes: u64) void {
+        const self: *PushProgress = @ptrCast(@alignCast(context));
+        self.status.done_bytes = bytes;
+        self.status.tick += 1;
+        report(self.reporter, self.status);
+    }
+};
 
 /// Headroom left free beside a model: the host keeps running, and a
 /// filesystem filled to the last block fails in ways that look like
@@ -486,18 +516,6 @@ fn renderCache(writer: *std.Io.Writer, entries: []const CacheEntry) !void {
     try writer.writeByte('\n');
 }
 
-fn remoteSize(gpa: std.mem.Allocator, io: std.Io, serial: []const u8, path: []const u8) !u64 {
-    const result = try std.process.run(gpa, io, .{
-        .argv = &.{ "adb", "-s", serial, "shell", "stat", "-c", "%s", path },
-        .stdout_limit = .limited(1024),
-        .stderr_limit = .limited(1024),
-    });
-    defer gpa.free(result.stdout);
-    defer gpa.free(result.stderr);
-    if (result.term != .exited or result.term.exited != 0) return error.RemoteStatFailed;
-    return std.fmt.parseInt(u64, std.mem.trim(u8, result.stdout, " \t\r\n"), 10);
-}
-
 fn localSha256(io: std.Io, model: catalog.Model, reporter: ?Reporter) ![32]u8 {
     const file = try std.Io.Dir.cwd().openFile(io, model.path, .{});
     defer file.close(io);
@@ -530,93 +548,10 @@ fn localSha256(io: std.Io, model: catalog.Model, reporter: ?Reporter) ![32]u8 {
     return hash.finalResult();
 }
 
-/// `adb push`, with a progress bar the operator can believe.
-///
-/// adb prints per-chunk progress only to a terminal — piped, it emits
-/// one summary line at the end and nothing before it. So the bar comes
-/// from the other side: poll the growing remote file while the child
-/// runs. The child's stdout pipe closing is the exit signal, which
-/// avoids a blocking wait that would freeze the frame.
-fn push(
-    gpa: std.mem.Allocator,
-    io: std.Io,
-    serial: []const u8,
-    model: catalog.Model,
-    remote: []const u8,
-    reporter: ?Reporter,
-) !void {
-    var status: Status = .{
-        .phase = .uploading,
-        .model = model.name,
-        .device = serial,
-        .total_bytes = model.size_bytes,
-    };
-    report(reporter, status);
-
-    var child = try std.process.spawn(io, .{
-        .argv = &.{ "adb", "-s", serial, "push", model.path, remote },
-        .stdin = .ignore,
-        .stdout = .pipe,
-        .stderr = .pipe,
-    });
-    const out_fd = (child.stdout orelse {
-        child.kill(io);
-        return error.AdbCommandFailed;
-    }).handle;
-
-    var scratch: [4096]u8 = undefined;
-    while (true) {
-        var pfd = [_]std.posix.pollfd{.{ .fd = out_fd, .events = std.posix.POLL.IN, .revents = 0 }};
-        const ready = std.posix.poll(&pfd, 250) catch break;
-        if (ready > 0) {
-            const n = std.posix.read(out_fd, &scratch) catch 0;
-            if (n == 0) break; // pipe closed — adb has exited
-            continue;
-        }
-        status.tick += 1;
-        // A failed stat (the file is not there yet on the first poll)
-        // holds the last known figure rather than snapping to zero.
-        status.done_bytes = remoteSize(gpa, io, serial, remote) catch |err| switch (err) {
-            error.OutOfMemory, error.Canceled => |e| {
-                child.kill(io);
-                return e;
-            },
-            else => status.done_bytes,
-        };
-        report(reporter, status);
-    }
-
-    const term = try child.wait(io);
-    if (term == .exited and term.exited == 0) return;
-    std.debug.print("zzzbench: {s}: model upload failed\n", .{serial});
-    return error.AdbCommandFailed;
-}
-
-fn remoteSha256(gpa: std.mem.Allocator, io: std.Io, serial: []const u8, path: []const u8) ![32]u8 {
-    const result = try std.process.run(gpa, io, .{
-        .argv = &.{ "adb", "-s", serial, "shell", "sha256sum", path },
-        .stdout_limit = .limited(1024),
-        .stderr_limit = .limited(1024),
-    });
-    defer gpa.free(result.stdout);
-    defer gpa.free(result.stderr);
-    if (result.term != .exited or result.term.exited != 0) return error.RemoteHashFailed;
-    const text = std.mem.trim(u8, result.stdout, " \t\r\n");
-    if (text.len < 64) return error.RemoteHashMalformed;
-    var digest: [32]u8 = undefined;
-    _ = std.fmt.hexToBytes(&digest, text[0..64]) catch return error.RemoteHashMalformed;
-    return digest;
-}
-
-fn adbChecked(gpa: std.mem.Allocator, io: std.Io, argv: []const []const u8) !void {
-    const result = try std.process.run(gpa, io, .{
-        .argv = argv,
-        .stdout_limit = .limited(8 * 1024 * 1024),
-        .stderr_limit = .limited(8 * 1024 * 1024),
-    });
-    defer gpa.free(result.stdout);
-    defer gpa.free(result.stderr);
-    if (result.term == .exited and result.term.exited == 0) return;
+fn adbChecked(gpa: std.mem.Allocator, io: std.Io, adb: android.Adb, argv: []const []const u8) !void {
+    const result = try android.run(gpa, io, adb, argv, adb.query_ms, 64 * 1024);
+    defer result.deinit(gpa);
+    if (result.succeeded()) return;
     const detail = std.mem.trim(u8, result.stderr, " \t\r\n");
     std.debug.print("zzzbench: adb model sync failed: {s}\n", .{detail[0..@min(detail.len, 2048)]});
     return error.AdbCommandFailed;
@@ -808,10 +743,10 @@ test "running out of memory while asking a device what it has uploads nothing" {
         // The directory is made, and the question after it fails. An upload
         // would need another process, which fails otherwise.
         const made = failing_io.spawnAfter(&.{"exit 0"}, failure);
-        try std.testing.expectError(failure, prepareAndroid(gpa, arena, made, "/workspace", "/nonexistent-zzzbench", "test0001", sample_model, digest, null));
+        try std.testing.expectError(failure, prepareAndroid(gpa, arena, made, .{}, "/workspace", "/nonexistent-zzzbench", "test0001", sample_model, digest, null));
         try std.testing.expect(std.mem.indexOf(u8, failing_io.lastCommand(), "shell sha256sum") != null);
         const known = failing_io.spawnAfter(&.{"exit 0"}, failure);
-        try std.testing.expectError(failure, prepareAndroid(gpa, arena, known, "/workspace", cached_root, "test0001", sample_model, digest, null));
+        try std.testing.expectError(failure, prepareAndroid(gpa, arena, known, .{}, "/workspace", cached_root, "test0001", sample_model, digest, null));
         try std.testing.expect(std.mem.indexOf(u8, failing_io.lastCommand(), "shell stat") != null);
         const answered = failing_io.spawnAfter(&.{slot}, failure);
         try std.testing.expectError(failure, prepareSsh(gpa, arena, answered, "/nonexistent-zzzbench", endpoint, sample_model, digest, null));
@@ -824,8 +759,75 @@ test "an upload is stopped when its progress can no longer be read" {
     const started = process.now();
     // Quiet for longer than one progress poll, then a success.
     const io = failing_io.spawnAfter(&.{"exec sleep 2"}, error.OutOfMemory);
-    try std.testing.expectError(error.OutOfMemory, push(std.testing.allocator, io, "test0001", sample_model, "/data/model.gguf.upload", null));
+    try std.testing.expectError(error.OutOfMemory, android.push(std.testing.allocator, io, .{}, "test0001", sample_model.path, "/data/model.gguf.upload", null));
     try std.testing.expect(process.now() - started < 2 * std.time.ns_per_s);
+}
+
+test "a phone that stops answering is not sent the model" {
+    const process = @import("process.zig");
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    var tool: StandIn = try .init("adb", "case \"$*\" in *mkdir*) ;; *) exec sleep 30 ;; esac");
+    defer tool.deinit();
+    const adb: android.Adb = .{ .query_ms = 5000, .hash_ms = 100, .environ_map = &tool.environ, .quiet = true };
+    const started = process.now();
+    try std.testing.expectError(error.AdbTimeout, prepareAndroid(gpa, arena_state.allocator(), io, adb, "/workspace", tool.dir, "test0001", sample_model, @splat(0xab), null));
+    try std.testing.expect(process.now() - started < 2 * std.time.ns_per_s);
+    try std.testing.expectEqual(@as(usize, 1), try tool.calls("sha256sum"));
+    try std.testing.expectEqual(@as(usize, 0), try tool.calls(" push "));
+    try tool.expectNothingLeft();
+}
+
+/// What the sync screen is shown of an upload.
+const Uploading = struct {
+    count: usize = 0,
+    ticks: usize = 0,
+    percent: ?u32 = null,
+    last: Status.Phase = .scanning,
+
+    fn paint(context: *anyopaque, status: Status) void {
+        const self: *Uploading = @ptrCast(@alignCast(context));
+        self.last = status.phase;
+        if (status.phase != .uploading) return;
+        self.count += 1;
+        self.ticks = status.tick;
+        self.percent = status.percent();
+    }
+};
+
+test "an upload to a phone is shown as it arrives, then recorded" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    // Half of the 42 bytes are there until the third look has been answered.
+    var tool: StandIn = try .init("adb",
+        \\case "$*" in
+        \\  *" stat "*) echo 21; echo look >>"$STAND_IN/looks" ;;
+        \\  *" push "*) until [ -e "$STAND_IN/looks" ] && [ $(wc -l <"$STAND_IN/looks") -ge 3 ]; do sleep 0.01; done
+        \\    : >"$STAND_IN/arrived" ;;
+        \\  *sha256sum*) [ -e "$STAND_IN/arrived" ] || exit 1
+        \\    for i in 1 2 3 4 5 6 7 8; do printf abababab; done; echo "  $5" ;;
+        \\esac
+    );
+    defer tool.deinit();
+    const adb: android.Adb = .{ .query_ms = 5000, .hash_ms = 5000, .upload_idle_ms = 5000, .upload_look_ms = 10, .environ_map = &tool.environ };
+    var shown: Uploading = .{};
+    const reporter: Reporter = .{ .ctx = &shown, .paint = Uploading.paint };
+    const remote = try prepareAndroid(gpa, arena, io, adb, "/workspace", tool.dir, "test0001", sample_model, @splat(0xab), reporter);
+    try std.testing.expect(std.mem.endsWith(u8, remote, "/models/abababababab/Demo-1B-Q4_0.gguf"));
+    // Once before the first look, then at each.
+    try std.testing.expect(shown.ticks >= 2 and shown.count == shown.ticks + 1);
+    try std.testing.expectEqual(@as(?u32, 50), shown.percent);
+    try std.testing.expectEqual(Status.Phase.verifying, shown.last);
+    try std.testing.expectEqual(@as(usize, 1), try tool.calls("shell mv "));
+    var recorded = try loadCache(gpa, io, try cachePath(arena, tool.dir));
+    defer deinitCache(gpa, &recorded);
+    try std.testing.expect(cacheContains(recorded.items, "test0001", "ab" ** 32, remote, sample_model.size_bytes));
+    try tool.expectNothingLeft();
 }
 
 test "an ssh target syncs to its endpoint; without one it is refused before a transfer" {

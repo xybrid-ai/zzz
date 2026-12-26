@@ -46,6 +46,11 @@ zig build zzzbench -Doptimize=ReleaseFast -- devices --json
 zig build zzzbench -Doptimize=ReleaseFast -- --devices DEVICE_ID
 ```
 
+Each `adb` command that finds or sets up a phone has 10 seconds to answer, and
+one that does not is named on stderr. Uploads to a phone or an
+[SSH host](#ssh-hosts) take as long as they need, but zzzbench stops one that
+makes no progress for five minutes. Checksums of files on a phone have 10 minutes.
+
 Only one probe can serve an Android phone at a time. If a probe started from
 another workspace holds it, zzzbench shows that probe's process ID and uptime.
 In a terminal it asks before stopping it; without one it refuses and prints the
