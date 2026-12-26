@@ -9,6 +9,7 @@ const net = @import("net_compat");
 const proto = @import("proto");
 const time_compat = @import("time_compat");
 
+const bundle = @import("../bundle.zig");
 const cli = @import("../cli.zig");
 const bootstrap_android = @import("../discovery/bootstrap_android.zig");
 const discovery_setup = @import("../discovery/setup.zig");
@@ -219,7 +220,7 @@ pub fn prepareComparison(
     const telemetry_available = !std.mem.eql(u8, proto.Hello.sourceSlice(&hello.source), "synthetic");
     var model_digest_buf: [64]u8 = undefined;
     const model_digest = switch (platform) {
-        .host => try arena.dupe(u8, hostFileSha256(io, model_path, &model_digest_buf)),
+        .host => try arena.dupe(u8, try hostFileSha256(io, model_path, &model_digest_buf)),
         // What the engines on the device will read, hashed there. The
         // comparison's own exec runs count up from `run_id << 8`, so that
         // id itself is free.
@@ -482,8 +483,26 @@ pub fn planArm(
         .metrics = manifest.metrics,
         .argv = command.argv,
         .environment = command.environment,
-        .binary_sha256 = if (options.platform == .host) hostFileSha256(io, command.argv[0], digest_buf) else "",
+        .binary_sha256 = if (options.platform == .host) try hostFileSha256(io, command.argv[0], digest_buf) else "",
     };
+}
+
+test "a digest is unknown for a file that cannot be read, not for a failure of this computer" {
+    const failing_io = @import("../failing_io.zig");
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var diagnostic: engine_manifest.Diagnostic = .{};
+    const manifests = try engine_registry.loadBuiltins(arena, &diagnostic);
+    const manifest = try findManifest(manifests, "llamacpp", .host);
+    const options: engine_command.ResolveOptions = .{ .platform = .host, .home = "/home/bench", .model = "model.gguf" };
+    inline for (.{ error.FileNotFound, error.AccessDenied }) |unreadable| {
+        const arm = try planArm(arena, failing_io.openFile(unreadable), manifest, options);
+        try std.testing.expectEqualStrings("", arm.binary_sha256);
+    }
+    inline for (.{ error.Canceled, error.SystemResources, error.ProcessFdQuotaExceeded, error.SystemFdQuotaExceeded }) |failure| {
+        try std.testing.expectError(failure, planArm(arena, failing_io.openFile(failure), manifest, options));
+    }
 }
 
 /// Run IDs also name the receipt directory, and whole seconds are not
@@ -498,26 +517,18 @@ fn comparisonRunId() u64 {
 
 /// Digest of a file on this computer, empty if it cannot be read: unknown,
 /// not the digest of something else. The files of a phone or a Linux host
-/// are hashed there, by `deviceDigests`.
-///
-/// Distinct from `model_sync`'s hashing, which interleaves progress
-/// reporting for a multi-gigabyte push; this one is silent and only runs
-/// on a path that is already local.
-fn hostFileSha256(io: std.Io, path: []const u8, out: *[64]u8) []const u8 {
-    const file = std.Io.Dir.cwd().openFile(io, path, .{}) catch return "";
-    defer file.close(io);
-    var hash = std.crypto.hash.sha2.Sha256.init(.{});
-    var buf: [64 * 1024]u8 = undefined;
-    while (true) {
-        const n = file.readStreaming(io, &.{&buf}) catch |err| switch (err) {
-            error.EndOfStream => break,
-            else => return "",
-        };
-        if (n == 0) break;
-        hash.update(buf[0..n]);
-    }
-    const hex = std.fmt.bytesToHex(hash.finalResult(), .lower);
-    @memcpy(out, &hex);
+/// are hashed there, by `deviceDigests`. An error is this computer's, and
+/// says nothing about the file.
+fn hostFileSha256(io: std.Io, path: []const u8, out: *[64]u8) ![]const u8 {
+    const digest = bundle.sha256File(io, path) catch |err| switch (err) {
+        error.Canceled,
+        error.SystemResources,
+        error.ProcessFdQuotaExceeded,
+        error.SystemFdQuotaExceeded,
+        => |e| return e,
+        else => return "",
+    };
+    out.* = std.fmt.bytesToHex(digest, .lower);
     return out;
 }
 
