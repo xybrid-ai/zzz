@@ -102,6 +102,8 @@ pub const Conditions = enum {
     }
 };
 
+/// Why a repetition is not a sample. The tag names are the `failure`
+/// values in `result.json`, so stored receipts depend on them.
 pub const Failure = enum {
     none,
     /// The operator stopped the run before this repetition happened. It
@@ -118,6 +120,10 @@ pub const Failure = enum {
     nonzero_exit,
     no_result,
     malformed,
+    /// A chunk of the output went missing, came twice or came out of
+    /// order. What is left can still parse, into a number the engine
+    /// never printed, so none is recorded.
+    incomplete_output,
     output_too_large,
     transport,
 
@@ -374,6 +380,11 @@ fn runOnce(
                 else => .nonzero_exit,
             },
         };
+        return repetition;
+    }
+    if (!outcome.outputComplete()) {
+        repetition.failure = .incomplete_output;
+        repetition.reason = "output chunks missing, repeated or out of order";
         return repetition;
     }
 
@@ -947,6 +958,9 @@ const FakeTransport = struct {
     decode: [2][]const f64,
     fail_round: ?u8 = null,
     fail_arm: usize = 0,
+    /// This arm's output on `gap_round` parses, but a chunk went missing.
+    gap_arm: ?usize = null,
+    gap_round: u8 = 0,
     /// Stands in for an engine whose output carries no prefill number.
     omit_prefill_arm: ?usize = null,
     /// Stands in for a streaming adapter: this arm answers with real
@@ -1029,6 +1043,7 @@ const FakeTransport = struct {
             .reason = .none,
             .exit_code = 0,
             .stdout_bytes = body.len,
+            .out_of_order = if (self.gap_arm == invocation.arm and self.gap_round == invocation.round) 1 else 0,
             .telemetry = if (reported) self.conditions else .{},
         };
     }
@@ -1555,4 +1570,40 @@ test "comparison excludes a changing workload from the affected phase only" {
     aggregate(&arm, .{ .reps = 2 }, .unverified);
     try testing.expectEqual(110, arm.prefill_tps.?);
     try testing.expect(arm.decode_tps == null and arm.decode_stats == null and arm.decode_ratio_reason != null);
+}
+
+test "a repetition whose output did not arrive whole is void and says so in the receipt" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    var fake: FakeTransport = .{
+        .prefill = .{ &.{ 10, 90, 100, 110 }, &.{ 5, 45, 50, 55 } },
+        .decode = .{ &.{ 1, 9, 10, 11 }, &.{ 2, 4, 5, 6 } },
+        .gap_arm = 1,
+        .gap_round = 2,
+    };
+    defer fake.deinit();
+
+    const result = try execute(arena.allocator(), testPlan(.{ .reps = 3 }), fake.transport(), null);
+    try testing.expect(result.arms[0].complete);
+    try testing.expect(!result.arms[1].complete);
+    try testing.expectEqual(@as(?f64, null), result.arms[1].decode_tps);
+    // Unlike a run voided by its conditions, no number survives: it was
+    // read from bytes the engine did not write in that order.
+    try testing.expect(!result.arms[1].repetitions[2].sample.any());
+
+    var output: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer output.deinit();
+    try writeJson(&output.writer, result);
+    try testing.expect(std.mem.indexOf(u8, output.written(), "\"failure\": \"incomplete_output\"") != null);
+    try testing.expect(std.mem.indexOf(u8, output.written(), "\"reason\": \"output chunks missing, repeated or out of order\"") != null);
+}
+
+test "failure labels are the ones stored receipts use" {
+    const labels = [_][]const u8{
+        "none",         "not_run",   "rejected",  "conditions",        "timeout",          "cancelled",
+        "nonzero_exit", "no_result", "malformed", "incomplete_output", "output_too_large", "transport",
+    };
+    const failures = std.enums.values(Failure);
+    try testing.expectEqual(labels.len, failures.len);
+    for (labels, failures) |label, failure| try testing.expectEqualStrings(label, failure.label());
 }
