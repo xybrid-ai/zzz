@@ -369,3 +369,11 @@ test "a plan is recorded byte for byte" {
     try writePlan(&out.writer, fixture.plan, &fixture.sources);
     try std.testing.expectEqualStrings(@embedFile("../testdata/comparison-plan.json"), out.written());
 }
+
+test "a result is recorded byte for byte, each phase under its own name" {
+    const fixture = @import("fixture.zig");
+    var out: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer out.deinit();
+    try writeResult(&out.writer, fixture.result);
+    try std.testing.expectEqualStrings(@embedFile("../testdata/comparison-fixture-result.json"), out.written());
+}

@@ -194,6 +194,41 @@ test "comparison excludes a changing workload from the affected phase only" {
     try testing.expect(arm.metrics.get(.decode).tps == null and arm.metrics.get(.decode).stats == null and arm.metrics.get(.decode).ratio_reason != null);
 }
 
+test "a phase missing from one measured repetition gets no rate, and the other keeps its own" {
+    var baseline = [_]result_mod.Repetition{
+        .{ .round = 1, .measured = true, .sample = .{ .prefill_tps = 100, .decode_tps = 20, .decode_work = .{ .tokens = 32 } } },
+        .{ .round = 2, .measured = true, .sample = .{ .prefill_tps = 100, .decode_tps = 20, .decode_work = .{ .tokens = 32 } } },
+    };
+    var partial = [_]result_mod.Repetition{
+        .{ .round = 1, .measured = true, .sample = .{ .prefill_tps = 300, .decode_tps = 30, .decode_work = .{ .tokens = 32 } } },
+        .{ .round = 2, .measured = true, .sample = .{ .decode_tps = 50, .decode_work = .{ .tokens = 32 } } },
+    };
+    var arms = [_]result_mod.ArmResult{
+        .{ .id = "zzz", .label = "zzz", .fidelity = .streaming, .repetitions = &baseline },
+        .{ .id = "other", .label = "other", .fidelity = .streaming, .repetitions = &partial },
+    };
+    for (&arms) |*arm| aggregateArm(arm, .{ .reps = 2, .n_generate = 32 }, .zzz);
+    applyRatios(&arms);
+    try testing.expect(arms[1].complete);
+    try testing.expectEqual(result_mod.Metric{}, arms[1].metrics.get(.prefill));
+    try testing.expectEqual(40, arms[1].metrics.get(.decode).tps);
+    try testing.expectEqual(2, arms[1].metrics.get(.decode).stats.?.count);
+    try testing.expectEqual(2, arms[1].metrics.get(.decode).ratio);
+}
+
+test "a phase with ambiguous rows in one repetition gets no rate, and says why" {
+    var reps = [_]result_mod.Repetition{
+        .{ .round = 1, .measured = true, .sample = .{ .prefill_tps = 100, .decode_tps = 20 } },
+        .{ .round = 2, .measured = true, .sample = .{ .decode_tps = 20, .prefill_work = .{ .ambiguous = true } } },
+    };
+    var arm: result_mod.ArmResult = .{ .id = "zzz", .label = "zzz", .fidelity = .streaming, .repetitions = &reps };
+    aggregateArm(&arm, .{ .reps = 2 }, .unverified);
+    const prefill = arm.metrics.get(.prefill);
+    try testing.expect(prefill.tps == null and prefill.stats == null and prefill.ratio == null);
+    try testing.expectEqualStrings("ambiguous rows", prefill.ratio_reason orelse "none");
+    try testing.expectEqual(20, arm.metrics.get(.decode).tps);
+}
+
 test "the most repetitions at the largest rate still have a mean and a ratio" {
     const largest: f64 = std.math.floatMax(f32);
     const smallest: f64 = std.math.floatTrueMin(f32);
