@@ -705,8 +705,9 @@ comptime {
     std.debug.assert(@offsetOf(ExecRequest, "byte_len") == 8);
 }
 
-/// One stdout or stderr chunk from a direct child. Sequence numbers
-/// are global across both streams, making their observed order auditable.
+/// One stdout or stderr chunk from a direct child. A run numbers its
+/// chunks from 0, across both streams, so a reader can tell when one is
+/// missing, repeated or out of order.
 pub const RawOutput = extern struct {
     pub const header_bytes: usize = 24;
     pub const max_payload: usize = 4 * 1024;
@@ -858,6 +859,23 @@ pub const ExecMetrics = extern struct {
     }
 };
 
+comptime {
+    // Written out rather than derived from the field types or the `*_max`
+    // counts, so a change to either shows here.
+    std.debug.assert(@sizeOf(ExecMetrics.Bin) == 16);
+    std.debug.assert(@offsetOf(ExecMetrics.Bin, "ticks") == 8);
+    std.debug.assert(@sizeOf(ExecMetrics.Policy) == 520);
+    std.debug.assert(@offsetOf(ExecMetrics.Policy, "count") == 2);
+    std.debug.assert(@offsetOf(ExecMetrics.Policy, "bins") == 8);
+    std.debug.assert(@sizeOf(ExecMetrics) == 4232);
+    std.debug.assert(@offsetOf(ExecMetrics, "flags") == 6);
+    std.debug.assert(@offsetOf(ExecMetrics, "run_id") == 8);
+    std.debug.assert(@offsetOf(ExecMetrics, "user_ns") == 16);
+    std.debug.assert(@offsetOf(ExecMetrics, "frequency_window_ns") == 56);
+    std.debug.assert(@offsetOf(ExecMetrics, "policy_count") == 64);
+    std.debug.assert(@offsetOf(ExecMetrics, "policies") == 72);
+}
+
 test "exec metrics are opt-in and bounded without changing the lifecycle frame" {
     var buf: [max_frame_bytes]u8 align(8) = undefined;
     var decoded: ExecRequest.Decoded = undefined;
@@ -877,7 +895,15 @@ test "exec metrics are opt-in and bounded without changing the lifecycle frame" 
 
 comptime {
     std.debug.assert(@sizeOf(ExecEvent) == 32);
+    // Readers check these two bytes before they trust the typed fields.
+    std.debug.assert(@offsetOf(ExecEvent, "kind") == 6);
+    std.debug.assert(@offsetOf(ExecEvent, "reason") == 7);
+    std.debug.assert(@offsetOf(ExecEvent, "run_id") == 8);
+    std.debug.assert(@offsetOf(ExecEvent, "elapsed_ns") == 16);
+    std.debug.assert(@offsetOf(ExecEvent, "exit_code") == 24);
+    std.debug.assert(@offsetOf(ExecEvent, "signal") == 28);
     std.debug.assert(@sizeOf(ExecCancel) == 24);
+    std.debug.assert(@offsetOf(ExecCancel, "run_id") == 8);
 }
 
 /// Derive a tweet-friendly model display name from a .gguf path.
@@ -1598,4 +1624,226 @@ test "Hello.platform rides the old padding: legacy bytes read as unknown" {
     try std.testing.expectEqual(platform_linux, bytes[125]);
     try std.testing.expectEqual(@as(u8, 0), bytes[126]);
     try std.testing.expectEqual(@as(u8, 0), bytes[127]);
+}
+
+/// Checks a frame against bytes written out from the documented layout, both
+/// ways. A round trip alone would accept a layout changed on both sides.
+fn expectWireBytes(expected: []const u8, frame: anytype) !void {
+    const T = @TypeOf(frame);
+    try std.testing.expectEqual(FrameSpan{ .total = @sizeOf(T) }, frameSpan(expected));
+    try std.testing.expectEqualSlices(u8, expected, std.mem.asBytes(&frame));
+    try std.testing.expectEqualDeep(frame, std.mem.bytesToValue(T, expected[0..@sizeOf(T)]));
+}
+
+test "session frames match their documented bytes" {
+    var hello: Hello = .{
+        .has_engine = 1,
+        .proto_version = 3,
+        .total_cores = 9,
+        .perf_cores = 5,
+        .capabilities = capability_exec | capability_heartbeat,
+        .platform = platform_linux,
+    };
+    @memcpy(hello.device_name[0..10], "Test Board");
+    @memcpy(hello.soc_name[0..8], "Test SoC");
+    // A full field carries no terminator.
+    @memcpy(&hello.source, "sixteen byte src");
+    @memcpy(hello.model_name[0..7], "Demo-1B");
+    try expectWireBytes(
+        "Hzzz" ++ "\x01\x00" ++ "\x00\x00" ++
+            "Test Board" ++ "\x00" ** 22 ++
+            "Test SoC" ++ "\x00" ** 24 ++
+            "sixteen byte src" ++
+            "\x01" ++ "Demo-1B" ++ "\x00" ** 25 ++
+            "\x03" ++ "\x09" ++ "\x05" ++ "\x09" ++ "\x02" ++ "\x00\x00",
+        hello,
+    );
+
+    var hardware: HardwareInfo = .{ .flags = hardware_info_flag_soc_inferred | hardware_info_flag_npu_unavailable };
+    @memcpy(hardware.machine[0..8], "test-1,1");
+    @memcpy(hardware.soc_name[0..8], "Test SoC");
+    @memcpy(hardware.gpu_name[0..8], "Test GPU");
+    @memcpy(hardware.npu_name[0..8], "Test NPU");
+    try expectWireBytes(
+        "Izzz" ++ "\x01\x00" ++ "\x00\x00" ++
+            "test-1,1" ++ "\x00" ** 8 ++
+            "Test SoC" ++ "\x00" ** 24 ++
+            "Test GPU" ++ "\x00" ** 24 ++
+            "Test NPU" ++ "\x00" ** 24 ++
+            "\x06\x00\x00\x00" ++ "\x00" ** 4,
+        hardware,
+    );
+
+    try expectWireBytes("Jzzz" ++ "\x01\x00" ++ "\x00" ** 26, HardwareInfoRequest{});
+    try expectWireBytes(
+        "Kzzz" ++ "\x01\x00" ++ "\x00\x00" ++ "\x30\x75\x00\x00" ++ "\x00" ** 4,
+        Heartbeat{ .idle_timeout_ms = 30_000 },
+    );
+}
+
+test "telemetry matches its documented bytes" {
+    try expectWireBytes(
+        "Pzzz" ++ "\x01\x00" ++ "\x60\x09" ++ // arm_clock_mhz
+            "\x08\x07\x06\x05\x04\x03\x02\x01" ++ // ts_ns
+            "\x00\x00\x48\x42" ++ "\x00" ** 24 ++ "\x00\x00\xc8\x42" ++ // cpu_util_pct
+            "\xe8\x03\x00\x00" ++ "\x00" ** 24 ++ "\xd0\x07\x00\x00" ++ // cpu_freq_mhz
+            "\x00\x00\x80\x3e" ++ // gpu_util_pct
+            "\x9c\x01\x00\x00" ++ "\x00\x10\x00\x00" ++ "\x00\x20\x00\x00" ++ // memory, MB
+            "\x00\x00\x00\x80" ++ "\x48\xa3\x00\x00" ++ // skin absent, soc_temp_mc
+            "\x01" ++ "\x88" ++ "\x05" ++ "\x00" ++ // throttling, firmware, linux_flags
+            "\x00\x00\xa0\x41" ++ "\x00\x00\x80\x43" ++ // decode_tok_s, prefill_tok_s
+            "\x1c\x0c\x00\x00" ++ "\xff\xff\xff\xff" ++ // power_mw, mem_available_mb absent
+            "\x57" ++ "\x02" ++ "\x03" ++ "\x01", // iOS fields
+        TelemetryFrame{
+            .arm_clock_mhz = 2400,
+            .ts_ns = 0x0102_0304_0506_0708,
+            .cpu_util_pct = .{ 50, 0, 0, 0, 0, 0, 0, 100 },
+            .cpu_freq_mhz = .{ 1000, 0, 0, 0, 0, 0, 0, 2000 },
+            .gpu_util_pct = 0.25,
+            .proc_rss_mb = 412,
+            .sys_used_mb = 4096,
+            .sys_total_mb = 8192,
+            .skin_temp_mc = std.math.minInt(i32),
+            .soc_temp_mc = 41_800,
+            .throttling = 1,
+            .firmware_throttle = 0x88,
+            .linux_flags = linux_flag_firmware_sampled | linux_flag_swap_sampled,
+            .decode_tok_s = 20,
+            .prefill_tok_s = 256,
+            .power_mw = 3100,
+            .ios_battery_pct = 87,
+            .ios_power_state = @intFromEnum(IosPowerState.charging),
+            .ios_thermal_state = @intFromEnum(IosThermalState.serious),
+            .ios_flags = ios_flag_low_power_mode,
+        },
+    );
+}
+
+test "run frames match their documented bytes" {
+    try expectWireBytes(
+        "Qzzz" ++ "\x01\x00" ++ "\x00\x00" ++ "\x01\x00\x00\x00" ++ "\x00" ** 20,
+        RunRequest{ .flags = run_flag_want_text },
+    );
+    try expectWireBytes(
+        "Rzzz" ++ "\x01\x00" ++ "\x02" ++ "\x00" ++
+            "\x00\xca\x9a\x3b\x00\x00\x00\x00" ++
+            "\x20\x00\x00\x00" ++ "\x40\x00\x00\x00" ++
+            "\x00\x00\x20\x41" ++ "\x00\x00\xc8\x42" ++ "\x00" ** 32,
+        EngineReport{
+            .phase = 2,
+            .ts_ns = 1_000_000_000,
+            .token_index = 32,
+            .tokens_total = 64,
+            .decode_tok_s = 10,
+            .prefill_tok_s = 100,
+        },
+    );
+    try expectWireBytes(
+        "Tzzz" ++ "\x01\x00" ++ "\x01\x00" ++ "\x07\x00\x00\x00" ++ "\x00\x00\x00\x00",
+        TokenText{ .flags = TokenText.flag_final, .seq = 7 },
+    );
+
+    const spec_bytes = "Szzz" ++ "\x01\x00" ++ "\x03\x00" ++ // flags: run now, want text
+        "\x08\x00\x00\x00" ++ "\x06\x00\x00\x00" ++ // byte_len, threads
+        "\x00\x02\x00\x00" ++ "\x80\x00\x00\x00" ++ // n_prompt, n_generate
+        "\x06\x00" ++ "\x02\x00" ++ "\x02" ++ "\x00" ** 3 ++ // lengths, kernel
+        "m.gguf" ++ "Hi";
+    var buf: [max_frame_bytes]u8 align(8) = undefined;
+    try std.testing.expectEqualSlices(u8, spec_bytes, try RunSpec.encode(&buf, .{
+        .model = "m.gguf",
+        .prompt = "Hi",
+        .threads = 6,
+        .n_prompt = 512,
+        .n_generate = 128,
+        .kernel = 2,
+        .run_now = true,
+        .want_text = true,
+    }));
+    const spec = try RunSpec.decode(spec_bytes);
+    try std.testing.expectEqualStrings("m.gguf", spec.model);
+    try std.testing.expectEqualStrings("Hi", spec.prompt);
+    try std.testing.expectEqual(6, spec.threads);
+    try std.testing.expectEqual(512, spec.n_prompt);
+    try std.testing.expectEqual(128, spec.n_generate);
+    try std.testing.expectEqual(2, spec.kernel);
+    try std.testing.expect(spec.run_now and spec.want_text);
+}
+
+test "exec frames match their documented bytes" {
+    var buf: [max_frame_bytes]u8 align(8) = undefined;
+    const request_bytes = "Ezzz" ++ "\x01\x00" ++ "\x01\x00" ++ // flags: metrics
+        "\x15\x00\x00\x00" ++ "\x88\x13\x00\x00" ++ // byte_len, timeout_ms
+        "\x08\x07\x06\x05\x04\x03\x02\x01" ++ // run_id
+        "\x02\x00" ++ "\x01\x00" ++ "\x00" ** 4 ++ // argv_count, env_count
+        "\x09\x00" ++ "/bin/true" ++ "\x01\x00" ++ "x" ++ "\x05\x00" ++ "A=b c" ++
+        "\x00" ** 3; // the 21 payload bytes pad to 24
+    try std.testing.expectEqualSlices(u8, request_bytes, try ExecRequest.encode(&buf, .{
+        .run_id = 0x0102_0304_0506_0708,
+        .timeout_ms = 5000,
+        .argv = &.{ "/bin/true", "x" },
+        .env = &.{"A=b c"},
+        .metrics = true,
+    }));
+    var request: ExecRequest.Decoded = undefined;
+    try ExecRequest.decode(request_bytes, &request);
+    try std.testing.expectEqual(0x0102_0304_0506_0708, request.run_id);
+    try std.testing.expectEqual(5000, request.timeout_ms);
+    try std.testing.expect(request.metrics);
+    try std.testing.expectEqualDeep(@as([]const []const u8, &.{ "/bin/true", "x" }), request.argv());
+    try std.testing.expectEqualDeep(@as([]const []const u8, &.{"A=b c"}), request.env());
+
+    const output_bytes = "Ozzz" ++ "\x01\x00" ++ "\x02" ++ "\x00" ++ // stream: stderr
+        "\x05\x00\x00\x00" ++ "\x0a\x00\x00\x00" ++ // byte_len, seq
+        "\x2a\x00\x00\x00\x00\x00\x00\x00" ++ "warn\n" ++ "\x00" ** 3;
+    const output: RawOutput.Values = .{ .run_id = 42, .seq = 10, .stream = .stderr, .bytes = "warn\n" };
+    try std.testing.expectEqualSlices(u8, output_bytes, try RawOutput.encode(&buf, output));
+    try std.testing.expectEqualDeep(output, try RawOutput.decode(output_bytes));
+
+    try expectWireBytes(
+        "Vzzz" ++ "\x01\x00" ++ "\x03" ++ "\x05" ++ // kind: exited, reason: timeout
+            "\x2a\x00\x00\x00\x00\x00\x00\x00" ++ "\x15\xcd\x5b\x07\x00\x00\x00\x00" ++
+            "\xff\xff\xff\xff" ++ "\x09\x00" ++ "\x00\x00",
+        ExecEvent{ .kind = .exited, .reason = .timeout, .run_id = 42, .elapsed_ns = 123_456_789, .exit_code = -1, .signal = 9 },
+    );
+    try expectWireBytes(
+        "Czzz" ++ "\x01\x00" ++ "\x00\x00" ++ "\x2a\x00\x00\x00\x00\x00\x00\x00" ++ "\x00" ** 8,
+        ExecCancel{ .run_id = 42 },
+    );
+}
+
+test "exec metrics match their documented bytes" {
+    var metrics: ExecMetrics = .{
+        .flags = ExecMetrics.flag_usage | ExecMetrics.flag_frequency,
+        .run_id = 42,
+        .user_ns = 1,
+        .system_ns = 2,
+        .minor_faults = 3,
+        .major_faults = 4,
+        .max_rss_bytes = 5,
+        .frequency_window_ns = 6,
+        .policy_count = 2,
+    };
+    metrics.policies[0].id = 4;
+    metrics.policies[0].count = 2;
+    metrics.policies[0].bins[0] = .{ .khz = 300_000, .ticks = 7 };
+    metrics.policies[0].bins[1] = .{ .khz = 600_000, .ticks = 8 };
+    metrics.policies[1].id = 6;
+    metrics.policies[1].count = 1;
+    metrics.policies[1].bins[0] = .{ .khz = 900_000, .ticks = 0x0102_0304_0506_0708 };
+    const bytes = "Mzzz" ++ "\x01\x00" ++ "\x03\x00" ++
+        "\x2a" ++ "\x00" ** 7 ++
+        "\x01" ++ "\x00" ** 7 ++ "\x02" ++ "\x00" ** 7 ++
+        "\x03" ++ "\x00" ** 7 ++ "\x04" ++ "\x00" ** 7 ++ "\x05" ++ "\x00" ** 7 ++
+        "\x06" ++ "\x00" ** 7 ++
+        "\x02\x00" ++ "\x00" ** 6 ++
+        "\x04\x00" ++ "\x02\x00" ++ "\x00" ** 4 ++
+        "\xe0\x93\x04\x00" ++ "\x00" ** 4 ++ "\x07" ++ "\x00" ** 7 ++
+        "\xc0\x27\x09\x00" ++ "\x00" ** 4 ++ "\x08" ++ "\x00" ** 7 ++
+        "\x00" ** (30 * 16) ++
+        "\x06\x00" ++ "\x01\x00" ++ "\x00" ** 4 ++
+        "\xa0\xbb\x0d\x00" ++ "\x00" ** 4 ++ "\x08\x07\x06\x05\x04\x03\x02\x01" ++
+        "\x00" ** (31 * 16) ++
+        "\x00" ** (6 * 520);
+    try expectWireBytes(bytes, metrics);
+    try std.testing.expect(metrics.valid());
 }
