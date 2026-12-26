@@ -247,7 +247,7 @@ pub const SelectTest = struct {
         var scratch: std.heap.ArenaAllocator = .init(std.testing.allocator);
         defer scratch.deinit();
         const path = try std.fs.path.join(scratch.allocator(), &.{ self.root, "fixtures/models", name ++ "-Q4_0.gguf" });
-        const model = try model_catalog.inspect(scratch.allocator(), scratch.allocator(), path, .workspace);
+        const model = try model_catalog.inspect(scratch.allocator(), path, .workspace);
         var painter: models.SyncPainter = .{};
         try models.apply(&self.session, models.planSinks(&self.session), model, &painter);
     }

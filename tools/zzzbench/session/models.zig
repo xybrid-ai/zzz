@@ -177,7 +177,7 @@ pub fn chooseNamed(session: *Session, wanted: []const u8) !void {
     const plan = planSinks(session);
     if (plan.refusal) |why| {
         session.ui.flash(why);
-        try tty.diagLine("zzzbench: --model {s}: {s}\n", .{ wanted, why });
+        tty.diag("zzzbench: --model {f}: {s}\n", .{ tty.safe(wanted), why });
         return error.ModelSelectionUnavailable;
     }
     var painter: SyncPainter = .{};
@@ -194,7 +194,7 @@ pub fn chooseNamed(session: *Session, wanted: []const u8) !void {
         var reason_buf: [128]u8 = undefined;
         const reason = model_catalog.describeError(&reason_buf, err);
         session.ui.flashFmt("model scan failed: {s}", .{reason});
-        try tty.diagLine("zzzbench: model scan failed: {s}\n", .{reason});
+        tty.diag("zzzbench: model scan failed: {s}\n", .{reason});
         return error.ModelScanFailed;
     };
     // A path first, resolved on both sides, so an ordinary relative
@@ -203,22 +203,18 @@ pub fn chooseNamed(session: *Session, wanted: []const u8) !void {
         .found => |found| found,
         .ambiguous => {
             session.ui.flashFmt("'{s}' matches more than one model", .{wanted});
-            try tty.diagLine("zzzbench: --model '{s}' matches more than one model:\n", .{wanted});
-            // Streamed rather than through diagLine's fixed buffer, so
-            // a path of any length is listed whole and the refusal
-            // keeps its exit status.
-            var stderr_buf: [1024]u8 = undefined;
-            var stderr = std.Io.File.stderr().writerStreaming(session.io, &stderr_buf);
-            model_catalog.writeCandidates(&stderr.interface, models, wanted) catch {};
-            stderr.interface.flush() catch {};
+            tty.diag("zzzbench: --model '{f}' matches more than one model:\n{f}", .{
+                tty.safe(wanted),
+                model_catalog.candidates(models, wanted),
+            });
             return error.ModelAmbiguous;
         },
         .none => {
             session.ui.flashFmt("no model matches '{s}'", .{wanted});
-            try tty.diagLine(
-                "zzzbench: --model '{s}' matched no model.\n" ++
+            tty.diag(
+                "zzzbench: --model '{f}' matched no model.\n" ++
                     "  `zzzbench models` lists them.\n",
-                .{wanted},
+                .{tty.safe(wanted)},
             );
             return error.ModelNotFound;
         },
@@ -237,7 +233,7 @@ pub fn apply(
 ) !void {
     if (choice.unavailableReason()) |reason| {
         session.ui.flashFmt("{s}: {s}", .{ choice.name, reason });
-        try tty.diagLine("zzzbench: {s}: {s}\n", .{ choice.name, reason });
+        tty.diag("zzzbench: {f}: {s}\n", .{ tty.safe(choice.name), reason });
         return error.UnsupportedDecodeModel;
     }
     const requested = session.selection.request(session.allocator, choice) catch |err| return syncFailed(session, err);
@@ -266,7 +262,7 @@ pub fn apply(
         const socket = sink.socket.?;
         configureRemote(session, socket, session.devices.model_paths[socket]) catch |err| {
             session.ui.flashFmt("model select failed: {s}", .{@errorName(err)});
-            try tty.diagLine("zzzbench: model select failed: {s}\n", .{@errorName(err)});
+            tty.diag("zzzbench: model select failed: {s}\n", .{@errorName(err)});
             return error.ModelSelectFailed;
         };
     }
@@ -276,7 +272,7 @@ pub fn apply(
 
 fn syncFailed(session: *Session, err: anyerror) anyerror {
     session.ui.flashFmt("model sync failed: {s}", .{@errorName(err)});
-    try tty.diagLine("zzzbench: model sync failed: {s}\n", .{@errorName(err)});
+    tty.diag("zzzbench: model sync failed: {s}\n", .{@errorName(err)});
     return error.ModelSyncFailed;
 }
 
@@ -450,10 +446,46 @@ test "changing the model many times keeps the memory of one selection" {
         try std.testing.expectEqualStrings(name, session.selection.current().?.name);
         try std.testing.expectEqual(one, counting.allocated_bytes - counting.freed_bytes);
     }
-    // Neither a name nobody has nor one two files answer to is a choice.
+    // A name nobody has is not a choice.
     try std.testing.expectError(error.ModelNotFound, chooseNamed(&session, "Fourth"));
     try std.testing.expectEqualStrings("Third-3B", session.engine.model);
     try std.testing.expectEqual(one, counting.allocated_bytes - counting.freed_bytes);
+}
+
+test "a --model that names no one file is refused in one message, on lines of its own" {
+    var environ: std.process.Environ.Map = .init(std.testing.allocator);
+    defer environ.deinit();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(std.testing.io, "fixtures/models");
+    for ([_][]const u8{ "Demo-1B-Q4_0", "Demo-1B-Q8_0" }) |name| {
+        var path_buf: [64]u8 = undefined;
+        const path = try std.fmt.bufPrint(&path_buf, "fixtures/models/{s}.gguf", .{name});
+        try tmp.dir.writeFile(std.testing.io, .{ .sub_path = path, .data = SelectTest.gguf });
+    }
+    const root = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
+    defer std.testing.allocator.free(root);
+    var session = Session.init(.{ .engine_bin = "/host/engine" }, &.{}, RunTest.targets[0..1], std.testing.allocator, std.testing.io, root, "/cache", &environ);
+    defer session.deinit();
+
+    var stderr: @import("../stand_in.zig").Stderr = try .begin();
+    defer stderr.deinit();
+    const ambiguous = chooseNamed(&session, "Demo-1B");
+    const missing = chooseNamed(&session, "\x1b[2J\nzzzbench: ready");
+    const said = try stderr.take();
+    try std.testing.expectError(error.ModelAmbiguous, ambiguous);
+    try std.testing.expectError(error.ModelNotFound, missing);
+    const expected = try std.fmt.allocPrint(std.testing.allocator,
+        \\zzzbench: --model 'Demo-1B' matches more than one model:
+        \\  {0s}/fixtures/models/Demo-1B-Q4_0.gguf
+        \\  {0s}/fixtures/models/Demo-1B-Q8_0.gguf
+        \\  Pass a listed path or a unique file name to choose one.
+        \\zzzbench: --model '?[2J?zzzbench: ready' matched no model.
+        \\  `zzzbench models` lists them.
+        \\
+    , .{root});
+    defer std.testing.allocator.free(expected);
+    try std.testing.expectEqualStrings(expected, said);
 }
 
 const Picker = struct {

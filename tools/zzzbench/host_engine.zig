@@ -4,6 +4,7 @@ const std = @import("std");
 
 const bundle = @import("bundle.zig");
 const engine_mod = @import("engine.zig");
+const tty = @import("tty.zig");
 
 /// The engine this computer runs. `path` is empty when there is none.
 pub const HostEngine = struct {
@@ -20,7 +21,7 @@ pub fn find(init: std.process.Init, argv0: []const u8, workspace_path: []const u
     const named = if (typed.len > 0) typed else init.environ_map.get("ZZZBENCH_ENGINE_BIN") orelse "";
     if (named.len > 0) return .{ .path = named, .named = true };
     const found = installed(init, argv0, workspace_path) catch |err| {
-        std.debug.print("zzzbench: engine lookup failed: {s}\n", .{@errorName(err)});
+        tty.diag("zzzbench: engine lookup failed: {s}\n", .{@errorName(err)});
         return null;
     };
     return .{ .path = found orelse "", .named = false };

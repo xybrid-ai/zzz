@@ -1607,6 +1607,43 @@ test "a listing that fails exits 2 and prints no list" {
     }
 }
 
+test "what a command prints is added after what stdout's file already holds" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    var env = std.process.Environ.Map.init(gpa);
+    defer env.deinit();
+    try env.put("PATH", "/no-such-zzzbench-test-path");
+    for ([_][]const []const u8{ &.{"--help"}, &.{"engines"}, &.{ "engines", "--json" }, &.{"models"} }) |args| {
+        // A pipe has no offset to get wrong.
+        const piped = try ExitTest.run(args, null);
+        defer piped.deinit(gpa);
+        try std.testing.expect(piped.stdout.len > 0);
+
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        const file = try tmp.dir.createFile(io, "log", .{ .read = true });
+        defer file.close(io);
+        try file.writeStreamingAll(io, "an earlier command's\n");
+        const argv = try std.mem.concat(gpa, []const u8, &.{ &.{ExitTest.exe}, args });
+        defer gpa.free(argv);
+        var child = try ExitTest.process.spawn(io, .{
+            .argv = argv,
+            .environ_map = &env,
+            .stdin = .ignore,
+            .stdout = .{ .file = file },
+            .stderr = .ignore,
+        });
+        defer ExitTest.process.cleanup(&child, io);
+        _ = try ExitTest.process.wait(&child, io, .within(10 * std.time.ns_per_s));
+
+        const expected = try std.mem.concat(gpa, u8, &.{ "an earlier command's\n", piped.stdout });
+        defer gpa.free(expected);
+        const held = try tmp.dir.readFileAlloc(io, "log", gpa, .limited(1 << 20));
+        defer gpa.free(held);
+        try std.testing.expectEqualStrings(expected, held);
+    }
+}
+
 test "a listing whose reader has gone says it was not written, and exits 2" {
     const io = std.testing.io;
     const gpa = std.testing.allocator;

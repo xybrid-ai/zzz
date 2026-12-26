@@ -132,7 +132,7 @@ fn scanRoot(
         const canonical = canonical_buf[0..canonical_len];
         if (seen.contains(canonical)) continue;
         // Unreadable, or not a GGUF: not a model to offer.
-        const model = inspect(gpa, arena, joined, source) catch |err| switch (err) {
+        const model = inspect(arena, joined, source) catch |err| switch (err) {
             error.OutOfMemory, error.Canceled => |e| return e,
             else => continue,
         };
@@ -151,14 +151,12 @@ fn endsWithGguf(path: []const u8) bool {
 /// One GGUF, described from its path and header, which are copied into
 /// `arena`; the file is closed again.
 pub fn inspect(
-    gpa: std.mem.Allocator,
     arena: std.mem.Allocator,
     path: []const u8,
     source: Source,
 ) !Model {
     const reader = try gguf_api.MmapReader.init(path);
     defer reader.deinit();
-    _ = gpa;
     const summary = try gguf_api.parse(reader.data);
     const architecture = summary.architecture;
     return .{
@@ -259,14 +257,24 @@ pub fn match(models: []const Model, wanted: []const u8) Match {
     return if (prefixed) |index| .{ .found = models[index] } else .none;
 }
 
-/// List the models an ambiguous `wanted` could mean, and how to pick one.
+/// The models an ambiguous `wanted` could mean, one to a line, and how to pick
+/// one: for `{f}` in a message. Borrows both.
 ///
 /// Paths come from the filesystem and go to a terminal, so they are
 /// filtered like any text the bench did not write. They are written
 /// whole: a long path is still one the operator can copy.
-pub fn writeCandidates(writer: *std.Io.Writer, models: []const Model, wanted: []const u8) !void {
-    for (models) |model| {
-        if (!answersTo(model, wanted)) continue;
+pub fn candidates(models: []const Model, wanted: []const u8) std.fmt.Alt(Candidates, writeCandidates) {
+    return .{ .data = .{ .models = models, .wanted = wanted } };
+}
+
+const Candidates = struct {
+    models: []const Model,
+    wanted: []const u8,
+};
+
+fn writeCandidates(self: Candidates, writer: *std.Io.Writer) std.Io.Writer.Error!void {
+    for (self.models) |model| {
+        if (!answersTo(model, self.wanted)) continue;
         try writer.print("  {f}\n", .{tty.safe(model.path)});
     }
     try writer.writeAll("  Pass a listed path or a unique file name to choose one.\n");
@@ -535,7 +543,7 @@ test "candidates are listed whole and filtered, however long their paths" {
 
     var out: std.Io.Writer.Allocating = .init(gpa);
     defer out.deinit();
-    try writeCandidates(&out.writer, &models, "Demo-1B");
+    try out.writer.print("{f}", .{candidates(&models, "Demo-1B")});
     const text = out.written();
     try std.testing.expect(std.unicode.utf8ValidateSlice(text));
     try std.testing.expect(std.mem.indexOfScalar(u8, text, 0x1b) == null);

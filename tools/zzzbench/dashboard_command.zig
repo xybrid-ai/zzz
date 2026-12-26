@@ -2,7 +2,6 @@
 //! run on it, and hands both to a dashboard session.
 
 const std = @import("std");
-const tui = @import("tuiz");
 
 const cli = @import("cli.zig");
 const engine_mod = @import("engine.zig");
@@ -10,6 +9,7 @@ const events = @import("session/events.zig");
 const host_engine = @import("host_engine.zig");
 const model_sync = @import("model_sync.zig");
 const open_devices = @import("open_devices.zig");
+const tty = @import("tty.zig");
 const Peer = @import("peer.zig").Peer;
 const Session = @import("session/session.zig").Session;
 
@@ -36,16 +36,16 @@ pub fn run(init: std.process.Init, argv0: []const u8, wanted: cli.Dashboard) !cl
     if (engine.path.len > 0 and hostSelected(model_targets)) {
         const mismatch = engine_mod.hostMismatch(allocator, init.io, engine.path) catch |err| switch (err) {
             error.OutOfMemory, error.Canceled => |e| {
-                std.debug.print("zzzbench: engine check failed: {s}\n", .{@errorName(e)});
+                tty.diag("zzzbench: engine check failed: {s}\n", .{@errorName(e)});
                 return .setup;
             },
             else => null,
         };
         if (mismatch) |fit| {
-            std.debug.print(
-                "zzzbench: this Mac's engine ({s}) is built for {s} CPUs but this Mac is {s}; {s}. {s}\n",
+            tty.diag(
+                "zzzbench: this Mac's engine ({f}) is built for {s} CPUs but this Mac is {s}; {s}. {s}\n",
                 .{
-                    engine.path,
+                    tty.safe(engine.path),
                     @tagName(fit.built),
                     @tagName(fit.host),
                     fit.reason(),
@@ -80,10 +80,9 @@ pub fn run(init: std.process.Init, argv0: []const u8, wanted: cli.Dashboard) !cl
     defer session.deinit();
     session.connect() catch |e| {
         // The endpoint can carry a discovery-supplied hostname.
-        var endpoint_buf: [256]u8 = undefined;
-        std.debug.print(
-            "zzzbench: cannot connect to {s}: {s}\n  is zzzprobe running?\n",
-            .{ tui.sanitize.into(&endpoint_buf, opened.endpoint), @errorName(e) },
+        tty.diag(
+            "zzzbench: cannot connect to {f}: {s}\n  is zzzprobe running?\n",
+            .{ tty.safe(opened.endpoint), @errorName(e) },
         );
         return .setup;
     };

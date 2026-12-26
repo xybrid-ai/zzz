@@ -8,7 +8,6 @@ const std = @import("std");
 
 const catalog = @import("discovery/catalog.zig");
 const cli = @import("cli.zig");
-const compare_command = @import("compare_command.zig");
 const device_picker = @import("device_picker.zig");
 const discovery_setup = @import("discovery/setup.zig");
 const engine_manifest = @import("engine_manifest.zig");
@@ -18,6 +17,7 @@ const open_devices = @import("open_devices.zig");
 const ssh_checks = @import("discovery/ssh_checks.zig");
 const ssh_config = @import("discovery/ssh_config.zig");
 const ssh_discovery = @import("discovery/ssh.zig");
+const tty = @import("tty.zig");
 
 pub fn devices(init: std.process.Init, list: cli.DeviceList) cli.ExitStatus {
     writeDevices(init.gpa, init.arena.allocator(), init.io, init.environ_map, list) catch |err| {
@@ -32,7 +32,7 @@ pub fn models(init: std.process.Init, list: cli.ModelList) !cli.ExitStatus {
     defer init.gpa.free(workspace_path);
     writeModels(init.gpa, init.arena.allocator(), init.io, workspace_path, init.environ_map, list.json) catch |err| {
         var reason_buf: [128]u8 = undefined;
-        std.debug.print("zzzbench: model discovery failed: {s}\n", .{model_catalog.describeError(&reason_buf, err)});
+        tty.diag("zzzbench: model discovery failed: {s}\n", .{model_catalog.describeError(&reason_buf, err)});
         return .setup;
     };
     return .success;
@@ -41,7 +41,7 @@ pub fn models(init: std.process.Init, list: cli.ModelList) !cli.ExitStatus {
 pub fn engines(init: std.process.Init, list: cli.EngineList) cli.ExitStatus {
     var diagnostic: engine_manifest.Diagnostic = .{};
     writeEngines(init.gpa, init.arena.allocator(), init.io, init.environ_map, list, &diagnostic) catch |err| {
-        compare_command.reportEngineRegistryError(err, diagnostic);
+        engine_registry.reportError(err, diagnostic);
         return .setup;
     };
     return .success;
@@ -68,14 +68,14 @@ fn writeDevices(
     checks.runNow(candidates, try catalog.configRows(arena, candidates));
     search_status.clear();
     var stdout_buf: [4096]u8 = undefined;
-    var stdout = std.Io.File.stdout().writer(io, &stdout_buf);
+    var stdout = tty.output(io, &stdout_buf);
     if (list.json) {
         try catalog.writeJson(&stdout.interface, candidates);
     } else {
         try catalog.writeTable(&stdout.interface, candidates);
     }
     try stdout.interface.flush();
-    if (inventory.unlisted.notice()) |notice| std.debug.print("zzzbench: {s}\n", .{notice});
+    if (inventory.unlisted.notice()) |notice| tty.diag("zzzbench: {s}\n", .{notice});
 }
 
 fn writeModels(
@@ -92,7 +92,7 @@ fn writeModels(
         .config_home = environ.get("XDG_CONFIG_HOME"),
     });
     var stdout_buf: [4096]u8 = undefined;
-    var stdout = std.Io.File.stdout().writer(io, &stdout_buf);
+    var stdout = tty.output(io, &stdout_buf);
     if (json) try model_catalog.writeJson(&stdout.interface, found) else try model_catalog.writeTable(&stdout.interface, found);
     try stdout.interface.flush();
 }
@@ -111,7 +111,7 @@ fn writeEngines(
         .engine_dirs = list.engine_dirs.slice(),
     }, diagnostic);
     var stdout_buffer: [4096]u8 = undefined;
-    var stdout = std.Io.File.stdout().writer(io, &stdout_buffer);
+    var stdout = tty.output(io, &stdout_buffer);
     if (list.json) {
         try engine_registry.writeJson(&stdout.interface, manifests);
     } else {

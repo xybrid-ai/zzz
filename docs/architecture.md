@@ -68,12 +68,13 @@ local dashboard has a direct engine runner; these are distinct execution paths.
 | `tools/zzzbench/comparison/prepare.zig`, `probe_transport.zig`, `live.zig` | From command line to plan, repetitions on a probe, state shared with the screen |
 | `tools/zzzbench/engine_manifest.zig`, `engine_registry.zig` | Manifest validation, discovery, overrides |
 | `tools/zzzbench/engine_command.zig`, `engine_parser.zig` | Direct argument construction and output interpretation |
-| `tools/zzzbench/exec_client.zig`, `wire.zig` | Probe requests, responses, cancellation, connection handling |
+| `tools/zzzbench/exec_client.zig`, `wire.zig` | Probe requests, responses, connection handling |
 | `tools/zzzbench/engine.zig` | Direct host runner and engine progress state |
 | `tools/zzzbench/discovery/`, `bundle.zig`, `model_sync.zig` | Device discovery, supplied-binary setup, model transfer |
 | `tools/zzzbench/ssh_*.zig`, `remote_digest.zig` | SSH transport, logins, staging, lifecycle checks, on-device digests |
 | `tools/zzzbench/model_catalog.zig`, `shared/gguf_metadata.zig` | Model-file discovery and metadata-only inspection |
-| `tools/zzzbench/ui/` | Terminal screens and application presentation |
+| `tools/zzzbench/tty.zig` | The one way out to the terminal: exact output, filtered diagnostics |
+| `tools/zzzbench/ui/`, `viewport.zig` | Terminal screens, and the sizes they are laid out for |
 | `shared/proto.zig`, `engine_contract.zig` | Probe wire format and zzz executable identity contract |
 | `shared/net_compat.zig`, `time_compat.zig` | Platform utilities |
 | `tools/zzzbench/tests.zig` | Explicit import root for application tests |

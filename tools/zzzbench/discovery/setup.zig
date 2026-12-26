@@ -279,7 +279,7 @@ fn readyForSsh(gpa: std.mem.Allocator, arena: std.mem.Allocator, io: std.Io, can
             return error.DeviceUnavailable;
         }
     }
-    if (ssh_transport.Failure.isLoginState(state)) try ssh_login.ensure(gpa, io, host, candidate.name, candidate.address);
+    if (ssh_transport.Failure.isLoginState(state)) try ssh_login.ensure(io, host, candidate.name, candidate.address);
 }
 
 /// A host typed as `ssh:HOST` or `ssh:HOST:DIR`, before anything uses it:
@@ -289,7 +289,7 @@ fn readyForSsh(gpa: std.mem.Allocator, arena: std.mem.Allocator, io: std.Io, can
 pub fn readyForTypedSsh(gpa: std.mem.Allocator, arena: std.mem.Allocator, io: std.Io, host: []const u8) !void {
     if (ssh_login.state(host) == .live) return;
     const result = try ssh_discovery.check(gpa, arena, io, host, .{});
-    if (ssh_transport.Failure.isLoginState(result.state)) try ssh_login.ensure(gpa, io, host, host, "");
+    if (ssh_transport.Failure.isLoginState(result.state)) try ssh_login.ensure(io, host, host, "");
 }
 
 pub fn catalogFilter(filter: cli.PlatformFilter) catalog.Filter {

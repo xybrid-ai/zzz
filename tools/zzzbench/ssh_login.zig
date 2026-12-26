@@ -124,7 +124,7 @@ fn askpassForced() bool {
 
 /// Log in to `host`, unless a live master already serves it. `label` and
 /// `address` name it for the person typing.
-pub fn ensure(gpa: std.mem.Allocator, io: std.Io, host: []const u8, label: []const u8, address: []const u8) !void {
+pub fn ensure(io: std.Io, host: []const u8, label: []const u8, address: []const u8) !void {
     if (controlPath(host) != null) return;
     if (!canPrompt()) {
         tty.diag(
@@ -134,10 +134,10 @@ pub fn ensure(gpa: std.mem.Allocator, io: std.Io, host: []const u8, label: []con
         );
         return error.SshLoginNeeded;
     }
-    try login(gpa, io, host, label, address);
+    try login(io, host, label, address);
 }
 
-fn login(gpa: std.mem.Allocator, io: std.Io, host: []const u8, label: []const u8, address: []const u8) !void {
+fn login(io: std.Io, host: []const u8, label: []const u8, address: []const u8) !void {
     const page = std.heap.page_allocator;
     const socket = try socketPath(io, host);
     // A socket left by a killed bench that had this pid would make the new
@@ -181,7 +181,7 @@ fn login(gpa: std.mem.Allocator, io: std.Io, host: []const u8, label: []const u8
         .stderr = .pipe,
         .pgid = 0,
     });
-    const outcome = awaitLogin(gpa, io, &child) catch |err| {
+    const outcome = awaitLogin(io, &child) catch |err| {
         reclaimTerminal();
         process.cleanup(&child, io);
         return err;
@@ -227,8 +227,7 @@ const Outcome = union(enum) {
 /// Until the master's first line arrives or ssh leaves. ssh's own messages
 /// ("Permission denied, please try again.") are passed on to the terminal
 /// as they come; its prompts go to the terminal directly.
-fn awaitLogin(gpa: std.mem.Allocator, io: std.Io, child: *std.process.Child) !Outcome {
-    _ = gpa;
+fn awaitLogin(io: std.Io, child: *std.process.Child) !Outcome {
     var out_buf: [512]u8 = undefined;
     var out_len: usize = 0;
     var relay: Relay = .{};

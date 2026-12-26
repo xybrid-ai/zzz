@@ -43,6 +43,24 @@ pub fn load(
     return manifests.toOwnedSlice(arena);
 }
 
+/// Say on stderr why `load` failed, with the `diagnostic` it filled in.
+pub fn reportError(err: anyerror, diagnostic: manifest_mod.Diagnostic) void {
+    if (err != error.InvalidManifest) {
+        tty.diag("zzzbench: engine discovery failed: {s}\n", .{@errorName(err)});
+        return;
+    }
+    const problem: std.fmt.Alt(manifest_mod.Diagnostic, writeManifestProblem) = .{ .data = diagnostic };
+    tty.diag("zzzbench: invalid engine manifest {f}\n", .{problem});
+}
+
+/// `FILE:LINE: message (field)`, as far as each is known.
+fn writeManifestProblem(diagnostic: manifest_mod.Diagnostic, writer: *std.Io.Writer) std.Io.Writer.Error!void {
+    try writer.print("{f}", .{tty.safe(diagnostic.source)});
+    if (diagnostic.line > 0) try writer.print(":{d}", .{diagnostic.line});
+    try writer.print(": {s}", .{diagnostic.message()});
+    if (diagnostic.field.len > 0) try writer.print(" ({f})", .{tty.safe(diagnostic.field)});
+}
+
 /// The manifests compiled in, `arena`'s as `load` returns them.
 pub fn loadBuiltins(
     arena: std.mem.Allocator,

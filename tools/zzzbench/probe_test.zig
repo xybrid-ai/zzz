@@ -1,8 +1,7 @@
 //! `--probe-test`: a wire diagnostic that bypasses the TUI entirely.
 //!
 //! Connects to the primary endpoint and each peer, reads Hello, reads
-//! N telemetry frames within a deadline, prints structured PASS/FAIL,
-//! and returns an exit code. Replaces the manual `nc 127.0.0.1 PORT |
+//! N telemetry frames within a deadline, and prints structured PASS/FAIL. Replaces the manual `nc 127.0.0.1 PORT |
 //! xxd` + `cat /proc/net/tcp` dance when setup friction shows up (adb
 //! forward stuck, wrong port, dead probe).
 
@@ -18,9 +17,8 @@ const wire = @import("wire.zig");
 const target_frames: usize = 10;
 const telemetry_deadline_ns: i128 = @as(i128, std.time.ns_per_s) * 2;
 
-/// Returns 0 if every probe passed both Hello and telemetry, 1
-/// otherwise.
-pub fn run(primary_endpoint: []const u8, peers: []const Peer) !u8 {
+/// Whether every probe passed both Hello and telemetry.
+pub fn run(primary_endpoint: []const u8, peers: []const Peer) bool {
     tty.diag("zzzbench probe-test\n===================\n\n", .{});
 
     var passed: usize = 0;
@@ -35,7 +33,7 @@ pub fn run(primary_endpoint: []const u8, peers: []const Peer) !u8 {
     }
 
     tty.diag("overall: {d}/{d} pass\n", .{ passed, total });
-    return if (passed == total) 0 else 1;
+    return passed == total;
 }
 
 /// Test one probe: connect → Hello → N telemetry frames.

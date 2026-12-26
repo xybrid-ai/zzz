@@ -174,7 +174,7 @@ pub fn run(session: *Session) !void {
         // Unexpected}. All three mean the kernel-side poll loop is
         // wedged; restarting the bench is the right move.
         _ = std.posix.poll(pfds[0..npfd], poll_timeout_ms) catch |e| {
-            std.debug.print("\nzzzbench: poll failed: {s}\n", .{@errorName(e)});
+            tty.diag("\nzzzbench: poll failed: {s}\n", .{@errorName(e)});
             return error.PollFailed;
         };
 

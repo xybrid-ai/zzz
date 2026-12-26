@@ -31,17 +31,17 @@ pub fn open(
     var opened: discovery_setup.Result = undefined;
     if (discovery) |wanted| {
         opened = try discover(init.gpa, arena, init.io, workspace_path, init.environ_map, wanted, endpoint, probes, peer_buf);
-        std.debug.print("zzzbench: selected {d} discovered device{s}", .{
-            opened.discovered_count,
-            if (opened.discovered_count == 1) @as([]const u8, "") else "s",
-        });
-        if (opened.bootstrapped_count > 0) {
-            std.debug.print(" ({d} probe{s} bootstrapped)", .{
+        const devices_end = if (opened.discovered_count == 1) "" else "s";
+        if (opened.bootstrapped_count == 0) {
+            tty.diag("zzzbench: selected {d} discovered device{s}\n", .{ opened.discovered_count, devices_end });
+        } else {
+            tty.diag("zzzbench: selected {d} discovered device{s} ({d} probe{s} bootstrapped)\n", .{
+                opened.discovered_count,
+                devices_end,
                 opened.bootstrapped_count,
-                if (opened.bootstrapped_count == 1) @as([]const u8, "") else "s",
+                if (opened.bootstrapped_count == 1) "" else "s",
             });
         }
-        std.debug.print("\n", .{});
     } else {
         for (probes, peer_buf[0..probes.len]) |probe, *peer| peer.* = .{ .label = probe.label, .endpoint = probe.endpoint };
         opened = .{
@@ -153,41 +153,41 @@ pub fn namedDevices(discovery: ?cli.Discovery) []const u8 {
 /// Say on stderr why `open` or a listing failed, and what to do about it.
 pub fn reportError(err: anyerror, named_devices: []const u8) void {
     switch (err) {
-        error.InteractiveSelectionNeedsTty => std.debug.print(
+        error.InteractiveSelectionNeedsTty => tty.diag(
             "zzzbench: device selection needs a terminal; use --devices ID[,ID...] or --all\n",
             .{},
         ),
-        error.DeviceNotFound => std.debug.print(
+        error.DeviceNotFound => tty.diag(
             "zzzbench: --devices contains an unknown id ('{f}'); run `zzzbench devices`\n",
             .{tty.safe(named_devices)},
         ),
-        error.DeviceUnavailable => std.debug.print(
+        error.DeviceUnavailable => tty.diag(
             "zzzbench: selected device is not ready ('{f}'); run `zzzbench devices` to inspect its transport state\n",
             .{tty.safe(named_devices)},
         ),
-        error.AdbMissing => std.debug.print("zzzbench: Android discovery requires `adb` on PATH\n", .{}),
-        error.AdbDevicesFailed => std.debug.print("zzzbench: `adb devices -l` failed\n", .{}),
-        error.DevicectlMissing => std.debug.print("zzzbench: iOS discovery requires `xcrun devicectl`\n", .{}),
-        error.DevicectlDevicesFailed => std.debug.print("zzzbench: `xcrun devicectl list devices` failed\n", .{}),
-        error.NoDevices, error.NoDevicesSelected => std.debug.print(
+        error.AdbMissing => tty.diag("zzzbench: Android discovery requires `adb` on PATH\n", .{}),
+        error.AdbDevicesFailed => tty.diag("zzzbench: `adb devices -l` failed\n", .{}),
+        error.DevicectlMissing => tty.diag("zzzbench: iOS discovery requires `xcrun devicectl`\n", .{}),
+        error.DevicectlDevicesFailed => tty.diag("zzzbench: `xcrun devicectl list devices` failed\n", .{}),
+        error.NoDevices, error.NoDevicesSelected => tty.diag(
             "zzzbench: no selectable devices found; run `zzzbench devices` to inspect discovery\n",
             .{},
         ),
-        error.TooManyDevices => std.debug.print(
+        error.TooManyDevices => tty.diag(
             "zzzbench: selection exceeds the five-device dashboard limit\n",
             .{},
         ),
-        error.SelectionCancelled => std.debug.print("zzzbench: device selection cancelled\n", .{}),
-        error.ProbeBootstrapFailed => std.debug.print(
+        error.SelectionCancelled => tty.diag("zzzbench: device selection cancelled\n", .{}),
+        error.ProbeBootstrapFailed => tty.diag(
             "zzzbench: Android probe launch did not pass its Hello handshake; inspect the workspace probe.log under /data/local/tmp/zzz-*\n",
             .{},
         ),
-        error.IncompatibleProbeRunning => std.debug.print(
+        error.IncompatibleProbeRunning => tty.diag(
             "zzzbench: another probe is still holding this Android port. It does not match\n" ++
                 "  the supplied runtime, so it cannot be reused for this benchmark.\n" ++
                 "  Stop it on the device and retry, or rerun with --replace-probe to stop it.\n",
             .{},
         ),
-        else => std.debug.print("zzzbench: device setup failed: {s}\n", .{@errorName(err)}),
+        else => tty.diag("zzzbench: device setup failed: {s}\n", .{@errorName(err)}),
     }
 }

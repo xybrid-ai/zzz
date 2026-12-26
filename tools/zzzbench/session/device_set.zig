@@ -12,7 +12,6 @@ const model_sync = @import("../model_sync.zig");
 const run_policy = @import("../run_policy.zig");
 const ssh_login = @import("../ssh_login.zig");
 const ssh_transport = @import("../ssh_transport.zig");
-const wire = @import("../wire.zig");
 const Peer = @import("../peer.zig").Peer;
 const RunPolicy = run_policy.RunPolicy;
 

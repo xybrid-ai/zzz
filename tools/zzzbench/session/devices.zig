@@ -47,7 +47,7 @@ pub fn loginAgain(session: *Session) void {
     for (0..session.devices.count()) |index| {
         const ep = ssh_transport.parse(session.devices.endpointFor(index)) catch continue;
         if (ssh_login.state(ep.host) != .gone) continue;
-        ssh_login.ensure(session.allocator, session.io, ep.host, ep.host, "") catch |err| {
+        ssh_login.ensure(session.io, ep.host, ep.host, "") catch |err| {
             session.ui.flashFmt("{s}: login {s}", .{ ep.host, if (err == error.SshLoginCancelled) "cancelled" else "failed" });
             continue;
         };

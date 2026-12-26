@@ -21,8 +21,6 @@ const table = @import("comparison/table.zig");
 const tty = @import("tty.zig");
 const comparison_screen = @import("ui/comparison_screen.zig");
 
-pub const reportEngineRegistryError = prepare.reportEngineRegistryError;
-
 /// The headless half of `--vs`: resolve manifests, run the comparison on
 /// one probe, and print the same `result.json` the receipt holds.
 ///

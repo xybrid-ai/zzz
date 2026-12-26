@@ -46,6 +46,7 @@ const ssh_check_worker = @import("ssh_check_worker.zig");
 const ssh_client = @import("ssh_client.zig");
 const ssh_login = @import("ssh_login.zig");
 const ssh_transport = @import("ssh_transport.zig");
+const tty = @import("tty.zig");
 const Peer = @import("peer.zig").Peer;
 
 /// Exits with a `cli.ExitStatus` code. An error nothing below explains is
@@ -79,7 +80,7 @@ fn bench(init: std.process.Init) !cli.ExitStatus {
 
     if (args.len > 1 and std.mem.eql(u8, args[1], ssh_check_worker.flag)) {
         ssh_check_worker.run(allocator, init.io, args[2..]) catch |err| {
-            std.debug.print("zzzbench SSH check worker: {s}\n", .{@errorName(err)});
+            tty.diag("zzzbench SSH check worker: {s}\n", .{@errorName(err)});
             ssh_transport.shutdownAll(ssh_transport.shutdown_wait_ns);
             ssh_check_worker.reportError(init.io, err);
             return .setup;
@@ -111,7 +112,7 @@ fn bench(init: std.process.Init) !cli.ExitStatus {
 
 fn printUsage(io: std.Io) !cli.ExitStatus {
     var stdout_buf: [1024]u8 = undefined;
-    var stdout = std.Io.File.stdout().writer(io, &stdout_buf);
+    var stdout = tty.output(io, &stdout_buf);
     try stdout.interface.writeAll(cli.usage);
     try stdout.interface.flush();
     return .success;
@@ -119,7 +120,7 @@ fn printUsage(io: std.Io) !cli.ExitStatus {
 
 fn showLogos() cli.ExitStatus {
     logos_preview.run() catch |e| {
-        std.debug.print("zzzbench --logos: {s}\n", .{@errorName(e)});
+        tty.diag("zzzbench --logos: {s}\n", .{@errorName(e)});
         return .setup;
     };
     return .success;
@@ -130,7 +131,7 @@ fn checkSsh(init: std.process.Init, check: cli.SshCheck) cli.ExitStatus {
     // Exit 1 is reserved for a failed lifecycle assertion; a check that
     // could not finish is incomplete.
     const code = ssh_check.run(init, check.host, check.json) catch |err| {
-        std.debug.print("zzzbench ssh check: {s}\n", .{@errorName(err)});
+        tty.diag("zzzbench ssh check: {s}\n", .{@errorName(err)});
         return .setup;
     };
     return .fromCode(code);
@@ -145,11 +146,7 @@ fn testProbes(init: std.process.Init, targets: cli.ProbeTest) !cli.ExitStatus {
         open_devices.reportError(err, open_devices.namedDevices(targets.discovery));
         return open_devices.failureStatus(err);
     };
-    const code = probe_test.run(opened.endpoint, peer_buf[0..opened.peer_count]) catch |e| {
-        std.debug.print("zzzbench probe-test: {s}\n", .{@errorName(e)});
-        return .setup;
-    };
-    return .fromCode(code);
+    return if (probe_test.run(opened.endpoint, peer_buf[0..opened.peer_count])) .success else .failed;
 }
 
 fn compareEngines(
@@ -182,7 +179,7 @@ fn compareEngines(
 /// is reported by what needs it.
 fn findSsh(init: std.process.Init) bool {
     const client = ssh_client.Client.init(init.arena.allocator(), init.io, init.environ_map.get("PATH")) catch |err| {
-        std.debug.print("zzzbench: ssh lookup failed: {s}\n", .{@errorName(err)});
+        tty.diag("zzzbench: ssh lookup failed: {s}\n", .{@errorName(err)});
         return false;
     };
     ssh_transport.setClient(client);

@@ -75,11 +75,6 @@ pub fn diag(comptime fmt: []const u8, args: anytype) void {
     filter.interface.print(fmt, args) catch return;
 }
 
-/// `diag` for callers that expect an error from it.
-pub fn diagLine(comptime fmt: []const u8, args: anytype) error{}!void {
-    diag(fmt, args);
-}
-
 /// Passes on what is written to `interface`, but for what a terminal acts on;
 /// newlines stay. Unbuffered, so each value `std.fmt` writes arrives whole. A
 /// character split between two writes would come out as `?`, never as it is.
@@ -214,7 +209,7 @@ test "a stderr nobody reads any more does not stop whoever reports" {
     _ = std.c.close(unread[0]);
     _ = std.c.dup2(unread[1], std.posix.STDERR_FILENO);
     _ = std.c.close(unread[1]);
-    try diagLine("zzzbench: {s}\n", .{"x" ** 6000});
+    diag("zzzbench: {s}\n", .{"x" ** 6000});
 }
 
 test "quoted text keeps its lines, marked, and says how much of it is missing" {

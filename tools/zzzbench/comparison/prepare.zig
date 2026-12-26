@@ -92,7 +92,7 @@ pub fn prepareComparison(
         .config_home = environ.get("XDG_CONFIG_HOME"),
         .engine_dirs = opts.engine_dirs.slice(),
     }, &diagnostic) catch |err| {
-        reportEngineRegistryError(err, diagnostic);
+        engine_registry.reportError(err, diagnostic);
         return error.InvalidManifest;
     };
 
@@ -303,7 +303,7 @@ fn sshComparisonModel(
     endpoint: []const u8,
     wanted: []const u8,
 ) ![]const u8 {
-    const model = model_catalog.inspect(gpa, arena, wanted, .config) catch |err| switch (err) {
+    const model = model_catalog.inspect(arena, wanted, .config) catch |err| switch (err) {
         error.OutOfMemory, error.Canceled => |e| return e,
         else => return wanted,
     };
@@ -537,21 +537,4 @@ fn formatStamp(buf: []u8, unix_seconds: i64) []const u8 {
         time_of_day.getMinutesIntoHour(),
         time_of_day.getSecondsIntoMinute(),
     }) catch "00000000-000000";
-}
-
-pub fn reportEngineRegistryError(err: anyerror, diagnostic: engine_manifest.Diagnostic) void {
-    if (err != error.InvalidManifest) {
-        tty.diag("zzzbench: engine discovery failed: {s}\n", .{@errorName(err)});
-        return;
-    }
-    const problem: std.fmt.Alt(engine_manifest.Diagnostic, writeManifestProblem) = .{ .data = diagnostic };
-    tty.diag("zzzbench: invalid engine manifest {f}\n", .{problem});
-}
-
-/// `FILE:LINE: message (field)`, as far as each is known.
-fn writeManifestProblem(diagnostic: engine_manifest.Diagnostic, writer: *std.Io.Writer) std.Io.Writer.Error!void {
-    try writer.print("{f}", .{tty.safe(diagnostic.source)});
-    if (diagnostic.line > 0) try writer.print(":{d}", .{diagnostic.line});
-    try writer.print(": {s}", .{diagnostic.message()});
-    if (diagnostic.field.len > 0) try writer.print(" ({f})", .{tty.safe(diagnostic.field)});
 }
