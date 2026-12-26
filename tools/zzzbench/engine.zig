@@ -281,17 +281,16 @@ pub const Runner = struct {
     pub const idle_ns = 300 * std.time.ns_per_s;
     pub const finish_ns = 5 * std.time.ns_per_s;
 
-    /// Child.wait closes the pipes, so reap separately and leave them
-    /// available to the dashboard. Only stop() can wait on a live pid.
+    /// How the engine ended, or null while it runs. Its pipes stay open, for
+    /// what it left in them. One that cannot be waited for has ended as
+    /// `.unknown`.
     pub fn pollExit(self: *Runner) ?std.process.Child.Term {
         const child = &self.child.?;
-        const pid = child.id orelse return self.term;
-        var status: c_int = undefined;
-        const result = std.c.waitpid(pid, &status, std.posix.W.NOHANG);
-        if (result == 0) return null;
-        if (result == -1 and std.posix.errno(result) == .INTR) return null;
-        child.id = null;
-        self.term = if (result == pid) std.Io.Threaded.statusToTerm(@bitCast(status)) else .{ .unknown = 0 };
+        if (child.id == null) return self.term;
+        self.term = process.poll(child) catch unknown: {
+            child.id = null;
+            break :unknown .{ .unknown = 0 };
+        };
         return self.term;
     }
 
@@ -738,6 +737,34 @@ test "stopping an engine that ignores the request ends and reaps it" {
     try std.testing.expect(process.now() - started < std.time.ns_per_s);
     try std.testing.expect(!runner.isRunning());
     try tool.expectNothingLeft();
+}
+
+test "an engine's exit is kept, and one that cannot be waited for ends as unknown" {
+    const io = std.testing.io;
+    var tool: StandIn = try .init("engine", "echo ready; exit 3");
+    defer tool.deinit();
+    for ([_]struct { reaped_elsewhere: bool, term: std.process.Child.Term }{
+        .{ .reaped_elsewhere = false, .term = .{ .exited = 3 } },
+        .{ .reaped_elsewhere = true, .term = .{ .unknown = 0 } },
+    }) |case| {
+        var runner: Runner = .{ .allocator = std.testing.allocator, .io = io };
+        runner.child = try process.spawn(io, .{ .argv = &.{"engine"}, .environ_map = &tool.environ, .stdin = .ignore, .stdout = .pipe, .stderr = .pipe });
+        defer runner.stop();
+        if (case.reaped_elsewhere) {
+            var other = runner.child.?;
+            _ = try process.wait(&other, io, .within(10 * std.time.ns_per_s));
+        }
+        const limits: process.Limits = .within(10 * std.time.ns_per_s);
+        while (runner.pollExit() == null) {
+            try limits.check();
+            try std.Io.sleep(io, .fromMilliseconds(5), .awake);
+        }
+        try std.testing.expectEqual(case.term, runner.pollExit().?);
+        // Its last words are still in the pipe.
+        var said: [6]u8 = undefined;
+        try std.testing.expectEqual(said.len, try std.posix.read(runner.child.?.stdout.?.handle, &said));
+        try std.testing.expectEqualStrings("ready\n", &said);
+    }
 }
 
 test "the build mode is read out of the engine's own banner" {
