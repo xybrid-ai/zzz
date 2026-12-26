@@ -51,7 +51,7 @@ const Columns = struct {
         const open: Columns = .{ .rounds = @max(rounds_min, 2 * rounds) };
         if (open.label + open.rounds + open.metric + metric_shown + note <= content_w) return open;
         // Closed up, the label takes what is left: the figures are what the
-        // screen is for, and the table printed at the end has the label whole.
+        // screen is for.
         var closed: Columns = .{ .rounds = rounds_min, .metric = metric_shown + 1 };
         if (2 * rounds > rounds_min) {
             closed.round = 1;
