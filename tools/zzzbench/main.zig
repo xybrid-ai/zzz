@@ -96,7 +96,7 @@ fn bench(init: std.process.Init) !cli.ExitStatus {
     const argv0: []const u8 = if (args.len > 0) args[0] else "";
     return switch (command) {
         .help => printUsage(init.io),
-        .logos => showLogos(),
+        .logos => showLogos(init.io),
         .dashboard => |wanted| if (findSsh(init)) dashboard_command.run(init, argv0, wanted) else .setup,
         // `--vs` on the dashboard is the same coordinator with a screen in
         // front of it, not a second implementation.
@@ -118,8 +118,8 @@ fn printUsage(io: std.Io) !cli.ExitStatus {
     return .success;
 }
 
-fn showLogos() cli.ExitStatus {
-    logos_preview.run() catch |e| {
+fn showLogos(io: std.Io) cli.ExitStatus {
+    logos_preview.run(io) catch |e| {
         tty.diag("zzzbench --logos: {s}\n", .{@errorName(e)});
         return .setup;
     };
