@@ -1043,9 +1043,10 @@ const Session = struct {
     /// `reconnecting` throughout, which is the honest account of why
     /// the chart is not moving.
     fn sampleLanes(self: *Session) void {
-        const rate = if (self.engine.progress.isRunning() and
-            engine_mod.validTokS(self.engine.tok_s)) self.engine.tok_s else 0;
-        self.tok_lane.push(rate);
+        // What the run reports, not `engine.tok_s`: until a run replaces it,
+        // that may be a rate typed with `--engine`.
+        const progress = &self.engine.progress;
+        self.tok_lane.push(if (progress.isRunning()) progress.decode_tok_s else 0);
         const util = self.current.cpu_util_pct[0];
         self.prime_lane.push(if (std.math.isFinite(util)) util else 0);
     }
@@ -1068,7 +1069,7 @@ const Session = struct {
     /// `Runner.stop()` only clears the child; `engine.progress` keeps
     /// its last mid-run values, so `isRunning()` stays true. The title
     /// bar then reads `decoding` forever, and — since the decode lane
-    /// samples `engine.tok_s` on every telemetry tick — the chart goes
+    /// samples the run's rate on every telemetry tick — the chart goes
     /// on extending a flat line at the final rate with no engine
     /// behind it.
     /// The host-local engine went away without a final report — it
@@ -3413,6 +3414,28 @@ test "both hero lanes advance on every telemetry frame, whatever load it carries
         try std.testing.expectEqual(ticks, session.tok_lane.count);
         try std.testing.expectEqual(ticks, session.prime_lane.count);
     }
+}
+
+test "a rate typed with --engine is never drawn as what the engine did" {
+    var environ: std.process.Environ.Map = .init(std.testing.allocator);
+    defer environ.deinit();
+    const typed: engine_mod.Engine = .{ .name = "zzz", .tok_s = 999.25 };
+    var session = Session.init(.{ .endpoint = "tcp:8000", .engine = typed }, &.{}, &.{}, std.testing.allocator, std.testing.io, "/workspace", "/cache", &environ);
+    // A run this dashboard did not start, met in its prefill.
+    var report: proto.EngineReport = .{ .phase = engine_mod.phase_prefill, .ts_ns = 1, .token_index = 0, .tokens_total = 64, .decode_tok_s = 0, .prefill_tok_s = 0 };
+    session.applyFrame(.{ .engine_report = report });
+    session.applyFrame(.{ .telemetry = proto.sentinelFrame(1) });
+    try std.testing.expect(session.engine.progress.isRunning());
+    try std.testing.expectEqual(1, session.tok_lane.count);
+    try std.testing.expectEqual(0, session.tok_lane.maxRecent(2));
+
+    report.phase = engine_mod.phase_decode;
+    report.token_index = 8;
+    report.decode_tok_s = 30;
+    session.applyFrame(.{ .engine_report = report });
+    session.applyFrame(.{ .telemetry = proto.sentinelFrame(2) });
+    try std.testing.expectEqual(2, session.tok_lane.count);
+    try std.testing.expectEqual(30, session.tok_lane.maxRecent(2));
 }
 
 test "a second r abandons a comparison whose device never reports" {
