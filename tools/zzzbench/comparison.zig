@@ -347,16 +347,17 @@ fn runOnce(
         .recorder = recorder,
         .invocation = invocation,
     };
-    const outcome = transport.execute(transport.context, invocation, feed.sink()) catch {
+    const outcome = transport.execute(transport.context, invocation, feed.sink()) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
         // The run never reached a verdict: the probe went away, or the
         // client's ceiling fired. Not a measurement, and not the
         // engine's fault — recorded as its own kind of failure.
-        return .{
+        else => return .{
             .round = invocation.round,
             .measured = invocation.round > 0,
             .failure = .transport,
             .reason = "transport",
-        };
+        },
     };
 
     var repetition: Repetition = .{
@@ -552,30 +553,39 @@ fn aggregate(arm: *ArmResult, policy: Policy, profile: Profile) void {
     // happened to report prefill is a different measurement than the one
     // the policy asked for.
     if (prefill_count == valid and arm.prefill_ratio_reason == null) {
-        arm.prefill_tps = combine(prefill[0..valid], policy.stat);
-        arm.prefill_stats = measurement_stats.summarize(prefill[0..valid]);
-        arm.prefill_ratio_reason = unverified(profile, policy, prefill_work.?, .prefill);
+        if (combine(prefill[0..valid], policy.stat)) |rate| {
+            arm.prefill_tps = rate;
+            arm.prefill_stats = measurement_stats.summarize(prefill[0..valid]);
+            arm.prefill_ratio_reason = unverified(profile, policy, prefill_work.?, .prefill);
+        } else arm.prefill_ratio_reason = "rate out of range";
     }
     if (decode_count == valid and arm.decode_ratio_reason == null) {
-        arm.decode_tps = combine(decode[0..valid], policy.stat);
-        arm.decode_stats = measurement_stats.summarize(decode[0..valid]);
-        arm.decode_ratio_reason = unverified(profile, policy, decode_work.?, .decode);
+        if (combine(decode[0..valid], policy.stat)) |rate| {
+            arm.decode_tps = rate;
+            arm.decode_stats = measurement_stats.summarize(decode[0..valid]);
+            arm.decode_ratio_reason = unverified(profile, policy, decode_work.?, .decode);
+        } else arm.decode_ratio_reason = "rate out of range";
     }
 }
 
-fn combine(values: []const f64, stat: Stat) f64 {
-    switch (stat) {
-        .mean => {
-            var total: f64 = 0;
-            for (values) |value| total += value;
-            return total / @as(f64, @floatFromInt(values.len));
-        },
-        .best => {
-            var best = values[0];
-            for (values[1..]) |value| best = @max(best, value);
-            return best;
-        },
+/// Null when the result is no rate: every value is finite and positive, but
+/// an adapter can report ones whose sum is not, and JSON has no infinity.
+fn combine(values: []const f64, stat: Stat) ?f64 {
+    var total: f64 = 0;
+    var best = values[0];
+    for (values) |value| {
+        total += value;
+        best = @max(best, value);
     }
+    const rate = switch (stat) {
+        .mean => total / @as(f64, @floatFromInt(values.len)),
+        .best => best,
+    };
+    return if (finitePositive(rate)) rate else null;
+}
+
+fn finitePositive(value: f64) bool {
+    return std.math.isFinite(value) and value > 0;
 }
 
 /// Compare each phase to the same reference workload. Equal rates,
@@ -616,7 +626,12 @@ fn ratio(value: ?f64, base: ?f64, reason: *?[]const u8, baseline_reason: ?[]cons
         reason.* = baseline_reason orelse "missing baseline";
         return null;
     }
-    return numerator / base.?;
+    const quotient = numerator / base.?;
+    if (!finitePositive(base.?) or !finitePositive(quotient)) {
+        reason.* = "ratio out of range";
+        return null;
+    }
+    return quotient;
 }
 
 /// The `result.json` schema, shared by the receipt on disk and by
@@ -1606,4 +1621,58 @@ test "failure labels are the ones stored receipts use" {
     const failures = std.enums.values(Failure);
     try testing.expectEqual(labels.len, failures.len);
     for (labels, failures) |label, failure| try testing.expectEqualStrings(label, failure.label());
+}
+
+test "a mean beyond the range of f64 is withheld, not written as infinity" {
+    var reps = [_]Repetition{
+        .{ .round = 1, .measured = true, .sample = .{ .prefill_tps = 100, .decode_tps = 1.7e308 } },
+        .{ .round = 2, .measured = true, .sample = .{ .prefill_tps = 120, .decode_tps = 1.7e308 } },
+    };
+    var arms = [_]ArmResult{.{ .id = "test", .label = "test", .fidelity = .summary, .repetitions = &reps }};
+    aggregate(&arms[0], .{ .reps = 2 }, .zzz);
+    try testing.expectEqual(110, arms[0].prefill_tps.?);
+    try testing.expect(arms[0].decode_tps == null and arms[0].decode_stats == null);
+    try testing.expectEqualStrings("rate out of range", arms[0].decode_ratio_reason.?);
+
+    var json: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer json.deinit();
+    try writeJson(&json.writer, .{ .run_id = 1, .device = "d", .model_path = "m", .model_sha256 = "", .policy = .{ .reps = 2 }, .arms = &arms });
+    try testing.expect(try std.json.validate(testing.allocator, json.written()));
+}
+
+test "a ratio needs a baseline it can divide by" {
+    const Case = struct { value: f64, base: f64, ratio: ?f64 };
+    for ([_]Case{
+        .{ .value = 30, .base = 20, .ratio = 1.5 },
+        .{ .value = 30, .base = 0, .ratio = null },
+        .{ .value = 30, .base = std.math.nan(f64), .ratio = null },
+        .{ .value = 30, .base = std.math.inf(f64), .ratio = null },
+        .{ .value = 1e308, .base = 1e-45, .ratio = null },
+    }) |case| {
+        var arms = [_]ArmResult{
+            .{ .id = "zzz", .label = "zzz", .fidelity = .streaming, .repetitions = &.{}, .decode_tps = case.base },
+            .{ .id = "other", .label = "other", .fidelity = .summary, .repetitions = &.{}, .decode_tps = case.value },
+        };
+        applyRatios(&arms);
+        try testing.expectEqual(case.ratio, arms[1].decode_ratio);
+        try testing.expectEqual(case.ratio == null, arms[1].decode_ratio_reason != null);
+    }
+}
+
+test "running out of memory ends the comparison; a lost probe only fails its repetition" {
+    const Broken = struct {
+        fn execute(context: *anyopaque, _: Invocation, _: exec_client.Sink) anyerror!exec_client.Outcome {
+            const err: *const anyerror = @ptrCast(@alignCast(context));
+            return err.*;
+        }
+    };
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const plan = testPlan(.{ .reps = 1, .warmup = false });
+    var err: anyerror = error.OutOfMemory;
+    const transport: Transport = .{ .context = @ptrCast(&err), .execute = Broken.execute };
+    try testing.expectError(error.OutOfMemory, execute(arena.allocator(), plan, transport, null));
+    err = error.ProbeGone;
+    const lost = try execute(arena.allocator(), plan, transport, null);
+    try testing.expectEqual(Failure.transport, lost.arms[0].repetitions[0].failure);
 }
