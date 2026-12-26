@@ -227,7 +227,14 @@ fn bench(init: std.process.Init) !cli.ExitStatus {
         // `bin/zzz` is an `apple_m1` build, which the engine's own feature
         // guard refuses on a Mac with i8mm: those take the bundle's i8mm one.
         if (bundle.hostTier()) |tier| {
-            if (bundle.hostEngine(init.arena.allocator(), init.io, exe_path, workspace_path, tier) catch null) |path| opts.engine_bin = path;
+            const bundled = bundle.hostEngine(init.arena.allocator(), init.io, exe_path, workspace_path, tier) catch |err| switch (err) {
+                error.OutOfMemory, error.Canceled => |e| {
+                    std.debug.print("zzzbench: engine lookup failed: {s}\n", .{@errorName(e)});
+                    return .setup;
+                },
+                else => null,
+            };
+            if (bundled) |path| opts.engine_bin = path;
         }
         if (opts.engine_bin.len == 0) {
             if (engine_mod.defaultBin(init.io, exe_path, workspace_path, null, &engine_bin_buf)) |p| opts.engine_bin = p;
@@ -326,7 +333,14 @@ fn bench(init: std.process.Init) !cli.ExitStatus {
     // refused here, where the reason can be read; at `r` the other devices
     // would start and the Mac would quietly not.
     if (opts.engine_bin.len > 0 and hostSelected(model_target_buf[0..model_target_count])) {
-        if (engine_mod.hostMismatch(allocator, init.io, opts.engine_bin) catch null) |fit| {
+        const mismatch = engine_mod.hostMismatch(allocator, init.io, opts.engine_bin) catch |err| switch (err) {
+            error.OutOfMemory, error.Canceled => |e| {
+                std.debug.print("zzzbench: engine check failed: {s}\n", .{@errorName(e)});
+                return .setup;
+            },
+            else => null,
+        };
+        if (mismatch) |fit| {
             std.debug.print(
                 "zzzbench: this Mac's engine ({s}) is built for {s} CPUs but this Mac is {s}; {s}. {s}\n",
                 .{

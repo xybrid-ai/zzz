@@ -279,12 +279,37 @@ fn sshComparisonModel(
     endpoint: []const u8,
     wanted: []const u8,
 ) ![]const u8 {
-    const model = model_catalog.inspect(gpa, arena, wanted, .config) catch return wanted;
+    const model = model_catalog.inspect(gpa, arena, wanted, .config) catch |err| switch (err) {
+        error.OutOfMemory, error.Canceled => |e| return e,
+        else => return wanted,
+    };
     const cache_root = try model_sync.cacheRoot(arena, workspace_path, environ);
     const targets = [_]model_sync.Target{.{ .kind = .ssh, .endpoint = endpoint }};
     var log: SyncPhaseLog = .{};
     const prepared = try model_sync.prepare(gpa, arena, io, workspace_path, cache_root, &targets, model, log.reporter());
     return prepared.paths[0];
+}
+
+test "a local model that cannot be read for want of memory is not a path on the device" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    // The smallest GGUF: version 3, no tensors, no metadata.
+    try tmp.dir.writeFile(io, .{ .sub_path = "Demo-1B-Q4_0.gguf", .data = "GGUF" ++ "\x03\x00\x00\x00" ++ "\x00" ** 16 });
+    const path = try tmp.dir.realPathFileAlloc(io, "Demo-1B-Q4_0.gguf", gpa);
+    defer gpa.free(path);
+    var environ: std.process.Environ.Map = .init(gpa);
+    defer environ.deinit();
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    // The path, name, quantization and architecture `inspect` copies.
+    for (0..4) |fail_index| {
+        var no_memory = std.testing.FailingAllocator.init(arena_state.allocator(), .{ .fail_index = fail_index });
+        try std.testing.expectError(error.OutOfMemory, sshComparisonModel(gpa, no_memory.allocator(), io, &environ, "/workspace", "ssh:example-pi", path));
+    }
+    const remote = "/srv/models/Demo-1B-Q4_0.gguf";
+    try std.testing.expectEqualStrings(remote, try sshComparisonModel(gpa, arena_state.allocator(), io, &environ, "/workspace", "ssh:example-pi", remote));
 }
 
 /// Model sync for a headless `compare`: one stderr line per phase it
