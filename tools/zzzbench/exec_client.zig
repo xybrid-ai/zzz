@@ -15,6 +15,7 @@ const std = @import("std");
 const proto = @import("proto");
 const net = @import("net_compat");
 const time_compat = @import("time_compat");
+const wire = @import("wire.zig");
 
 pub const Error = error{
     /// The probe did not advertise `exec_enabled`; it was started
@@ -263,6 +264,7 @@ fn receive(conn: *Connection, options: Options, sink: Sink, until: enum { accept
             if (conn.used < span) break;
             const frame = conn.buf[0..span];
             defer conn.consume(span);
+            if (!wire.knownVersion(frame)) return error.Desync;
 
             const accepted = conn.accepted_run_id == options.run_id;
             switch (std.mem.readInt(u32, frame[0..4], .little)) {
@@ -284,7 +286,7 @@ fn receive(conn: *Connection, options: Options, sink: Sink, until: enum { accept
                     }
                 },
                 proto.exec_event_magic => {
-                    const event: *const proto.ExecEvent = @ptrCast(@alignCast(frame.ptr));
+                    const event = try readEvent(frame);
                     if (event.run_id == options.run_id) {
                         switch (event.kind) {
                             // Accepted is not terminal: it is the probe
@@ -343,6 +345,16 @@ fn receive(conn: *Connection, options: Options, sink: Sink, until: enum { accept
         if (n == 0) return error.ProbeGone;
         conn.used += n;
     }
+}
+
+/// `kind` and `reason` are exhaustive, so a byte that names neither is
+/// refused before the event is read through its struct.
+fn readEvent(frame: []const u8) error{Desync}!*const proto.ExecEvent {
+    const kind = frame[@offsetOf(proto.ExecEvent, "kind")];
+    const reason = frame[@offsetOf(proto.ExecEvent, "reason")];
+    if (std.enums.fromInt(proto.ExecEvent.Kind, kind) == null) return error.Desync;
+    if (std.enums.fromInt(proto.ExecEvent.Reason, reason) == null) return error.Desync;
+    return @ptrCast(@alignCast(frame.ptr));
 }
 
 /// How long to wait for a device that another bench's run holds.
@@ -1272,4 +1284,93 @@ test "a probe with no readable sensors reports absent, not zero" {
     // these together would read as a stone-cold device.
     try testing.expect(!outcome.telemetry.sawSocTemp());
     try testing.expect(!outcome.telemetry.sawPower());
+}
+
+test "an exec run is spoken in known bytes" {
+    var probe = try FakeProbe.init();
+    defer probe.deinit();
+    const options: Options = .{
+        .run_id = 42,
+        .timeout_ms = 5000,
+        .argv = &.{ "/bin/true", "x" },
+        .environment = &.{"A=b c"},
+        .client_deadline_ms = 2000,
+        .metrics = true,
+    };
+    const run_id = "\x2a\x00\x00\x00\x00\x00\x00\x00";
+    var sent: [256]u8 = undefined;
+    try sendRequest(&probe.client, options);
+    try testing.expectEqualSlices(
+        u8,
+        "Ezzz" ++ "\x01\x00" ++ "\x01\x00" ++ "\x15\x00\x00\x00" ++ "\x88\x13\x00\x00" ++ run_id ++
+            "\x02\x00" ++ "\x01\x00" ++ "\x00" ** 4 ++
+            "\x09\x00" ++ "/bin/true" ++ "\x01\x00" ++ "x" ++ "\x05\x00" ++ "A=b c" ++ "\x00" ** 3,
+        sent[0..try std.posix.read(probe.fd, &sent)],
+    );
+
+    const accepted = "Vzzz" ++ "\x01\x00" ++ "\x01\x00" ++ run_id ++ "\x00" ** 16;
+    const stdout = "Ozzz" ++ "\x01\x00" ++ "\x01\x00" ++ "\x03\x00\x00\x00" ++ "\x00\x00\x00\x00" ++ run_id ++ "out" ++ "\x00" ** 5;
+    const stderr = "Ozzz" ++ "\x01\x00" ++ "\x02\x00" ++ "\x08\x00\x00\x00" ++ "\x01\x00\x00\x00" ++ run_id ++ "8 bytes\n";
+    const timed_out = "Vzzz" ++ "\x01\x00" ++ "\x03\x05" ++ run_id ++
+        "\x15\xcd\x5b\x07\x00\x00\x00\x00" ++ "\xff\xff\xff\xff" ++ "\x09\x00" ++ "\x00\x00";
+    try probe.sendBytes(accepted ++ stdout ++ stderr ++ timed_out);
+    var capture: Capture = .{};
+    defer capture.deinit();
+    const outcome = try receive(&probe.client, options, capture.sink(), .terminal);
+    try testing.expectEqualStrings("out", capture.stdout.items);
+    try testing.expectEqualStrings("8 bytes\n", capture.stderr.items);
+    try testing.expectEqual(proto.ExecEvent.Kind.exited, outcome.kind);
+    try testing.expectEqual(proto.ExecEvent.Reason.timeout, outcome.reason);
+    try testing.expectEqual(123_456_789, outcome.elapsed_ns);
+    try testing.expectEqual(-1, outcome.exit_code);
+    try testing.expectEqual(9, outcome.signal);
+    try testing.expectEqual(0, outcome.out_of_order);
+
+    try cancel(probe.client.fd, 42);
+    try testing.expectEqualSlices(
+        u8,
+        "Czzz" ++ "\x01\x00" ++ "\x00\x00" ++ run_id ++ "\x00" ** 8,
+        sent[0..try std.posix.read(probe.fd, &sent)],
+    );
+}
+
+fn expectDesync(frame: []const u8) !void {
+    var probe = try FakeProbe.init();
+    defer probe.deinit();
+    const options: Options = .{ .run_id = 1, .timeout_ms = 1000, .argv = &.{"/bin/test"}, .client_deadline_ms = 2000 };
+    try probe.sendEvent(.{ .kind = .accepted, .run_id = 1 });
+    try probe.sendBytes(frame);
+    try probe.sendEvent(.{ .kind = .exited, .run_id = 1 });
+    try testing.expectError(error.Desync, run(&probe.client, options, discard));
+    try testing.expect(probe.client.desynced);
+}
+
+test "an exec event with an undefined kind or reason is a desync" {
+    const event: proto.ExecEvent = .{ .kind = .exited, .run_id = 1 };
+    const kind_at = 6;
+    const reason_at = 7;
+    for ([_]struct { usize, u8 }{ .{ kind_at, 0 }, .{ kind_at, 5 }, .{ kind_at, 255 }, .{ reason_at, 10 }, .{ reason_at, 255 } }) |case| {
+        var bytes = std.mem.asBytes(&event).*;
+        bytes[case[0]] = case[1];
+        try expectDesync(&bytes);
+    }
+}
+
+test "an exec client skips no frame of a version it does not know" {
+    const event: proto.ExecEvent = .{ .kind = .exited, .run_id = 1 };
+    // Hello and the engine report are frames this client otherwise skips.
+    for ([_][]const u8{
+        std.mem.asBytes(&event),
+        std.mem.asBytes(&proto.sentinelFrame(1)),
+        std.mem.asBytes(&proto.ExecMetrics{ .run_id = 1 }),
+        std.mem.asBytes(&proto.Hello{}),
+        std.mem.asBytes(&proto.EngineReport{ .ts_ns = 1, .token_index = 0, .tokens_total = 0, .decode_tok_s = 0, .prefill_tok_s = 0 }),
+    }) |frame| {
+        var bytes: [@sizeOf(proto.ExecMetrics)]u8 = undefined;
+        @memcpy(bytes[0..frame.len], frame);
+        for ([_]u16{ 0, 2 }) |version| {
+            std.mem.writeInt(u16, bytes[4..6], version, .little);
+            try expectDesync(bytes[0..frame.len]);
+        }
+    }
 }

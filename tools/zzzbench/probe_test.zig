@@ -97,7 +97,7 @@ fn testOne(label: []const u8, endpoint: []const u8) !bool {
 
     switch (result.status) {
         .desync => {
-            try tty.diagLine("  telemetry  FAIL desync (bad magic)\n  status     FAIL\n\n", .{});
+            try tty.diagLine("  telemetry  FAIL desync (unknown frame)\n  status     FAIL\n\n", .{});
             return false;
         },
         .timeout => {
