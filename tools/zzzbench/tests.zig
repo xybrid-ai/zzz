@@ -39,6 +39,7 @@ test {
     _ = @import("engine_parser.zig");
     _ = @import("exec_client.zig");
     _ = @import("failing_allocator.zig");
+    _ = @import("link.zig");
     _ = @import("logos_preview.zig");
     _ = @import("peer.zig");
     _ = @import("probe_test.zig");

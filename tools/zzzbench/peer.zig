@@ -10,9 +10,9 @@ const std = @import("std");
 const proto = @import("proto");
 const net = @import("net_compat");
 
-const connection = @import("session/connection.zig");
 const engine = @import("engine.zig");
 const wire = @import("wire.zig");
+const Link = @import("link.zig").Link;
 const Series = @import("series.zig").Series;
 const Output = @import("output.zig").Output;
 
@@ -33,7 +33,7 @@ pub const Peer = struct {
     hello_buf: [@sizeOf(proto.Hello)]u8 align(@alignOf(proto.Hello)) = undefined,
     have_hello: bool = false,
     /// What was read of `sock_opt`, and when to try a lost one again.
-    link: connection.Link = .{},
+    link: Link = .{},
     current: proto.TelemetryFrame = std.mem.zeroes(proto.TelemetryFrame),
     have_frame: bool = false,
     hardware_info: proto.HardwareInfo = .{},

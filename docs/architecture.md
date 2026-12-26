@@ -68,7 +68,7 @@ local dashboard has a direct engine runner; these are distinct execution paths.
 | `tools/zzzbench/comparison/prepare.zig`, `probe_transport.zig`, `live.zig` | From command line to plan, repetitions on a probe, state shared with the screen |
 | `tools/zzzbench/engine_manifest.zig`, `engine_registry.zig` | Manifest validation, discovery, overrides |
 | `tools/zzzbench/engine_command.zig`, `engine_parser.zig` | Direct argument construction and output interpretation |
-| `tools/zzzbench/exec_client.zig`, `wire.zig` | Probe requests, responses, connection handling |
+| `tools/zzzbench/exec_client.zig`, `wire.zig`, `link.zig` | Probe requests, responses, connecting and reconnecting |
 | `tools/zzzbench/engine.zig` | Direct host runner and engine progress state |
 | `tools/zzzbench/discovery/`, `bundle.zig`, `model_sync.zig` | Device discovery, supplied-binary setup, model transfer |
 | `tools/zzzbench/ssh_*.zig`, `remote_digest.zig` | SSH transport, logins, staging, lifecycle checks, on-device digests |
