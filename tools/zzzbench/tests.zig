@@ -64,6 +64,7 @@ test {
     _ = @import("model_sync.zig");
     _ = @import("params_editor.zig");
     _ = @import("run_policy.zig");
+    _ = @import("tty.zig");
     _ = @import("ui/comparison_screen.zig");
     _ = @import("ui/credit.zig");
     _ = @import("ui/picker_screen.zig");

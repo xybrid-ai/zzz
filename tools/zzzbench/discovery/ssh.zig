@@ -16,6 +16,7 @@ const ssh_config = @import("ssh_config.zig");
 const ssh_store = @import("../ssh_store.zig");
 const ssh_transport = @import("../ssh_transport.zig");
 const ssh_client = @import("../ssh_client.zig");
+const tty = @import("../tty.zig");
 const workers = @import("workers.zig");
 
 /// Long enough for a first connection over Wi-Fi with mDNS resolution;
@@ -46,7 +47,7 @@ pub fn configuredHosts(
     const text = (config_file.read(gpa, io, home, config_home) catch |err| switch (err) {
         error.OutOfMemory, error.Canceled => |e| return e,
         else => |e| {
-            std.debug.print("zzzbench: config.toml unreadable ({s}); no SSH hosts\n", .{config_file.describe(e)});
+            tty.diag("zzzbench: config.toml unreadable ({s}); no SSH hosts\n", .{config_file.describe(e)});
             return &.{};
         },
     }) orelse return &.{};
@@ -54,12 +55,12 @@ pub fn configuredHosts(
     const parsed = parseHosts(arena, text) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => |e| {
-            std.debug.print("zzzbench: config.toml: ssh_hosts ignored: {s}\n", .{config_file.describe(e)});
+            tty.diag("zzzbench: config.toml: ssh_hosts ignored: {s}\n", .{config_file.describe(e)});
             return &.{};
         },
     };
     // Counted, never echoed: a rejected entry may hold control bytes.
-    if (parsed.skipped > 0) std.debug.print(
+    if (parsed.skipped > 0) tty.diag(
         "zzzbench: config.toml: skipped {d} ssh_hosts entr{s} — a host may not be empty, start with '-', or hold ':' or whitespace\n",
         .{ parsed.skipped, if (parsed.skipped == 1) "y" else "ies" },
     );

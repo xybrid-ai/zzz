@@ -5,9 +5,9 @@
 const std = @import("std");
 const gguf_api = @import("gguf_metadata");
 const proto = @import("proto");
-const tui = @import("tuiz");
 
 const config_file = @import("config_file.zig");
+const tty = @import("tty.zig");
 
 pub const Source = enum {
     workspace,
@@ -151,7 +151,7 @@ pub fn inspect(
     path: []const u8,
     source: Source,
 ) !Model {
-    var reader = try gguf_api.MmapReader.init(path);
+    const reader = try gguf_api.MmapReader.init(path);
     defer reader.deinit();
     _ = gpa;
     const summary = try gguf_api.parse(reader.data);
@@ -259,9 +259,7 @@ pub fn match(models: []const Model, wanted: []const u8) Match {
 pub fn writeCandidates(writer: *std.Io.Writer, models: []const Model, wanted: []const u8) !void {
     for (models) |model| {
         if (!answersTo(model, wanted)) continue;
-        try writer.writeAll("  ");
-        try tui.sanitize.write(writer, model.path);
-        try writer.writeByte('\n');
+        try writer.print("  {f}\n", .{tty.safe(model.path)});
     }
     try writer.writeAll("  Pass a listed path or a unique file name to choose one.\n");
 }
@@ -597,15 +595,15 @@ test "a path selects its file; a GGUF path outside the catalogue selects nothing
 pub fn writeTable(writer: *std.Io.Writer, models: []const Model) !void {
     try writer.writeAll("NAME                         QUANT    ARCH             PARAMS       SIZE       SOURCE\n");
     for (models) |model| {
-        try writer.print("{s: <28} {s: <8} {s: <16} {d: >12} {Bi: >10.2}  {s}\n", .{
-            model.name,
+        try writer.print("{f} {s: <8} {f} {d: >12} {Bi: >10.2}  {s}\n", .{
+            tty.column(model.name, 28),
             model.quant,
-            model.architecture,
+            tty.column(model.architecture, 16),
             model.parameter_count,
             model.size_bytes,
             model.source.label(),
         });
-        try writer.print("  {s}\n", .{model.path});
+        try writer.print("  {f}\n", .{tty.safe(model.path)});
     }
 }
 
@@ -884,4 +882,25 @@ test "one blob linked from two roots is listed under the first root's name, not 
         try std.fs.path.join(arena, &.{ root, "fixtures", "models", "Sample-8B-Q4_0.gguf" }),
         models[0].path,
     );
+}
+
+test "a file name cannot drive the terminal from the model table, nor bend it" {
+    const model: Model = .{
+        .path = "/models/Demo\x1b[2J\nDemo.gguf",
+        .name = "Demo\x1b[2J\nDemo",
+        .quant = "Q4_0",
+        .architecture = "ll\u{9b}ama",
+        .parameter_count = 1000,
+        .size_bytes = 2048,
+        .source = .config,
+    };
+    var buf: [512]u8 = undefined;
+    var writer: std.Io.Writer = .fixed(&buf);
+    try writeTable(&writer, &.{model});
+    try std.testing.expectEqualStrings(
+        \\NAME                         QUANT    ARCH             PARAMS       SIZE       SOURCE
+        \\Demo?[2J?Demo                Q4_0     ll?ama                   1000    2.00KiB  config
+        \\  /models/Demo?[2J?Demo.gguf
+        \\
+    , writer.buffered());
 }

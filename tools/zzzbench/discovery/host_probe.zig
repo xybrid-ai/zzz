@@ -8,11 +8,11 @@
 //! never wrong.
 
 const std = @import("std");
-const tui = @import("tuiz");
 
 const wire = @import("../wire.zig");
 const process = @import("../process.zig");
 const stand_in = @import("../stand_in.zig");
+const tty = @import("../tty.zig");
 
 /// How long a probe this started gets to answer. Half a second, the old
 /// limit, failed on a loaded machine while the probe was still starting.
@@ -115,7 +115,7 @@ pub fn prepare(gpa: std.mem.Allocator, arena: std.mem.Allocator, io: std.Io, end
         try std.fs.path.join(arena, &.{ exe_dir, "zzzprobe" });
     std.Io.Dir.cwd().access(io, probe_path, .{ .execute = true }) catch |err| {
         if (err == error.Canceled) return error.Canceled;
-        std.debug.print("zzzbench: supply a host probe beside zzzbench or set ZZZBENCH_PROBE_BIN ({s})\n", .{probe_path});
+        tty.diag("zzzbench: supply a host probe beside zzzbench or set ZZZBENCH_PROBE_BIN ({f})\n", .{tty.safe(probe_path)});
         return error.HostProbeMissing;
     };
     const failure = try start(gpa, arena, io, endpoint, probe_path, try defaultLogPath(arena), startup_ms) orelse return;
@@ -371,61 +371,56 @@ fn report(
     endpoint: []const u8,
     failure: Failure,
 ) void {
-    var line_buf: [256]u8 = undefined;
     switch (failure.problem) {
         .busy => |busy| {
-            std.debug.print("zzzbench: this Mac's probe port ({s}) is serving another dashboard:\n", .{endpoint});
+            tty.diag("zzzbench: this Mac's probe port ({f}) is serving another dashboard:\n", .{tty.safe(endpoint)});
             printProcess(gpa, arena, io, "probe", busy.probe);
             printProcess(gpa, arena, io, "serving", busy.client);
-            std.debug.print(
+            tty.diag(
                 "  A Mac probe serves one dashboard at a time: quit that one (or `kill {d}`) and run this again.\n" ++
                     "  `kill {d}` too, and this build starts its own probe.\n",
                 .{ busy.client.pid, busy.probe.pid },
             );
         },
         .silent => |probe| {
-            std.debug.print("zzzbench: this Mac's probe port ({s}) is held by a zzzprobe that does not answer:\n", .{endpoint});
+            tty.diag("zzzbench: this Mac's probe port ({f}) is held by a zzzprobe that does not answer:\n", .{tty.safe(endpoint)});
             printProcess(gpa, arena, io, "probe", probe);
-            std.debug.print("  Stop it (`kill {d}`) and run this again.\n", .{probe.pid});
+            tty.diag("  Stop it (`kill {d}`) and run this again.\n", .{probe.pid});
         },
         .taken => |holder| {
-            std.debug.print("zzzbench: this Mac's probe port ({s}) is in use by another program:\n", .{endpoint});
+            tty.diag("zzzbench: this Mac's probe port ({f}) is in use by another program:\n", .{tty.safe(endpoint)});
             printProcess(gpa, arena, io, "holder", holder);
-            std.debug.print("  Free the port and run this again.\n", .{});
+            tty.diag("  Free the port and run this again.\n", .{});
         },
-        .exited => std.debug.print("zzzbench: this Mac's probe exited as it started: {s}\n", .{
-            if (failure.last_line.len > 0) tui.sanitize.into(&line_buf, failure.last_line) else "(it wrote nothing)",
+        .exited => tty.diag("zzzbench: this Mac's probe exited as it started: {f}\n", .{
+            tty.quoted(if (failure.last_line.len > 0) failure.last_line else "(it wrote nothing)", 256),
         }),
-        .slow => std.debug.print(
+        .slow => tty.diag(
             "zzzbench: this Mac's probe (pid {d}) did not answer within {d} s; it may still be starting. Run this again in a moment.\n",
             .{ failure.started_pid, startup_ms / 1000 },
         ),
         .unknown => {
-            std.debug.print("zzzbench: nothing answers on this Mac's probe port ({s}), and the probe started there did not either.\n", .{endpoint});
+            tty.diag("zzzbench: nothing answers on this Mac's probe port ({f}), and the probe started there did not either.\n", .{tty.safe(endpoint)});
             if (std.mem.startsWith(u8, endpoint, "tcp:")) {
                 if (wire.parseTcpEndpoint(endpoint)) |tcp| {
-                    std.debug.print("  `lsof -nP -iTCP:{d}` shows what holds the port.\n", .{tcp.port});
+                    tty.diag("  `lsof -nP -iTCP:{d}` shows what holds the port.\n", .{tcp.port});
                 } else |_| {}
             }
         },
     }
     if (failure.problem == .exited or failure.problem == .slow or failure.problem == .unknown) {
-        if (failure.log_path) |path| std.debug.print("  Its output: {s}\n", .{path});
+        if (failure.log_path) |path| tty.diag("  Its output: {f}\n", .{tty.safe(path)});
     }
 }
 
-/// `  label    pid N, since <start> — <command line>`, sanitized: it is
-/// another process's text.
+/// `  label    pid N, since <start>: <command line>`.
 fn printProcess(gpa: std.mem.Allocator, arena: std.mem.Allocator, io: std.Io, label: []const u8, shown: Process) void {
-    var command_buf: [64]u8 = undefined;
-    var args_buf: [256]u8 = undefined;
-    const command = tui.sanitize.into(&command_buf, shown.command);
     // The reason is already known, and worth more than what this adds to it:
     // no failure here may take its place.
     if (describe(gpa, arena, io, shown.pid, .{}) catch null) |detail| {
-        std.debug.print("  {s: <8} pid {d}, since {s}: {s}\n", .{ label, shown.pid, detail.started, tui.sanitize.into(&args_buf, detail.args) });
+        tty.diag("  {s: <8} pid {d}, since {f}: {f}\n", .{ label, shown.pid, tty.safe(detail.started), tty.quoted(detail.args, 256) });
     } else {
-        std.debug.print("  {s: <8} pid {d}: {s}\n", .{ label, shown.pid, command });
+        tty.diag("  {s: <8} pid {d}: {f}\n", .{ label, shown.pid, tty.safe(shown.command) });
     }
 }
 

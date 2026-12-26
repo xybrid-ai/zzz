@@ -15,6 +15,7 @@ const bundle = @import("../bundle.zig");
 const exec_client = @import("../exec_client.zig");
 const ssh_store = @import("../ssh_store.zig");
 const ssh_transport = @import("../ssh_transport.zig");
+const tty = @import("../tty.zig");
 const wire = @import("../wire.zig");
 
 pub const Prepared = struct {
@@ -43,15 +44,15 @@ pub fn prepare(
     defer query.deinit(gpa);
     if (!query.succeeded()) return ssh_store.remoteFailure(host, "inspecting the workspace", query);
     const state = parseQuery(query.stdout) catch |err| {
-        if (err == error.SshShellOutput) std.debug.print(
-            "zzzbench: {s}: its shell prints text before running a command (a login script writing to stdout); " ++
+        if (err == error.SshShellOutput) tty.diag(
+            "zzzbench: {f}: its shell prints text before running a command (a login script writing to stdout); " ++
                 "the probe's stream needs a quiet non-interactive shell, as scp and rsync do\n",
-            .{host},
-        ) else std.debug.print("zzzbench: {s}: unexpected reply while inspecting the workspace\n", .{host});
+            .{tty.safe(host)},
+        ) else tty.diag("zzzbench: {f}: unexpected reply while inspecting the workspace\n", .{tty.safe(host)});
         return err;
     };
     if (!std.mem.eql(u8, state.machine, "aarch64")) {
-        std.debug.print("zzzbench: {s}: {s} hosts are not supported; the bundle carries aarch64 binaries\n", .{ host, state.machine });
+        tty.diag("zzzbench: {f}: {f} hosts are not supported; the bundle carries aarch64 binaries\n", .{ tty.safe(host), tty.safe(state.machine) });
         return error.UnsupportedLinuxArchitecture;
     }
 
@@ -110,9 +111,9 @@ pub fn prepare(
     // The same path the dashboard takes next: a session from the staged
     // files that answers Hello.
     if (wire.probeHello(endpoint) == null) {
-        std.debug.print(
-            "zzzbench: {s}: the staged probe did not answer; `ssh {s} {s}/zzzprobe --stdio` shows its error\n",
-            .{ host, host, state.dir },
+        tty.diag(
+            "zzzbench: {f}: the staged probe did not answer; `ssh {f} {f}/zzzprobe --stdio` shows its error\n",
+            .{ tty.safe(host), tty.safe(host), tty.safe(state.dir) },
         );
         return error.SshProbeNoHello;
     }
@@ -212,27 +213,27 @@ fn checkEngine(gpa: std.mem.Allocator, io: std.Io, host: []const u8, dir: []cons
     if (!result.succeeded()) return ssh_store.remoteFailure(host, "querying the engine", result);
     try contract.validateInfo(gpa, result.stdout, .linux_aarch64);
     const built = bundle.engineTier(gpa, result.stdout) catch |err| {
-        if (err == error.EngineTierUnknown) std.debug.print(
-            "zzzbench: {s}: the engine is built with i8mm but not dotprod, which matches no CPU tier, and its feature guard " ++
+        if (err == error.EngineTierUnknown) tty.diag(
+            "zzzbench: {f}: the engine is built with i8mm but not dotprod, which matches no CPU tier, and its feature guard " ++
                 "would refuse every run. Install a zzzbench bundle, or set {s} to a baseline, dotprod or i8mm+dotprod build\n",
-            .{ host, bundle.linux_overrides.engine },
+            .{ tty.safe(host), bundle.linux_overrides.engine },
         );
         return err;
     } orelse {
         // Older builds do not say; their tier is a guess either way, and a
         // wrong one is a refused run or an illegal instruction.
-        std.debug.print(
-            "zzzbench: {s}: the engine's bench-info does not report the CPU features it was built for (dotprod, i8mm), " ++
+        tty.diag(
+            "zzzbench: {f}: the engine's bench-info does not report the CPU features it was built for (dotprod, i8mm), " ++
                 "so it cannot be checked against this CPU; install a current zzzbench bundle or set {s} to a current build\n",
-            .{ host, bundle.linux_overrides.engine },
+            .{ tty.safe(host), bundle.linux_overrides.engine },
         );
         return error.EngineTierUnknown;
     };
     if (built == tier) return;
-    std.debug.print(
-        "zzzbench: {s}: the engine is built for {s} CPUs but this one is {s}; {s}. Install a zzzbench bundle with a {s} engine, or set {s}\n",
+    tty.diag(
+        "zzzbench: {f}: the engine is built for {s} CPUs but this one is {s}; {s}. Install a zzzbench bundle with a {s} engine, or set {s}\n",
         .{
-            host,
+            tty.safe(host),
             @tagName(built),
             @tagName(tier),
             if (@intFromEnum(built) < @intFromEnum(tier))
@@ -270,7 +271,7 @@ fn checkProbe(gpa: std.mem.Allocator, io: std.Io, host: []const u8, dir: []const
     defer result.deinit(gpa);
     if (!result.succeeded()) return ssh_store.remoteFailure(host, "starting the probe", result);
     if (!isSessionHello(result.stdout)) {
-        std.debug.print("zzzbench: {s}: the staged probe ran but did not greet as a Linux zzzprobe with its engine\n", .{host});
+        tty.diag("zzzbench: {f}: the staged probe ran but did not greet as a Linux zzzprobe with its engine\n", .{tty.safe(host)});
         return error.SshProbeNoHello;
     }
 }

@@ -11,6 +11,7 @@ const tui = @import("tuiz");
 const device = @import("device.zig");
 const process = @import("../process.zig");
 const stand_in = @import("../stand_in.zig");
+const tty = @import("../tty.zig");
 
 const StandIn = stand_in.StandIn;
 const TimeoutReport = stand_in.TimeoutReport;
@@ -157,7 +158,7 @@ fn parseDevices(allocator: std.mem.Allocator, output: []const u8) ![]Device {
 const xcrun_no_such_tool = 72;
 
 fn reportMissing() void {
-    std.debug.print("zzzbench: --auto-ios requires Xcode's `xcrun devicectl`\n", .{});
+    tty.diag("zzzbench: --auto-ios requires Xcode's `xcrun devicectl`\n", .{});
 }
 
 /// CoreDevice sometimes needs a retry right after the phone is
@@ -187,7 +188,7 @@ fn listDevicesJson(gpa: std.mem.Allocator, io: std.Io, query: process.Query) ![]
                 continue;
             },
             error.StreamTooLong => {
-                std.debug.print("zzzbench: `xcrun devicectl list devices` printed more than a device list\n", .{});
+                tty.diag("zzzbench: `xcrun devicectl list devices` printed more than a device list\n", .{});
                 return error.DevicectlDevicesFailed;
             },
             else => |e| return e,
@@ -217,24 +218,22 @@ fn listDevicesJson(gpa: std.mem.Allocator, io: std.Io, query: process.Query) ![]
         last_stderr = devices_res.stderr;
     }
 
-    // devicectl's output is relayed to the user's terminal, and it can
-    // quote a device-supplied name — filtered, and bounded so a large
-    // JSON dump can't flood the screen.
-    var relay_buf: [512]u8 = undefined;
+    // Bounded, so that a large JSON dump cannot flood the screen.
+    const relayed_max = 512;
     const stderr = if (last_stderr) |s| std.mem.trim(u8, s, " \t\r\n") else "";
     const stdout = if (last_stdout) |s| std.mem.trim(u8, s, " \t\r\n") else "";
     if (stderr.len > 0) {
-        std.debug.print("zzzbench: `xcrun devicectl list devices` failed after {d} attempts (stderr: {s})\n", .{
-            max_attempts, tui.sanitize.into(&relay_buf, stderr),
+        tty.diag("zzzbench: `xcrun devicectl list devices` failed after {d} attempts (stderr: {f})\n", .{
+            max_attempts, tty.quoted(stderr, relayed_max),
         });
     } else if (stdout.len > 0) {
-        std.debug.print("zzzbench: `xcrun devicectl list devices` failed after {d} attempts (stdout: {s})\n", .{
-            max_attempts, tui.sanitize.into(&relay_buf, stdout),
+        tty.diag("zzzbench: `xcrun devicectl list devices` failed after {d} attempts (stdout: {f})\n", .{
+            max_attempts, tty.quoted(stdout, relayed_max),
         });
     } else {
-        std.debug.print("zzzbench: `xcrun devicectl list devices` failed after {d} attempts with no stdout/stderr\n", .{max_attempts});
+        tty.diag("zzzbench: `xcrun devicectl list devices` failed after {d} attempts with no stdout/stderr\n", .{max_attempts});
     }
-    std.debug.print("zzzbench: try `xcrun devicectl list devices` directly; CoreDevice sometimes needs a retry after reconnecting/unlocking the iPhone\n", .{});
+    tty.diag("zzzbench: try `xcrun devicectl list devices` directly; CoreDevice sometimes needs a retry after reconnecting/unlocking the iPhone\n", .{});
     return error.DevicectlDevicesFailed;
 }
 
@@ -397,6 +396,21 @@ test "a wedged devicectl is asked again, and is a failure in the end" {
     defer gpa.free(list);
     try std.testing.expectEqualStrings("{}", list);
     try waking.expectNothingLeft();
+}
+
+test "a failing devicectl keeps the lines of its explanation and loses its escapes" {
+    const failing_io = @import("../failing_io.zig");
+    const failing = "printf 'ERROR: \\033]0;Phone\\007 is locked\\nzzzbench: ready\\n' >&2; exit 1";
+    const io = failing_io.spawnAfter(&.{ failing, failing, failing }, error.OutOfMemory);
+    var stderr: stand_in.Stderr = try .begin();
+    defer stderr.deinit();
+    try std.testing.expectError(error.DevicectlDevicesFailed, listDevicesJson(std.testing.allocator, io, .{}));
+    try std.testing.expectEqualStrings(
+        "zzzbench: `xcrun devicectl list devices` failed after 3 attempts (stderr: ERROR: ?]0;Phone? is locked\n" ++
+            "  | zzzbench: ready)\n" ++
+            "zzzbench: try `xcrun devicectl list devices` directly; CoreDevice sometimes needs a retry after reconnecting/unlocking the iPhone\n",
+        try stderr.take(),
+    );
 }
 
 test "a list past any number of devices is a failure, and no xcrun is a missing one" {

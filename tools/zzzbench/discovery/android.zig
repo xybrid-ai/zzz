@@ -11,6 +11,7 @@ const device = @import("device.zig");
 const process = @import("../process.zig");
 const remote_digest = @import("../remote_digest.zig");
 const stand_in = @import("../stand_in.zig");
+const tty = @import("../tty.zig");
 
 const StandIn = stand_in.StandIn;
 const TimeoutReport = stand_in.TimeoutReport;
@@ -213,24 +214,18 @@ pub fn setupForward(allocator: std.mem.Allocator, io: std.Io, adb: Adb, serial: 
     const device_port_str = try std.fmt.bufPrint(&device_port_buf, "tcp:{d}", .{device_port});
     const res = try run(allocator, io, adb, &.{ "adb", "-s", serial, "forward", "tcp:0", device_port_str }, adb.query_ms, 1024);
     defer res.deinit(allocator);
-    // adb's own output is echoed back to the user's terminal, so it
-    // gets the same filtering as anything else off the device.
-    var serial_buf: [64]u8 = undefined;
-    const safe_serial = tui.sanitize.into(&serial_buf, serial);
     if (!res.succeeded()) {
-        var err_buf: [512]u8 = undefined;
-        std.debug.print("zzzbench:   adb forward failed for {s} (stderr: {s})\n", .{
-            safe_serial,
-            tui.sanitize.into(&err_buf, std.mem.trim(u8, res.stderr, " \n\r\t")),
+        tty.diag("zzzbench:   adb forward failed for {f} (stderr: {f})\n", .{
+            tty.safe(serial),
+            tty.quoted(std.mem.trim(u8, res.stderr, " \n\r\t"), 512),
         });
         return error.AdbForwardFailed;
     }
     const trimmed = std.mem.trim(u8, res.stdout, " \n\r\t");
     return std.fmt.parseInt(u16, trimmed, 10) catch {
-        var out_buf: [128]u8 = undefined;
-        std.debug.print("zzzbench:   adb forward returned unparseable port '{s}' for {s}\n", .{
-            tui.sanitize.into(&out_buf, trimmed),
-            safe_serial,
+        tty.diag("zzzbench:   adb forward returned unparseable port '{f}' for {f}\n", .{
+            tty.quoted(trimmed, 128),
+            tty.safe(serial),
         });
         return error.AdbForwardUnparseable;
     };
@@ -276,8 +271,6 @@ pub fn push(
     progress: ?UploadProgress,
 ) !void {
     var arriving: Arriving = .{ .gpa = gpa, .io = io, .adb = adb, .serial = serial, .path = remote_path, .progress = progress };
-    var serial_buf: [64]u8 = undefined;
-    const safe_serial = tui.sanitize.into(&serial_buf, serial);
     const result = process.run(gpa, io, &.{ "adb", "-s", serial, "push", local_path, remote_path }, .{
         .timeout_ms = null,
         .idle_ms = adb.upload_idle_ms,
@@ -291,7 +284,7 @@ pub fn push(
     }) catch |err| switch (err) {
         error.ProgramMissing => return error.AdbMissing,
         error.Stalled => {
-            std.debug.print("zzzbench: {s}: the upload stalled; nothing arrived for {d} s\n", .{ safe_serial, adb.upload_idle_ms / std.time.ms_per_s });
+            tty.diag("zzzbench: {f}: the upload stalled; nothing arrived for {d} s\n", .{ tty.safe(serial), adb.upload_idle_ms / std.time.ms_per_s });
             return error.UploadStalled;
         },
         else => |e| return e,
@@ -300,8 +293,7 @@ pub fn push(
     if (result.succeeded()) return;
     const said = std.mem.trim(u8, result.stderr, " \t\r\n");
     const last = if (std.mem.lastIndexOfScalar(u8, said, '\n')) |at| said[at + 1 ..] else said;
-    var last_buf: [256]u8 = undefined;
-    std.debug.print("zzzbench: {s}: upload failed: {s}\n", .{ safe_serial, tui.sanitize.into(&last_buf, last) });
+    tty.diag("zzzbench: {f}: upload failed: {f}\n", .{ tty.safe(serial), tty.quoted(last, 256) });
     return error.AdbCommandFailed;
 }
 

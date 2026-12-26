@@ -3,7 +3,6 @@
 //! dashboard session shape.
 
 const std = @import("std");
-const tui = @import("tuiz");
 
 const cli = @import("../cli.zig");
 const picker = @import("../device_picker.zig");
@@ -20,6 +19,7 @@ const device = @import("device.zig");
 const model_sync = @import("../model_sync.zig");
 const ssh_login = @import("../ssh_login.zig");
 const ssh_transport = @import("../ssh_transport.zig");
+const tty = @import("../tty.zig");
 
 pub const Result = struct {
     endpoint: []const u8,
@@ -56,7 +56,7 @@ pub fn run(
     search_status.clear();
     // Without a picker, or once it has closed, this is where it can be read.
     const notice = inventory.unlisted.notice();
-    if (notice) |text| std.debug.print("zzzbench: {s}\n", .{text});
+    if (notice) |text| tty.diag("zzzbench: {s}\n", .{text});
     if (candidates.len == 0 and !allowsEmptyDiscovery(endpoint, probes)) return error.NoDevices;
     var checks = try ssh_checks.Checks.init(gpa, arena, io, candidates);
     // No check outlives the picker: preparing a host starts its own ssh.
@@ -76,7 +76,7 @@ pub fn run(
     const total_targets = targetCount(selection.len, probes.len, endpoint != null);
     if (total_targets > picker.max_selected) return error.TooManyDevices;
     if (discovery.select_all and candidates.len > picker.max_selected) {
-        std.debug.print(
+        tty.diag(
             "zzzbench: {d} devices found; --all uses the first {d} (dashboard limit)\n",
             .{ candidates.len, picker.max_selected },
         );
@@ -150,12 +150,11 @@ fn selectNamed(
     for (named.items) |index| {
         const candidate = candidates[index];
         if (candidate.selectable) continue;
-        var detail_buf: [256]u8 = undefined;
-        std.debug.print("zzzbench: {s}: {s}{s}{s}\n", .{
-            candidate.id,
-            candidate.transport_state,
+        tty.diag("zzzbench: {f}: {f}{s}{f}\n", .{
+            tty.safe(candidate.id),
+            tty.safe(candidate.transport_state),
             if (candidate.detail.len > 0) " — " else "",
-            tui.sanitize.into(&detail_buf, candidate.detail),
+            tty.safe(candidate.detail),
         });
     }
     return picker.selectByIds(candidates, csv);
@@ -214,16 +213,16 @@ pub fn prepareCandidate(
         },
         .ios => {
             if (candidate.probe_state != .live) {
-                std.debug.print(
-                    "zzzbench: {s} probe app is not reachable; launch it on the unlocked device\n",
-                    .{candidate.name},
+                tty.diag(
+                    "zzzbench: {f} probe app is not reachable; launch it on the unlocked device\n",
+                    .{tty.safe(candidate.name)},
                 );
             }
             return .{ .label = candidate.name, .endpoint = candidate.endpoint };
         },
         .linux => {
             try readyForSsh(gpa, arena, io, candidate);
-            std.debug.print("zzzbench: preparing {s} ({s}) via ssh\n", .{ candidate.name, candidate.id });
+            tty.diag("zzzbench: preparing {f} ({f}) via ssh\n", .{ tty.safe(candidate.name), tty.safe(candidate.id) });
             const result = try bootstrap_ssh.prepare(gpa, arena, io, workspace_path, ssh_discovery.hostOf(candidate.id));
             if (result.bootstrapped) bootstrapped.* += 1;
             // `ssh:HOST` as the id keeps this device one row when
@@ -237,7 +236,7 @@ pub fn prepareCandidate(
         },
         .android => {},
     }
-    std.debug.print("zzzbench: preparing {s} ({s}) via adb\n", .{ candidate.name, candidate.id });
+    tty.diag("zzzbench: preparing {f} ({f}) via adb\n", .{ tty.safe(candidate.name), tty.safe(candidate.id) });
     const result = try bootstrap_android.prepare(
         gpa,
         arena,
@@ -265,12 +264,11 @@ fn readyForSsh(gpa: std.mem.Allocator, arena: std.mem.Allocator, io: std.Io, can
         const result = try ssh_discovery.check(gpa, arena, io, host, .{});
         state = result.state;
         if (!result.selectable) {
-            var detail_buf: [256]u8 = undefined;
-            std.debug.print("zzzbench: {s}: {s}{s}{s}\n", .{
-                candidate.name,
-                state,
+            tty.diag("zzzbench: {f}: {f}{s}{f}\n", .{
+                tty.safe(candidate.name),
+                tty.safe(state),
                 if (result.detail.len > 0) " — " else "",
-                tui.sanitize.into(&detail_buf, result.detail),
+                tty.safe(result.detail),
             });
             return error.DeviceUnavailable;
         }
@@ -350,6 +348,26 @@ fn compose(explicit: ?Target, discovered: []const Target, manual: []const Target
         .model_targets = model_targets,
         .model_target_count = model_target_count,
     };
+}
+
+test "a host from the SSH config cannot reach the terminal as a command" {
+    const failing_io = @import("../failing_io.zig");
+    const Stderr = @import("../stand_in.zig").Stderr;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const id = "ssh:example-pi\u{9b}2J";
+    var candidates = [_]device.Candidate{
+        .{ .platform = .linux, .id = id, .name = "example-pi", .transport = "ssh", .transport_state = device.state_unchecked, .source = .ssh_config },
+    };
+    ssh_transport.setClient(.{ .path = "/usr/bin/ssh", .failure = null });
+    defer ssh_transport.setClient(.{});
+    const io = failing_io.spawnAfter(&.{"exit 1"}, error.OutOfMemory);
+    var checks = try ssh_checks.Checks.init(std.testing.allocator, arena.allocator(), io, &candidates);
+    defer checks.finish(&candidates);
+    var stderr: Stderr = try .begin();
+    defer stderr.deinit();
+    try std.testing.expectError(error.DeviceUnavailable, selectNamed(&checks, arena.allocator(), &candidates, id));
+    try std.testing.expectEqualStrings("zzzbench: ssh:example-pi?2J: remote-error\n", try stderr.take());
 }
 
 test "discovered primary and manual peers compose in order" {
@@ -445,7 +463,7 @@ pub fn resolveSshEndpoint(
         if (named) |host| try readyForTypedSsh(gpa, arena, io, host);
     }
     const host = ssh_transport.bareHost(endpoint) orelse return endpoint;
-    std.debug.print("zzzbench: preparing {s} via ssh\n", .{host});
+    tty.diag("zzzbench: preparing {f} via ssh\n", .{tty.safe(host)});
     const prepared = try bootstrap_ssh.prepare(gpa, arena, io, workspace_path, host);
     return prepared.endpoint;
 }

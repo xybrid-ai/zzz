@@ -122,6 +122,7 @@ pub const Kind = enum {
     too_many_environment_entries,
 };
 
+/// Why a manifest was refused. Its text is the arena's that `parse` was given.
 pub const Diagnostic = struct {
     source: []const u8 = "",
     field: []const u8 = "",

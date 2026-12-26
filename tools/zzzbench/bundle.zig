@@ -10,6 +10,8 @@
 //! M1 and M2, and `macos_dir` holds one with i8mm for M3 and later.
 const std = @import("std");
 const builtin = @import("builtin");
+
+const tty = @import("tty.zig");
 pub const android_dir = "share/zzzbench/v1/aarch64-linux-android";
 pub const macos_dir = "share/zzzbench/v1/aarch64-macos";
 pub const Artifact = enum { probe, engine };
@@ -191,7 +193,7 @@ pub fn supplied(
     const path = resolve(gpa, io, executable, artifact, override, tier) catch |err| switch (err) {
         error.OutOfMemory, error.Canceled => |e| return e,
         else => |e| {
-            std.debug.print(
+            tty.diag(
                 "zzzbench: {s} {s} unavailable ({s}); install the full zzzbench bundle or set {s}\n",
                 .{ overrides.label, @tagName(artifact), @errorName(e), name },
             );

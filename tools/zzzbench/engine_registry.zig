@@ -2,6 +2,7 @@
 
 const std = @import("std");
 const manifest_mod = @import("engine_manifest.zig");
+const tty = @import("tty.zig");
 
 const Manifest = manifest_mod.Manifest;
 
@@ -159,15 +160,15 @@ pub fn writeTable(writer: *std.Io.Writer, manifests: []const Manifest) !void {
         "ID              LABEL             PARSER              MODE       HOST  ANDROID  LINUX  SOURCE\n",
     );
     for (manifests) |manifest| {
-        try writer.print("{s: <15} {s: <17} {s: <19} {s: <10} {s: <5} {s: <8} {s: <6} {s}\n", .{
+        try writer.print("{s: <15} {f} {s: <19} {s: <10} {s: <5} {s: <8} {s: <6} {f}\n", .{
             manifest.id,
-            manifest.label,
+            tty.column(manifest.label, 17),
             manifest.parser.label(),
             @tagName(manifest.fidelity),
             yesNo(manifest.available(.host)),
             yesNo(manifest.available(.android)),
             yesNo(manifest.available(.linux)),
-            manifest.source,
+            tty.safe(manifest.source),
         });
     }
 }
@@ -247,6 +248,27 @@ test "a later manifest replaces an earlier id without changing sort order" {
     // position rather than jumping the list.
     try std.testing.expectEqualStrings("zzz local", manifests.items[manifests.items.len - 1].label);
     try std.testing.expectEqualStrings("/override/zzz.toml", manifests.items[manifests.items.len - 1].source);
+}
+
+test "a manifest's label and path cannot drive the terminal from the table, nor bend it" {
+    const text = "schema = 1\nid = \"extra\"\nlabel = \"\u{9b}2JExtra\\nzzz\"\n" ++
+        \\parser = "zzz-binary"
+        \\fidelity = "streaming"
+        \\bin.host = "/tmp/extra"
+        \\argv = ["{bin}", "{model}"]
+    ;
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    var diagnostic: manifest_mod.Diagnostic = .{};
+    const manifest = try manifest_mod.parse(arena_state.allocator(), "/engines/\x1b[31mextra.toml", text, &diagnostic);
+    var buffer: [512]u8 = undefined;
+    var writer: std.Io.Writer = .fixed(&buffer);
+    try writeTable(&writer, &.{manifest});
+    try std.testing.expectEqualStrings(
+        \\ID              LABEL             PARSER              MODE       HOST  ANDROID  LINUX  SOURCE
+        \\extra           ?2JExtra?zzz      zzz-binary          streaming  yes   no       no     /engines/?[31mextra.toml
+        \\
+    , writer.buffered());
 }
 
 test "JSON listing exposes parser platform availability and source" {

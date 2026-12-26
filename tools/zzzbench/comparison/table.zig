@@ -8,6 +8,7 @@ const std = @import("std");
 const tui = @import("tuiz");
 
 const result_mod = @import("result.zig");
+const tty = @import("../tty.zig");
 
 /// Human-readable form of the same result. Ratios are printed only
 /// where both arms are complete, so a table can never show a number the
@@ -95,10 +96,8 @@ pub fn writeSpread(writer: *std.Io.Writer, phase: result_mod.Phase, stats: resul
 
 /// `text` cut to `cells`, in a column one cell wider.
 fn writeColumn(writer: *std.Io.Writer, text: []const u8, cells: usize) std.Io.Writer.Error!void {
-    const shown = tui.cell.truncate(text, cells);
-    try tui.sanitize.write(writer, shown);
-    var used = tui.cell.width(shown);
-    while (used <= cells) : (used += 1) try writer.writeByte(' ');
+    var buf: [128]u8 = undefined;
+    try writer.print("{f}", .{tty.column(tty.fitted(&buf, text, cells), cells + 1)});
 }
 
 fn writeRate(writer: *std.Io.Writer, value: ?f64) std.Io.Writer.Error!void {
@@ -152,5 +151,20 @@ test "text zzzbench did not write cannot drive the terminal from the table" {
         try std.testing.expect(std.mem.indexOf(u8, out.written(), "rejected (x?[2J?]52;c;cGFzcw==?, exit 0)") != null);
         try std.testing.expect(std.mem.indexOf(u8, out.written(), "prefill ratio withheld (x?[2J?]52;c;cGFzcw==?)") != null);
         try std.testing.expect(std.mem.indexOfAny(u8, out.written(), "\x1b\x07") == null);
+    }
+}
+
+test "a label with an escape in it takes the cells of what is shown for it" {
+    var buf: [128]u8 = undefined;
+    const Case = struct { label: []const u8, column: []const u8 };
+    for ([_]Case{
+        .{ .label = "llama.cpp", .column = "llama.cpp        " },
+        // The terminal shows a `?` for the escape and then all that follows it.
+        .{ .label = "a\x1b[31mb", .column = "a?[31mb          " },
+        .{ .label = "\x1b[31m\x1b[1m\x1b[4mllama.cpp", .column = "?[31m?[1m?[4mlla " },
+    }) |case| {
+        var writer: std.Io.Writer = .fixed(&buf);
+        try writeColumn(&writer, case.label, 16);
+        try std.testing.expectEqualStrings(case.column, writer.buffered());
     }
 }

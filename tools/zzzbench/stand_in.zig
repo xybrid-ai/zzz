@@ -5,6 +5,7 @@
 const std = @import("std");
 
 const process = @import("process.zig");
+const tty = @import("tty.zig");
 
 const io = std.testing.io;
 const gpa = std.testing.allocator;
@@ -111,6 +112,51 @@ pub const TimeoutReport = struct {
             count = 0;
         }
         return buf[0..len];
+    }
+};
+
+/// What is said on stderr from `begin` until `take`, whoever says it: the
+/// descriptor itself leads to a file for that long. The bench's diagnostics
+/// are otherwise off in tests.
+pub const Stderr = struct {
+    tmp: std.testing.TmpDir,
+    file: std.Io.File,
+    /// The real stderr, until it is put back.
+    original: ?std.c.fd_t,
+    buf: [16 * 1024]u8 = undefined,
+
+    pub fn begin() !Stderr {
+        var tmp = std.testing.tmpDir(.{});
+        errdefer tmp.cleanup();
+        const file = try tmp.dir.createFile(io, "stderr", .{ .read = true });
+        errdefer file.close(io);
+        const original = std.c.dup(std.posix.STDERR_FILENO);
+        if (original < 0) return error.StderrNotRedirected;
+        errdefer _ = std.c.close(original);
+        if (std.c.dup2(file.handle, std.posix.STDERR_FILENO) < 0) return error.StderrNotRedirected;
+        tty.diagnostics_in_tests = true;
+        return .{ .tmp = tmp, .file = file, .original = original };
+    }
+
+    pub fn deinit(self: *Stderr) void {
+        self.restore();
+        self.file.close(io);
+        self.tmp.cleanup();
+    }
+
+    /// Puts the real stderr back, for a failed expectation to be read there,
+    /// and returns what was said instead. Valid until `deinit`.
+    pub fn take(self: *Stderr) ![]const u8 {
+        self.restore();
+        return self.buf[0..try self.file.readPositionalAll(io, &self.buf, 0)];
+    }
+
+    fn restore(self: *Stderr) void {
+        const original = self.original orelse return;
+        self.original = null;
+        tty.diagnostics_in_tests = false;
+        _ = std.c.dup2(original, std.posix.STDERR_FILENO);
+        _ = std.c.close(original);
     }
 };
 

@@ -135,9 +135,9 @@ pub fn runComparisonScreen(
 /// comparison that lost its receipt is still one that was measured.
 fn printResult(io: std.Io, result: result_mod.Result, receipt: receipt_mod.Receipt, format: enum { table, json }) !void {
     // Also when stdout takes no more, as in `zzzbench compare | head`.
-    defer std.debug.print("{f}", .{std.fmt.alt(receipt, .writeLost)});
+    defer tty.diag("{f}", .{std.fmt.alt(receipt, .writeLost)});
     var stdout_buffer: [8192]u8 = undefined;
-    var stdout = std.Io.File.stdout().writer(io, &stdout_buffer);
+    var stdout = tty.output(io, &stdout_buffer);
     switch (format) {
         .json => try json.writeResult(&stdout.interface, result),
         .table => {
@@ -181,7 +181,7 @@ pub fn reportComparisonError(err: anyerror) void {
         error.PlatformUnavailable,
         error.ModelUnreadable,
         => {},
-        else => std.debug.print("zzzbench compare: {s}\n", .{@errorName(err)}),
+        else => tty.diag("zzzbench compare: {s}\n", .{@errorName(err)}),
     }
 }
 
@@ -565,6 +565,20 @@ test "a receipt that cannot be made is reported before the first run, and again 
         try testing.expectStringEndsWith(early, ": NotDir\nzzzbench compare: this comparison has no receipt\n");
         try testing.expectEqual(2, std.mem.count(u8, early, "\n"));
         try testing.expectEqualStrings(try std.mem.concat(arena, u8, &.{ early, early }), said.written());
+    }
+}
+
+test "numbers that cannot be printed fail the comparison, and what its receipt lacks is still said" {
+    const Stderr = @import("stand_in.zig").Stderr;
+    const fixture = @import("comparison/fixture.zig");
+    const io = @import("failing_io.zig").write(error.BrokenPipe);
+    var receipt: receipt_mod.Receipt = .{ .gpa = std.testing.allocator, .io = std.testing.io, .root = "runs/example", .engine_ids = &.{} };
+    receipt.lost.set(.directory, error.AccessDenied);
+    inline for (.{ .table, .json }) |format| {
+        var stderr: Stderr = try .begin();
+        defer stderr.deinit();
+        try std.testing.expectError(error.WriteFailed, printResult(io, fixture.result, receipt, format));
+        try std.testing.expect(std.mem.indexOf(u8, try stderr.take(), "runs/example: AccessDenied\n") != null);
     }
 }
 

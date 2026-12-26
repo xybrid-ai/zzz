@@ -1,7 +1,6 @@
 //! The SSH lifecycle diagnostic. Remote mutations are confined to a randomly
 //! named, owner-marked directory; every signal checks a recorded process birth.
 const std = @import("std");
-const tui = @import("tuiz");
 const net = @import("net_compat");
 const contract = @import("engine_contract");
 const transport = @import("ssh_transport.zig");
@@ -13,6 +12,7 @@ const worker = @import("ssh_check_worker.zig");
 const stop = @import("ssh_check_stop.zig");
 const bundle = @import("bundle.zig");
 const store = @import("ssh_store.zig");
+const tty = @import("tty.zig");
 
 /// On top of each production limit: observing the host over a fresh SSH
 /// connection, and ordinary scheduling on the test LAN.
@@ -104,10 +104,9 @@ const Context = struct {
         if (result.sshFailure()) |failure| {
             // Keep OpenSSH's explanation (for example an unsupported option)
             // on stderr while stdout remains the structured report.
-            var line_buf: [160]u8 = undefined;
             const stderr = std.mem.trim(u8, result.stderr, " \t\r\n");
             const last = if (std.mem.lastIndexOfScalar(u8, stderr, '\n')) |at| stderr[at + 1 ..] else stderr;
-            std.debug.print("zzzbench ssh check: {s}: {s}\n", .{ self.host, tui.sanitize.into(&line_buf, last) });
+            tty.diag("zzzbench ssh check: {f}: {f}\n", .{ tty.safe(self.host), tty.quoted(last, 160) });
             return switch (failure) {
                 .auth, .password => error.SshAuthenticationFailed,
                 .new_host_key, .host_key_changed => error.SshHostKeyFailed,
@@ -176,7 +175,7 @@ pub fn run(init: std.process.Init, host: []const u8, json: bool) !u8 {
         // The only way growing memory fails to take a write.
         error.WriteFailed => return error.OutOfMemory,
     };
-    try std.Io.File.stdout().writeStreamingAll(init.io, output.written());
+    try tty.write(output.written());
     return report.exitCode();
 }
 
@@ -225,7 +224,7 @@ fn perform(ctx: Context, env: *const std.process.Environ.Map, report: *reports.R
             row.detail = if (row.local_cleanup_verified) "remote cleanup could not be verified" else "local worker or SSH cleanup could not be verified";
         }
         try rows.append(ctx.arena, row);
-        std.debug.print("zzzbench ssh check: {s}: {s} {s}\n", .{ spec.id, @tagName(row.status), row.detail });
+        tty.diag("zzzbench ssh check: {s}: {s} {f}\n", .{ spec.id, @tagName(row.status), tty.safe(row.detail) });
         if (prerequisite) |err| return err;
     }
 }

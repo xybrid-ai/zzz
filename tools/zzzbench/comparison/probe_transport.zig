@@ -1,7 +1,5 @@
 //! Runs a comparison's repetitions on a probe, one at a time.
 
-const std = @import("std");
-
 const exec_client = @import("../exec_client.zig");
 const tty = @import("../tty.zig");
 const run = @import("run.zig");
@@ -57,7 +55,7 @@ pub const ProbeTransport = struct {
 
     fn printWaiting(context: *anyopaque, wait: exec_client.Wait) void {
         const label: *const []const u8 = @ptrCast(@alignCast(context));
-        std.debug.print(
+        tty.diag(
             "zzzbench compare: {f} is running another bench's measurement; asking again every {d} s for up to {d} min\n",
             .{ tty.safe(label.*), wait.retry_ms / 1000, wait.limit_ms / 60_000 },
         );

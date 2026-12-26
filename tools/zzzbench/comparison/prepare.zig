@@ -101,7 +101,7 @@ pub fn prepareComparison(
     const endpoint = try discovery_setup.resolveSshEndpoint(gpa, arena, io, workspace_path, opts.endpoint);
     var hello_buf: [@sizeOf(proto.Hello)]u8 align(@alignOf(proto.Hello)) = undefined;
     const fd = wire.connectAndReadHello(endpoint, &hello_buf) catch |err| {
-        std.debug.print(
+        tty.diag(
             "zzzbench compare: no probe at {f} ({s})\n",
             .{ tty.safe(endpoint), @errorName(err) },
         );
@@ -114,7 +114,7 @@ pub fn prepareComparison(
     const hello: *const proto.Hello = @ptrCast(@alignCast(&hello_buf));
 
     if (!exec_client.available(hello)) {
-        std.debug.print(
+        tty.diag(
             "zzzbench compare: the probe at {f} was not started with --allow-exec," ++
                 " so it cannot run a comparator.\n" ++
                 "  Restart it with: zzzprobe {f} --allow-exec ...\n",
@@ -126,7 +126,7 @@ pub fn prepareComparison(
     // A probe at a typed `ssh:HOST:DIR` may predate heartbeats: its run
     // goes on if this bench vanishes, until the host's TCP gives up.
     if (ssh_transport.isSsh(endpoint) and hello.capabilities & proto.capability_heartbeat == 0) {
-        std.debug.print("zzzbench compare: this probe predates heartbeats, so its run would outlive this bench if it vanished; " ++
+        tty.diag("zzzbench compare: this probe predates heartbeats, so its run would outlive this bench if it vanished; " ++
             "a bare ssh:HOST stages a current one\n", .{});
     }
 
@@ -146,7 +146,7 @@ pub fn prepareComparison(
     var model_path_buf: [std.fs.max_path_bytes]u8 = undefined;
     const model_path = if (platform == .host) resolved: {
         const length = std.Io.Dir.cwd().realPathFile(io, opts.model, &model_path_buf) catch |err| {
-            std.debug.print(
+            tty.diag(
                 "zzzbench compare: --model '{f}' is not readable on this host: {s}\n",
                 .{ tty.safe(opts.model), @errorName(err) },
             );
@@ -274,7 +274,7 @@ pub fn prepareComparison(
 fn conditionsFor(platform: engine_manifest.Platform, hello: *const proto.Hello) plan_mod.Conditions {
     if (platform != .linux) return .unjudged;
     if (hello.capabilities & proto.capability_device_conditions == 0) {
-        std.debug.print("zzzbench compare: this probe predates device-condition reports, so throttling and swap are not judged; " ++
+        tty.diag("zzzbench compare: this probe predates device-condition reports, so throttling and swap are not judged; " ++
             "a bare ssh:HOST stages a current one\n", .{});
         return .unjudged;
     }
@@ -350,7 +350,7 @@ const SyncPhaseLog = struct {
         const self: *SyncPhaseLog = @ptrCast(@alignCast(ctx));
         if (self.last == status.phase) return;
         self.last = status.phase;
-        std.debug.print("zzzbench compare: {f} — {s} ({d} MiB)\n", .{ tty.safe(status.model), status.phase.label(), status.total_bytes >> 20 });
+        tty.diag("zzzbench compare: {f} — {s} ({d} MiB)\n", .{ tty.safe(status.model), status.phase.label(), status.total_bytes >> 20 });
     }
 };
 
@@ -382,7 +382,7 @@ fn deviceDigests(
     const digests = hashed catch |err| switch (err) {
         error.OutOfMemory, error.Canceled => |e| return e,
         else => {
-            std.debug.print("zzzbench compare: could not hash files on the device ({s}); the receipt records them as unknown\n", .{@errorName(err)});
+            tty.diag("zzzbench compare: could not hash files on the device ({s}); the receipt records them as unknown\n", .{@errorName(err)});
             return "";
         },
     };
@@ -422,14 +422,14 @@ pub fn findManifest(
     const manifest = for (manifests) |manifest| {
         if (std.mem.eql(u8, manifest.id, id)) break manifest;
     } else {
-        std.debug.print(
+        tty.diag(
             "zzzbench compare: no engine manifest with id '{f}'. See `zzzbench engines`.\n",
             .{tty.safe(id)},
         );
         return error.UnknownEngine;
     };
     if (!manifest.available(platform)) {
-        std.debug.print(
+        tty.diag(
             "zzzbench compare: engine '{s}' has no {s} binary in {f}\n",
             .{ manifest.id, @tagName(platform), tty.safe(manifest.source) },
         );
@@ -447,7 +447,7 @@ pub fn planArm(
     options: engine_command.ResolveOptions,
 ) !plan_mod.ArmPlan {
     const command = engine_command.resolve(arena, manifest, options) catch |err| {
-        std.debug.print(
+        tty.diag(
             "zzzbench compare: engine '{s}' cannot run this policy: {s}\n",
             .{ manifest.id, @errorName(err) },
         );
@@ -540,12 +540,17 @@ fn formatStamp(buf: []u8, unix_seconds: i64) []const u8 {
 
 pub fn reportEngineRegistryError(err: anyerror, diagnostic: engine_manifest.Diagnostic) void {
     if (err != error.InvalidManifest) {
-        std.debug.print("zzzbench: engine discovery failed: {s}\n", .{@errorName(err)});
+        tty.diag("zzzbench: engine discovery failed: {s}\n", .{@errorName(err)});
         return;
     }
-    std.debug.print("zzzbench: invalid engine manifest {f}", .{tty.safe(diagnostic.source)});
-    if (diagnostic.line > 0) std.debug.print(":{d}", .{diagnostic.line});
-    std.debug.print(": {s}", .{diagnostic.message()});
-    if (diagnostic.field.len > 0) std.debug.print(" ({f})", .{tty.safe(diagnostic.field)});
-    std.debug.print("\n", .{});
+    const problem: std.fmt.Alt(engine_manifest.Diagnostic, writeManifestProblem) = .{ .data = diagnostic };
+    tty.diag("zzzbench: invalid engine manifest {f}\n", .{problem});
+}
+
+/// `FILE:LINE: message (field)`, as far as each is known.
+fn writeManifestProblem(diagnostic: engine_manifest.Diagnostic, writer: *std.Io.Writer) std.Io.Writer.Error!void {
+    try writer.print("{f}", .{tty.safe(diagnostic.source)});
+    if (diagnostic.line > 0) try writer.print(":{d}", .{diagnostic.line});
+    try writer.print(": {s}", .{diagnostic.message()});
+    if (diagnostic.field.len > 0) try writer.print(" ({f})", .{tty.safe(diagnostic.field)});
 }

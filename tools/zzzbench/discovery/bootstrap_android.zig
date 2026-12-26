@@ -4,12 +4,12 @@
 
 const std = @import("std");
 const proto = @import("proto");
-const tui = @import("tuiz");
 
 const android = @import("android.zig");
 const bundle = @import("../bundle.zig");
 const process = @import("../process.zig");
 const StandIn = @import("../stand_in.zig").StandIn;
+const tty = @import("../tty.zig");
 const wire = @import("../wire.zig");
 
 pub const Prepared = struct {
@@ -133,17 +133,17 @@ const Adoption = struct {
 /// ours. Says why when it will not.
 fn adoptRunning(gpa: std.mem.Allocator, io: std.Io, adb: android.Adb, serial: []const u8, c: Adoption) NoAnswer!bool {
     if (c.hello.proto_version < proto.run_spec_min_version or c.hello.has_engine != 1) {
-        std.debug.print("zzzbench: {s}: replacing probe without run-time model support\n", .{serial});
+        tty.diag("zzzbench: {f}: replacing probe without run-time model support\n", .{tty.safe(serial)});
         return false;
     }
     switch (try reuseDecisionFor(gpa, io, adb, serial, c.running, c.probe_path, c.engine_path)) {
         .reuse => {},
         .replace_stale => {
-            std.debug.print("zzzbench: {s}: replacing probe — the one running is a different binary\n", .{serial});
+            tty.diag("zzzbench: {f}: replacing probe — the one running is a different binary\n", .{tty.safe(serial)});
             return false;
         },
         .replace_unverifiable => {
-            std.debug.print("zzzbench: {s}: replacing probe — cannot tell which binary it is\n", .{serial});
+            tty.diag("zzzbench: {f}: replacing probe — cannot tell which binary it is\n", .{tty.safe(serial)});
             return false;
         },
     }
@@ -152,13 +152,13 @@ fn adoptRunning(gpa: std.mem.Allocator, io: std.Io, adb: android.Adb, serial: []
     // runs the engine at *its* path, which that workspace overwrites on
     // its next launch, and it keeps serving that workspace's dashboard.
     if (c.foreign == .replace and !isOurProbe(c.running.?.path, c.remote_probe)) {
-        std.debug.print(
-            "zzzbench: {s}: replacing probe — same binary, but another workspace launched it (--replace-probe)\n",
-            .{serial},
+        tty.diag(
+            "zzzbench: {f}: replacing probe — same binary, but another workspace launched it (--replace-probe)\n",
+            .{tty.safe(serial)},
         );
         return false;
     }
-    std.debug.print("zzzbench: {s}: reusing already-running probe (same binary)\n", .{serial});
+    tty.diag("zzzbench: {f}: reusing already-running probe (same binary)\n", .{tty.safe(serial)});
     return true;
 }
 
@@ -200,7 +200,7 @@ fn clearPort(
     }
     if (!mayStopForeign(gpa, io, adb, serial, probe.?, foreign)) return error.IncompatibleProbeRunning;
     if (!try killIfStillHolder(gpa, io, adb, serial, probe.?)) {
-        std.debug.print("  it changed while you were asked; nothing was stopped — retry\n", .{});
+        tty.diag("  it changed while you were asked; nothing was stopped — retry\n", .{});
         return error.IncompatibleProbeRunning;
     }
     if (try stillHeld(gpa, io, adb, serial, endpoint)) return error.IncompatibleProbeRunning;
@@ -425,29 +425,27 @@ fn mayStopForeign(
     // hand-launched probe's argv can carry terminal escapes. The pid is
     // all digits by construction (`ProbeLines`).
     var uptime_buf: [32]u8 = undefined;
-    var path_buf: [256]u8 = undefined;
-    var safe_uptime_buf: [32]u8 = undefined;
     const uptime = probeUptime(gpa, io, adb, serial, probe.pid, &uptime_buf);
-    std.debug.print(
-        "zzzbench: {s}: port 7779 is held by a probe outside this workspace:\n  {s} (pid {s}, up {s})\n",
+    tty.diag(
+        "zzzbench: {f}: port 7779 is held by a probe outside this workspace:\n  {f} (pid {s}, up {f})\n",
         .{
-            serial,
-            if (probe.path.len > 0) tui.sanitize.into(&path_buf, probe.path) else "(path unknown)",
+            tty.safe(serial),
+            tty.safe(if (probe.path.len > 0) probe.path else "(path unknown)"),
             probe.pid,
-            tui.sanitize.into(&safe_uptime_buf, uptime),
+            tty.safe(uptime),
         },
     );
     switch (foreign) {
         .refuse => {
-            std.debug.print("  stop it with: adb -s {s} shell kill {s}\n", .{ serial, probe.pid });
+            tty.diag("  stop it with: adb -s {f} shell kill {s}\n", .{ tty.safe(serial), probe.pid });
             return false;
         },
         .replace => {
-            std.debug.print("  stopping it (--replace-probe)\n", .{});
+            tty.diag("  stopping it (--replace-probe)\n", .{});
             return true;
         },
         .ask => {
-            std.debug.print(
+            tty.diag(
                 "  Stopping it ends any run that workspace has in flight on this device.\n" ++
                     "  Stop it and launch this workspace's probe? [y/N] ",
                 .{},

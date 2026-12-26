@@ -18,6 +18,7 @@ const config_file = @import("../config_file.zig");
 const device = @import("device.zig");
 const process = @import("../process.zig");
 const ssh_transport = @import("../ssh_transport.zig");
+const tty = @import("../tty.zig");
 const workers = @import("workers.zig");
 
 /// One alias, as `ssh -G` resolves it.
@@ -97,7 +98,7 @@ pub fn hosts(
     });
     if (aliases.exceeded) |limit| {
         var notice_buf: [256]u8 = undefined;
-        if (incompleteNotice(&notice_buf, limit)) |notice| std.debug.print("{s}", .{notice});
+        if (incompleteNotice(&notice_buf, limit)) |notice| tty.diag("{s}", .{notice});
     }
     const found = try arena.alloc(Host, aliases.names.len);
     for (aliases.names, found) |alias, *host| host.* = .{ .alias = alias };
@@ -154,7 +155,7 @@ fn excludePatterns(
     return config_file.stringArray(arena, text, "ssh_config_exclude") catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => |e| {
-            std.debug.print("zzzbench: config.toml: ssh_config_exclude ignored: {s}\n", .{config_file.describe(e)});
+            tty.diag("zzzbench: config.toml: ssh_config_exclude ignored: {s}\n", .{config_file.describe(e)});
             return &.{};
         },
     };

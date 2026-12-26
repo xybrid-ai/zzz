@@ -8,6 +8,7 @@ const device = @import("device.zig");
 const ios = @import("ios.zig");
 const ssh = @import("ssh.zig");
 const ssh_config = @import("ssh_config.zig");
+const tty = @import("../tty.zig");
 const wire = @import("../wire.zig");
 
 pub const Filter = enum { all, android, ios, host, linux };
@@ -111,14 +112,14 @@ fn endpointProbeState(endpoint: []const u8) device.ProbeState {
 pub fn writeTable(writer: *std.Io.Writer, candidates: []const device.Candidate) !void {
     try writer.writeAll("ID                       PLATFORM  TRANSPORT   STATE         PROBE     NAME                   SOC              SOURCE\n");
     for (candidates) |candidate| {
-        try writer.print("{s: <24} {s: <9} {s: <11} {s: <13} {s: <9} {s: <22} {s: <16} {s}\n", .{
-            candidate.id,
-            candidate.platformName(),
+        try writer.print("{f} {f} {s: <11} {f} {s: <9} {f} {f} {s}\n", .{
+            tty.column(candidate.id, 24),
+            tty.column(candidate.platformName(), 9),
             candidate.transport,
-            candidate.transport_state,
+            tty.column(candidate.transport_state, 13),
             candidate.probe_state.label(),
-            candidate.name,
-            candidate.soc,
+            tty.column(candidate.name, 22),
+            tty.column(candidate.soc, 16),
             sourceLabel(candidate.source),
         });
     }
@@ -177,6 +178,22 @@ test "device JSON is stable and scriptable" {
         "[{\"id\":\"pixel\",\"platform\":\"android\",\"name\":\"Pixel 8\",\"soc\":\"\",\"transport\":\"adb-usb\",\"transport_state\":\"ready\",\"selectable\":true,\"probe_state\":\"live\",\"source\":\"discovered\",\"address\":\"\"}]\n",
         writer.buffered(),
     );
+}
+
+test "an SSH host's name cannot drive the terminal from the device table, nor bend it" {
+    const candidates = [_]device.Candidate{
+        .{ .platform = .linux, .id = "ssh:pi\u{9b}2J", .name = "pi\u{9b}2J", .transport = "ssh", .transport_state = "ready", .source = .ssh_config },
+        .{ .platform = .ios, .id = "phone", .name = "Zoë's phone", .transport = "coredevice" },
+    };
+    var buf: [512]u8 = undefined;
+    var writer: std.Io.Writer = .fixed(&buf);
+    try writeTable(&writer, &candidates);
+    try std.testing.expectEqualStrings(
+        \\ID                       PLATFORM  TRANSPORT   STATE         PROBE     NAME                   SOC              SOURCE
+        \\ssh:pi?2J                linux     ssh         ready         unknown   pi?2J                                   ssh-config
+        \\phone                    ios       coredevice  ready         unknown   Zoë's phone                             discovered
+        \\
+    , writer.buffered());
 }
 
 test "filtered discovery propagates its scanner failure" {

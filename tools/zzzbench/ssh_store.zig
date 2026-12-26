@@ -15,12 +15,13 @@
 //! so a probe already running keeps the file it opened.
 
 const std = @import("std");
-const tui = @import("tuiz");
 
 const process = @import("process.zig");
 const remote_digest = @import("remote_digest.zig");
 const ssh_client = @import("ssh_client.zig");
 const ssh_transport = @import("ssh_transport.zig");
+const Stderr = @import("stand_in.zig").Stderr;
+const tty = @import("tty.zig");
 
 /// The first line every query prints. Anything ahead of it came from the
 /// host's login scripts writing to stdout, and the probe session that
@@ -96,9 +97,9 @@ pub fn stage(
     if (result.succeeded()) return;
     if (result.term == .exited and result.term.exited == stage_digest_mismatch) {
         // Named as this side knows it: `name` may be a candidate's.
-        std.debug.print("zzzbench: {s}: {s} arrived with a different SHA-256; nothing was replaced\n", .{
-            host,
-            std.fs.path.basename(local_path),
+        tty.diag("zzzbench: {f}: {f} arrived with a different SHA-256; nothing was replaced\n", .{
+            tty.safe(host),
+            tty.safe(std.fs.path.basename(local_path)),
         });
         return error.UploadChecksumMismatch;
     }
@@ -266,27 +267,26 @@ pub fn runReported(
 ) !ssh_transport.Run {
     const result = ssh_transport.run(gpa, io, host, command, options) catch |err| {
         switch (err) {
-            error.SshMissing, error.SshUnusable => std.debug.print("zzzbench: {s}: {s}\n", .{ host, ssh_client.hint(err).? }),
-            error.Timeout => std.debug.print("zzzbench: {s}: no answer within {d}s\n", .{ host, options.timeout_s }),
-            error.UploadStalled => std.debug.print("zzzbench: {s}: the upload stalled; nothing was taken for {d}s\n", .{ host, options.timeout_s }),
+            error.SshMissing, error.SshUnusable => tty.diag("zzzbench: {f}: {s}\n", .{ tty.safe(host), ssh_client.hint(err).? }),
+            error.Timeout => tty.diag("zzzbench: {f}: no answer within {d}s\n", .{ tty.safe(host), options.timeout_s }),
+            error.UploadStalled => tty.diag("zzzbench: {f}: the upload stalled; nothing was taken for {d}s\n", .{ tty.safe(host), options.timeout_s }),
             else => {},
         }
         return err;
     };
     if (result.sshFailure()) |failure| {
-        std.debug.print("zzzbench: {s}: {s} — {s}\n", .{ host, failure.state(), failure.hint() });
+        tty.diag("zzzbench: {f}: {s} — {s}\n", .{ tty.safe(host), failure.state(), failure.hint() });
         result.deinit(gpa);
         return error.SshFailed;
     }
     return result;
 }
 
-/// Report the remote command's own last word, sanitized, and fail.
+/// Report the remote command's own last word, and fail.
 pub fn remoteFailure(host: []const u8, doing: []const u8, result: ssh_transport.Run) error{RemoteCommandFailed} {
-    var line_buf: [160]u8 = undefined;
     const stderr = std.mem.trim(u8, result.stderr, " \t\r\n");
     const last = if (std.mem.lastIndexOfScalar(u8, stderr, '\n')) |at| stderr[at + 1 ..] else stderr;
-    std.debug.print("zzzbench: {s}: failed while {s}: {s}\n", .{ host, doing, tui.sanitize.into(&line_buf, last) });
+    tty.diag("zzzbench: {f}: failed while {s}: {f}\n", .{ tty.safe(host), doing, tty.quoted(last, 160) });
     return error.RemoteCommandFailed;
 }
 
@@ -359,4 +359,47 @@ test "a digest query that cannot be built for want of memory says so" {
         "example-pi",
         &.{"/srv/model.gguf"},
     ));
+}
+
+/// A host the config accepts and a terminal would act on: U+009B begins a
+/// control sequence, as ESC [ does.
+const hostile_host = "example-pi\u{9b}2J";
+
+test "a host's name cannot reach the terminal as a command, whatever is said of it" {
+    try std.testing.expect(ssh_transport.validHost(hostile_host));
+    var said = "sh: \x1b[31mno space\n".*;
+    const failed: ssh_transport.Run = .{ .term = .{ .exited = 1 }, .stdout = &.{}, .stderr = &said };
+    var stderr: Stderr = try .begin();
+    defer stderr.deinit();
+    try std.testing.expectEqual(error.RemoteCommandFailed, remoteFailure(hostile_host, "uploading", failed));
+    try std.testing.expectEqualStrings(
+        "zzzbench: example-pi?2J: failed while uploading: sh: ?[31mno space\n",
+        try stderr.take(),
+    );
+}
+
+test "a model's file name cannot reach the terminal as a command or a line of its own" {
+    const failing_io = @import("failing_io.zig");
+    const name = "Demo\x1b[2J\nzzzbench: model selected.gguf";
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = name, .data = "" });
+    const root = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
+    defer std.testing.allocator.free(root);
+    const path = try std.fs.path.join(std.testing.allocator, &.{ root, name });
+    defer std.testing.allocator.free(path);
+    ssh_transport.setClient(.{ .path = "/usr/bin/ssh", .failure = null });
+    defer ssh_transport.setClient(.{});
+    // The host's own check of what arrived, failing.
+    const io = failing_io.spawnAfter(&.{"cat >/dev/null; exit 3"}, error.OutOfMemory);
+    var stderr: Stderr = try .begin();
+    defer stderr.deinit();
+    try std.testing.expectError(
+        error.UploadChecksumMismatch,
+        stage(std.testing.allocator, io, "example-pi", "/srv/zzz", "model.gguf", path, @splat(0xab), .data, null, .{}),
+    );
+    try std.testing.expectEqualStrings(
+        "zzzbench: example-pi: Demo?[2J?zzzbench: model selected.gguf arrived with a different SHA-256; nothing was replaced\n",
+        try stderr.take(),
+    );
 }

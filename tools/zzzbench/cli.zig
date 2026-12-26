@@ -406,7 +406,7 @@ pub const Diagnostic = union(enum) {
     duplicate_comparator: []const u8,
 
     pub fn report(self: Diagnostic) void {
-        std.debug.print("{f}", .{self});
+        tty.diag("{f}", .{self});
     }
 
     pub fn format(self: Diagnostic, w: *std.Io.Writer) std.Io.Writer.Error!void {
@@ -1603,6 +1603,36 @@ test "a listing that fails exits 2 and prints no list" {
             defer std.testing.allocator.free(args);
             try ExitTest.expectRefused(.setup, args, config_home, case.reason);
         }
+    }
+}
+
+test "a listing whose reader has gone says it was not written, and exits 2" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    var env = std.process.Environ.Map.init(gpa);
+    defer env.deinit();
+    for ([_][]const []const u8{ &.{}, &.{"--json"} }) |format| {
+        const argv = try std.mem.concat(gpa, []const u8, &.{ &.{ ExitTest.exe, "engines" }, format });
+        defer gpa.free(argv);
+        const unread = try std.Io.Threaded.pipe2(.{ .CLOEXEC = true });
+        _ = std.c.close(unread[0]);
+        const stdout: std.Io.File = .{ .handle = unread[1], .flags = .{ .nonblocking = false } };
+        var child = child: {
+            defer stdout.close(io);
+            break :child try ExitTest.process.spawn(io, .{
+                .argv = argv,
+                .environ_map = &env,
+                .stdin = .ignore,
+                .stdout = .{ .file = stdout },
+                .stderr = .pipe,
+            });
+        };
+        defer ExitTest.process.cleanup(&child, io);
+        const term = try ExitTest.process.wait(&child, io, .within(10 * std.time.ns_per_s));
+        var buf: [256]u8 = undefined;
+        const said = buf[0..try child.stderr.?.readStreaming(io, &.{&buf})];
+        try std.testing.expectEqualStrings("zzzbench: engine discovery failed: WriteFailed\n", said);
+        try std.testing.expectEqual(@intFromEnum(ExitStatus.setup), term.exited);
     }
 }
 

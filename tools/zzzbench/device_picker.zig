@@ -12,6 +12,7 @@ const ssh_transport = @import("ssh_transport.zig");
 const keys = @import("keys.zig");
 const picker_screen = @import("ui/picker_screen.zig");
 const theme = @import("ui/theme.zig");
+const tty = @import("tty.zig");
 const workers = @import("discovery/workers.zig");
 
 pub const max_selected: usize = 5;
@@ -28,13 +29,13 @@ pub const SearchStatus = struct {
         var buf: [512]u8 = undefined;
         var writer: std.Io.Writer = .fixed(&buf);
         writeLoading(&writer, scope) catch return .{};
-        std.debug.print("{s}", .{writer.buffered()});
+        tty.writeErr(writer.buffered()) catch return .{};
         return .{ .active = true };
     }
 
     pub fn clear(self: *SearchStatus) void {
         if (!self.active) return;
-        std.debug.print("\r\x1b[2K", .{});
+        tty.writeErr("\r\x1b[2K") catch {};
         self.active = false;
     }
 };
@@ -141,8 +142,8 @@ pub fn interactive(allocator: std.mem.Allocator, candidates: []device.Candidate,
     defer raw.disable();
     if (!raw.enabled) return error.InteractiveSelectionNeedsTty;
 
-    std.debug.print("\x1b[?1049h\x1b[?25l", .{});
-    defer std.debug.print("\x1b[?25h\x1b[?1049l", .{});
+    try tty.writeErr("\x1b[?1049h\x1b[?25l");
+    defer tty.writeErr("\x1b[?25h\x1b[?1049l") catch {};
 
     var dirty = true;
     while (true) {
