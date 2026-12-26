@@ -802,17 +802,6 @@ fn appendArm(
         try @import("engine_contract").check(arena, io, command.argv[0]);
     }
 
-    // The wire carries environment overrides as KEY=VALUE, so the shape
-    // conversion happens once, here, rather than per repetition.
-    var environment = try arena.alloc([]const u8, command.environment.len);
-    for (command.environment, 0..) |entry, index| {
-        environment[index] = try std.fmt.allocPrint(
-            arena,
-            "{s}={s}",
-            .{ entry.key, entry.value },
-        );
-    }
-
     // What actually ran, when this host can see it. A receipt that names
     // a path proves nothing once that path has been rebuilt.
     const digest_buf = try arena.alloc(u8, 64);
@@ -838,7 +827,7 @@ fn appendArm(
         .fidelity = manifest.fidelity,
         .metrics = manifest.metrics,
         .argv = command.argv,
-        .environment = environment,
+        .environment = command.environment,
         .binary_sha256 = binary_sha256,
     });
     try sources.append(arena, manifest.source);
