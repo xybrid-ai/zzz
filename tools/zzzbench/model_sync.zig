@@ -138,6 +138,14 @@ const CacheEntry = struct {
     size_bytes: u64,
 };
 
+/// Put `model` on every target and name the file each one opens, in the order
+/// of `targets`. A target it fails for ends the sync; the ones before it keep
+/// what they were sent, and the cache spares them the next upload.
+///
+/// `arena` takes the remote paths the result points into and nothing else;
+/// after a failure it may hold those of the targets already done. A host
+/// target's path is `model.path` itself and lives as long as `model`. All
+/// other memory comes from `gpa` and is freed before this returns.
 pub fn prepare(
     gpa: std.mem.Allocator,
     arena: std.mem.Allocator,
@@ -300,7 +308,8 @@ fn prepareSsh(
     const host = endpoint.host;
     // The cache names the machine, not the directory: a remote path is
     // only unique on its own host.
-    const device = try std.fmt.allocPrint(arena, "{s}{s}", .{ ssh_transport.prefix, host });
+    const device = try std.fmt.allocPrint(gpa, "{s}{s}", .{ ssh_transport.prefix, host });
+    defer gpa.free(device);
     report(reporter, .{
         .phase = .checking,
         .model = model.name,
@@ -871,6 +880,42 @@ test "an ssh target syncs to its endpoint; without one it is refused before a tr
             model,
             null,
         ));
+    }
+}
+
+test "a sync leaves its caller the remote path and nothing else" {
+    const failing_io = @import("failing_io.zig");
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "Demo-1B-Q4_0.gguf", .data = "abc" });
+    const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(root);
+    const local = try std.fs.path.join(gpa, &.{ root, "Demo-1B-Q4_0.gguf" });
+    defer gpa.free(local);
+    var model = sample_model;
+    model.path = local;
+    model.size_bytes = "abc".len;
+    ssh_transport.setClient(.{ .path = "/usr/bin/ssh", .failure = null });
+    defer ssh_transport.setClient(.{});
+
+    // SHA-256 of "abc", from FIPS 180-2.
+    const hashed = "echo 'ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad  -'";
+    const slot = "printf '" ++ ssh_store.marker ++ "\\n/srv/zzz/models/ba7816bf8f01/Demo-1B-Q4_0.gguf\\n3\\n/dev/sda1 9 1 8 1%% /srv\\n'";
+    const target: Target = .{ .kind = .ssh, .id = "ssh:board", .endpoint = "ssh:board:/srv/zzz" };
+    var kept: std.testing.FailingAllocator = .init(gpa, .{});
+    // Hashed on the host the first time, taken from the cache the second.
+    inline for (.{ &.{ slot, hashed }, &.{slot} }) |answers| {
+        kept.allocated_bytes = 0;
+        const answered = failing_io.spawnAfter(answers, error.FileNotFound);
+        const prepared = try prepare(gpa, kept.allocator(), answered, "/workspace", root, &.{ .{ .kind = .host }, target }, model, null);
+        defer kept.allocator().free(prepared.paths[1]);
+        try std.testing.expectEqual(@as(usize, 2), prepared.len);
+        // This machine opens the model where it is.
+        try std.testing.expectEqual(local.ptr, prepared.paths[0].ptr);
+        try std.testing.expectEqualStrings("/srv/zzz/models/ba7816bf8f01/Demo-1B-Q4_0.gguf", prepared.paths[1]);
+        try std.testing.expectEqual(prepared.paths[1].len, kept.allocated_bytes);
     }
 }
 
