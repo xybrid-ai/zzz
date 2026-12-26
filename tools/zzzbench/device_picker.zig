@@ -6,10 +6,13 @@ const std = @import("std");
 const tui = @import("tuiz");
 
 const device = @import("discovery/device.zig");
+const ssh = @import("discovery/ssh.zig");
 const ssh_checks = @import("discovery/ssh_checks.zig");
+const ssh_transport = @import("ssh_transport.zig");
 const keys = @import("keys.zig");
 const picker_screen = @import("ui/picker_screen.zig");
 const theme = @import("ui/theme.zig");
+const workers = @import("discovery/workers.zig");
 
 pub const max_selected: usize = 5;
 
@@ -380,8 +383,8 @@ pub const Picker = struct {
         return .redraw;
     }
 
-    /// Launch, unless a picked host is still answering: then wait for it,
-    /// and let `tick` launch.
+    /// Launch, unless a picked host is still to answer: then have it asked
+    /// before any host nobody picked, wait for it, and let `tick` launch.
     fn launch(self: *Picker) Action {
         if (self.selection.len < self.min_selected) return .none;
         const checks = self.checks orelse return .launch;
@@ -397,6 +400,12 @@ pub const Picker = struct {
             self.pending_launch = false;
             return .launch;
         };
+        // Each goes to the front, so the first pick goes last.
+        var at = self.selection.len;
+        while (at > 0) {
+            at -= 1;
+            checks.askNext(self.selection.indices[at]);
+        }
         self.pending_launch = true;
         self.say("waiting for {s}{s} to answer…", .{ self.candidates[index].name, if (others) " and others" else "" });
         return .redraw;
@@ -609,6 +618,46 @@ test "SSH config hosts start folded under one header and open on space or right"
     try std.testing.expect(picker.selection.contains(1));
     _ = picker.press(.toggle);
     try std.testing.expectEqual(@as(usize, 5), picker.line_count);
+}
+
+/// Answers for SSH config hosts in place of `ssh_checks.Checks.ask`.
+const Answering = struct {
+    var crowd: workers.TestCrowd = undefined;
+
+    fn ask(_: std.mem.Allocator, _: std.mem.Allocator, _: std.Io, host: []const u8, limits: ssh_transport.Limits) error{ OutOfMemory, Canceled }!ssh.Check {
+        crowd.visit(host, limits) catch return .{ .state = "unreachable" };
+        return .{ .state = "ready", .selectable = true };
+    }
+};
+
+test "enter asks the picked hosts ahead of those still queued, then launches" {
+    const gpa = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    var candidates = [_]device.Candidate{
+        configHost("pi-0", .direct), configHost("pi-1", .direct), configHost("pi-2", .direct), configHost("pi-3", .direct),
+        configHost("pi-4", .direct), configHost("pi-5", .direct), configHost("pi-6", .direct), configHost("pi-7", .direct),
+        configHost("pi-8", .direct), configHost("pi-9", .direct), configHost("nas", .direct),  configHost("orb", .direct),
+    };
+    Answering.crowd = .{ .io = std.testing.io, .expected = candidates.len, .passes = 0 };
+    var checks = try ssh_checks.Checks.init(gpa, arena.allocator(), std.testing.io, &candidates);
+    defer checks.finish(&candidates);
+    checks.ask = Answering.ask;
+    var picker = try testPicker(&candidates, .{ .expanded = true, .checks = &checks });
+    defer picker.deinit(gpa);
+    try Answering.crowd.waitArrived(8);
+    try picker.selection.append(10);
+    try picker.selection.append(11);
+    try std.testing.expectEqual(Action.redraw, picker.press(.select));
+    try std.testing.expectEqualStrings("waiting for nas and others to answer…", picker.note.?);
+    Answering.crowd.allow(candidates.len);
+    const patience: ssh_transport.Limits = .within(5 * std.time.ns_per_s);
+    while (picker.tick() != .launch) {
+        try patience.check();
+        try std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake);
+    }
+    try std.testing.expectEqualStrings("nas", Answering.crowd.names[8]);
+    try std.testing.expectEqualStrings("orb", Answering.crowd.names[9]);
 }
 
 test "a group with a picked host opens, and --platform linux opens it too" {

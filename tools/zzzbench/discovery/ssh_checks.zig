@@ -1,7 +1,8 @@
 //! Identity checks of SSH config hosts while a picker shows them. Requested
 //! rows queue for a few worker threads (`workers.max_workers`), so a host
 //! that is down holds one of them for eight seconds and nothing else, and
-//! the list stays live while they run.
+//! the list stays live while they run. A row about to be launched goes to the
+//! front of the queue.
 //!
 //! The picker's thread makes every call on `Checks` and is the only one that
 //! touches a row. A worker knows nothing of rows: it takes the next slot off
@@ -29,8 +30,9 @@ pub const Checks = struct {
 
     /// Guards the fields down to `answered`, and every slot's `phase`.
     mutex: std.Io.Mutex = .init,
-    /// Slots in the order their rows were requested. A slot is queued at
-    /// most once, so there is room for all of them and never for more.
+    /// Slots in the order their rows were requested, but for those `askNext`
+    /// moved up. A slot is queued at most once, so there is room for all of
+    /// them and never for more.
     queue: []*Slot,
     /// How many slots were ever queued, taken by a worker, and answered.
     queued: usize = 0,
@@ -124,6 +126,18 @@ pub const Checks = struct {
 
     pub fn startAll(self: *Checks, candidates: []device.Candidate) void {
         for (self.slots) |slot| self.start(candidates, slot.index);
+    }
+
+    /// Have the row at `index` asked before all the others still queued. One
+    /// that is not queued is left as it is.
+    pub fn askNext(self: *Checks, index: usize) void {
+        const slot = self.slotFor(index) orelse return;
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        const waiting = self.queue[self.taken..self.queued];
+        const at = std.mem.indexOfScalar(*Slot, waiting, slot) orelse return;
+        std.mem.copyBackwards(*Slot, waiting[1 .. at + 1], waiting[0..at]);
+        waiting[0] = slot;
     }
 
     /// Start a worker for one more row, unless one is free for it or there
@@ -464,6 +478,31 @@ test "twenty rows are asked eight at a time, in the order they were requested" {
         try std.testing.expectEqualStrings(ssh.hostOf(Twenty.names[11 - i]), host);
     }
     for (0..Twenty.count) |index| try std.testing.expect(!checks.busy(index));
+}
+
+test "a queued row can be moved ahead of the others, which keep their order" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var candidates = Twenty.rows();
+    Twenty.crowd.passes = 0;
+    var checks = try Checks.init(std.testing.allocator, arena.allocator(), std.testing.io, &candidates);
+    defer checks.finish(&candidates);
+    checks.ask = Twenty.ask;
+    checks.askNext(4);
+    checks.startAll(&candidates);
+    try Twenty.crowd.waitArrived(8);
+    checks.askNext(19);
+    checks.askNext(12);
+    // The first in the queue, one being asked, and one without a check.
+    checks.askNext(12);
+    checks.askNext(0);
+    checks.askNext(Twenty.count);
+    Twenty.crowd.allow(Twenty.count);
+    checks.runNow(&candidates, &Twenty.every);
+    try Twenty.expectAllAnswered(&candidates);
+    for ([_]usize{ 12, 19, 8, 9, 10, 11, 13, 14, 15, 16, 17, 18 }, Twenty.crowd.names[8..Twenty.count]) |row, host| {
+        try std.testing.expectEqual(row, Twenty.rowOf(host));
+    }
 }
 
 test "a scripted check of more rows than workers completes every one" {
