@@ -54,6 +54,8 @@ local dashboard has a direct engine runner; these are distinct execution paths.
 | Location | Responsibility |
 |---|---|
 | `tools/zzzbench/main.zig`, `cli.zig` | Application setup, command parsing, event loop |
+| `tools/zzzbench/list_command.zig` | The `devices`, `models` and `engines` listings |
+| `tools/zzzbench/open_devices.zig`, `host_engine.zig` | The devices and the host engine a command line names or finds |
 | `tools/zzzbench/compare_command.zig` | `zzzbench compare` and `--vs`: one comparison, run and printed |
 | `tools/zzzbench/comparison/plan.zig`, `run.zig`, `aggregate.zig` | Policy and ordering, repetitions and their events, rates and ratios |
 | `tools/zzzbench/comparison/result.zig` | The measured result, the only one every output reads |

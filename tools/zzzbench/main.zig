@@ -7,6 +7,9 @@
 //! Structure:
 //!   cli.zig            argument parsing
 //!   compare_command.zig  headless `compare` and the dashboard's `--vs`
+//!   list_command.zig   `devices`, `models` and `engines`
+//!   open_devices.zig   the devices a command line names or discovers
+//!   host_engine.zig    the engine this computer runs
 //!   wire.zig           socket plumbing + frame extraction
 //!   engine.zig         engine state and the host-local runner
 //!   peer.zig           one comparison device
@@ -41,11 +44,14 @@ const engine_manifest = @import("engine_manifest.zig");
 const engine_registry = @import("engine_registry.zig");
 const device_comparison = @import("device_comparison.zig");
 const device = @import("discovery/device.zig");
+const host_engine = @import("host_engine.zig");
+const list_command = @import("list_command.zig");
 const logos_preview = @import("logos_preview.zig");
 const model_catalog = @import("model_catalog.zig");
 const model_picker = @import("model_picker.zig");
 const model_selection = @import("model_selection.zig");
 const params_editor = @import("params_editor.zig");
+const open_devices = @import("open_devices.zig");
 const picker_screen = @import("ui/picker_screen.zig");
 const model_sync = @import("model_sync.zig");
 const peer_mod = @import("peer.zig");
@@ -154,9 +160,9 @@ fn bench(init: std.process.Init) !cli.ExitStatus {
         // front of it, not a second implementation.
         .comparison_screen => |wanted| compareEngines(init, argv0, wanted, .screen),
         .compare => |wanted| compareEngines(init, argv0, wanted.comparison, if (wanted.json) .json else .table),
-        .devices => |list| showDevices(init, list),
-        .models => |list| showModels(init, list),
-        .engines => |list| showEngines(init, list),
+        .devices => |list| if (findSsh(init)) list_command.devices(init, list) else .setup,
+        .models => |list| list_command.models(init, list),
+        .engines => |list| list_command.engines(init, list),
         .ssh_check => |check| checkSsh(init, check),
         .probe_test => |targets| testProbes(init, targets),
     };
@@ -178,35 +184,6 @@ fn showLogos() cli.ExitStatus {
     return .success;
 }
 
-fn showDevices(init: std.process.Init, list: cli.DeviceList) cli.ExitStatus {
-    if (!findSsh(init)) return .setup;
-    listDevices(init.gpa, init.arena.allocator(), init.io, init.environ_map, list) catch |err| {
-        reportDiscoveryError(err, "");
-        return .setup;
-    };
-    return .success;
-}
-
-fn showModels(init: std.process.Init, list: cli.ModelList) !cli.ExitStatus {
-    const workspace_path = try std.process.currentPathAlloc(init.io, init.gpa);
-    defer init.gpa.free(workspace_path);
-    listModels(init.gpa, init.arena.allocator(), init.io, workspace_path, init.environ_map, list.json) catch |err| {
-        var reason_buf: [128]u8 = undefined;
-        std.debug.print("zzzbench: model discovery failed: {s}\n", .{model_catalog.describeError(&reason_buf, err)});
-        return .setup;
-    };
-    return .success;
-}
-
-fn showEngines(init: std.process.Init, list: cli.EngineList) cli.ExitStatus {
-    var diagnostic: engine_manifest.Diagnostic = .{};
-    listEngines(init.gpa, init.arena.allocator(), init.io, init.environ_map, list, &diagnostic) catch |err| {
-        compare_command.reportEngineRegistryError(err, diagnostic);
-        return .setup;
-    };
-    return .success;
-}
-
 fn checkSsh(init: std.process.Init, check: cli.SshCheck) cli.ExitStatus {
     if (!findSsh(init)) return .setup;
     // Exit 1 is reserved for a failed lifecycle assertion; a check that
@@ -223,9 +200,9 @@ fn testProbes(init: std.process.Init, targets: cli.ProbeTest) !cli.ExitStatus {
     const workspace_path = try std.process.currentPathAlloc(init.io, init.gpa);
     defer init.gpa.free(workspace_path);
     var peer_buf: [cli.max_peers]Peer = undefined;
-    const opened = openDevices(init, workspace_path, targets.endpoint, targets.probes.slice(), targets.discovery, &peer_buf) catch |err| {
-        reportDiscoveryError(err, namedDevices(targets.discovery));
-        return discoveryStatus(err);
+    const opened = open_devices.open(init, workspace_path, targets.endpoint, targets.probes.slice(), targets.discovery, &peer_buf) catch |err| {
+        open_devices.reportError(err, open_devices.namedDevices(targets.discovery));
+        return open_devices.failureStatus(err);
     };
     const code = probe_test.run(opened.endpoint, peer_buf[0..opened.peer_count]) catch |e| {
         std.debug.print("zzzbench probe-test: {s}\n", .{@errorName(e)});
@@ -243,7 +220,7 @@ fn compareEngines(
     if (!findSsh(init)) return .setup;
     const workspace_path = try std.process.currentPathAlloc(init.io, init.gpa);
     defer init.gpa.free(workspace_path);
-    const engine = findHostEngine(init, argv0, workspace_path, wanted.engine_bin) orelse return .setup;
+    const engine = host_engine.find(init, argv0, workspace_path, wanted.engine_bin) orelse return .setup;
     var opts = wanted;
     opts.engine_bin = engine.path;
     opts.engine_bin_override = engine.named;
@@ -266,12 +243,12 @@ fn openDashboard(init: std.process.Init, argv0: []const u8, wanted: cli.Dashboar
     // engine fallback (`zig-out/bin/zzz`) resolve against it.
     const workspace_path = try std.process.currentPathAlloc(init.io, allocator);
     defer allocator.free(workspace_path);
-    const engine = findHostEngine(init, argv0, workspace_path, wanted.engine_bin) orelse return .setup;
+    const engine = host_engine.find(init, argv0, workspace_path, wanted.engine_bin) orelse return .setup;
 
     var peer_buf: [cli.max_peers]Peer = undefined;
-    const opened = openDevices(init, workspace_path, wanted.endpoint, wanted.probes.slice(), wanted.discovery, &peer_buf) catch |err| {
-        reportDiscoveryError(err, namedDevices(wanted.discovery));
-        return discoveryStatus(err);
+    const opened = open_devices.open(init, workspace_path, wanted.endpoint, wanted.probes.slice(), wanted.discovery, &peer_buf) catch |err| {
+        open_devices.reportError(err, open_devices.namedDevices(wanted.discovery));
+        return open_devices.failureStatus(err);
     };
     const model_targets = opened.model_targets[0..opened.model_target_count];
 
@@ -365,129 +342,6 @@ fn findSsh(init: std.process.Init) bool {
     return true;
 }
 
-/// The engine this computer runs. `path` is empty when there is none.
-const HostEngine = struct {
-    path: []const u8,
-    /// With `--engine-bin` or in the environment, not found with the bench.
-    named: bool,
-};
-
-/// Both the build launcher and an installed TUI can find the local runner
-/// automatically. One named on the command line always wins, then the
-/// environment's. The path borrows from either or is in the process arena.
-/// Null when the lookup failed, which it has reported.
-fn findHostEngine(init: std.process.Init, argv0: []const u8, workspace_path: []const u8, typed: []const u8) ?HostEngine {
-    const named = if (typed.len > 0) typed else init.environ_map.get("ZZZBENCH_ENGINE_BIN") orelse "";
-    if (named.len > 0) return .{ .path = named, .named = true };
-    const found = installedEngine(init, argv0, workspace_path) catch |err| {
-        std.debug.print("zzzbench: engine lookup failed: {s}\n", .{@errorName(err)});
-        return null;
-    };
-    return .{ .path = found orelse "", .named = false };
-}
-
-fn installedEngine(init: std.process.Init, argv0: []const u8, workspace_path: []const u8) error{ OutOfMemory, Canceled }!?[]const u8 {
-    const arena = init.arena.allocator();
-    // Where this executable is, not what it was called. Started by
-    // name through `PATH`, argv[0] is a bare `zzzbench` with no
-    // directory in it, and the runner installed beside it was never
-    // looked for.
-    var exe_buf: [std.fs.max_path_bytes]u8 = undefined;
-    const exe_path = if (std.process.executablePath(init.io, &exe_buf)) |len| exe_buf[0..len] else |_| argv0;
-    // `bin/zzz` is an `apple_m1` build, which the engine's own feature
-    // guard refuses on a Mac with i8mm: those take the bundle's i8mm one.
-    if (bundle.hostTier()) |tier| {
-        const bundled = bundle.hostEngine(arena, init.io, exe_path, workspace_path, tier) catch |err| switch (err) {
-            error.OutOfMemory, error.Canceled => |e| return e,
-            else => null,
-        };
-        if (bundled) |path| return path;
-    }
-    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
-    const path = engine_mod.defaultBin(init.io, exe_path, workspace_path, null, &path_buf) orelse return null;
-    return try arena.dupe(u8, path);
-}
-
-/// Sets up the devices a command opens: those typed as `endpoint` and
-/// `probes`, and with `discovery` those it finds and the user selects. The
-/// result and `peer_buf` borrow from the arguments and the process arena.
-fn openDevices(
-    init: std.process.Init,
-    workspace_path: []const u8,
-    endpoint: ?[]const u8,
-    probes: []const cli.Probe,
-    discovery: ?cli.Discovery,
-    peer_buf: *[cli.max_peers]Peer,
-) !discovery_setup.Result {
-    const arena = init.arena.allocator();
-    var opened: discovery_setup.Result = undefined;
-    if (discovery) |wanted| {
-        opened = try discoverDevices(init.gpa, arena, init.io, workspace_path, init.environ_map, wanted, endpoint, probes, peer_buf);
-        std.debug.print("zzzbench: selected {d} discovered device{s}", .{
-            opened.discovered_count,
-            if (opened.discovered_count == 1) @as([]const u8, "") else "s",
-        });
-        if (opened.bootstrapped_count > 0) {
-            std.debug.print(" ({d} probe{s} bootstrapped)", .{
-                opened.bootstrapped_count,
-                if (opened.bootstrapped_count == 1) @as([]const u8, "") else "s",
-            });
-        }
-        std.debug.print("\n", .{});
-    } else {
-        for (probes, peer_buf[0..probes.len]) |probe, *peer| peer.* = .{ .label = probe.label, .endpoint = probe.endpoint };
-        opened = .{
-            .endpoint = endpoint orelse cli.default_endpoint,
-            .peer_count = probes.len,
-            .discovered_count = 0,
-            .bootstrapped_count = 0,
-            .model_targets = @splat(.{ .kind = .unsupported }),
-            .model_target_count = @min(probes.len + 1, model_sync.max_targets),
-        };
-    }
-
-    // Typed `ssh:` endpoints are set up the way discovery sets up the
-    // hosts it finds: `ssh:HOST` is staged first, and either form can take
-    // a model, since its host is in it.
-    for (0..opened.peer_count + 1) |index| {
-        const device_endpoint = if (index == 0) &opened.endpoint else &peer_buf[index - 1].endpoint;
-        const target: ?*model_sync.Target = if (index < opened.model_target_count) &opened.model_targets[index] else null;
-        try typedSsh(init.gpa, arena, init.io, workspace_path, device_endpoint, target);
-    }
-    return opened;
-}
-
-/// Finds the devices this session opens, configured SSH hosts among them, and
-/// sets them up. `arena` owns the strings it adds to the result and `peer_buf`.
-fn discoverDevices(
-    gpa: std.mem.Allocator,
-    arena: std.mem.Allocator,
-    io: std.Io,
-    workspace_path: []const u8,
-    environ: *const std.process.Environ.Map,
-    discovery: cli.Discovery,
-    endpoint: ?[]const u8,
-    probes: []const cli.Probe,
-    peer_buf: []Peer,
-) !discovery_setup.Result {
-    const ssh_hosts = try ssh_discovery.configuredHosts(gpa, arena, io, environ.get("HOME"), environ.get("XDG_CONFIG_HOME"));
-    const config_hosts = try ssh_config.hosts(gpa, arena, io, environ.get("HOME"), environ.get("XDG_CONFIG_HOME"), ssh_hosts);
-    return discovery_setup.run(gpa, arena, io, workspace_path, discovery, endpoint, probes, peer_buf, ssh_hosts, config_hosts);
-}
-
-/// A picker closed without a choice is an answer; every other way device
-/// setup ends early is a failure to set up.
-fn discoveryStatus(err: anyerror) cli.ExitStatus {
-    return if (err == error.SelectionCancelled) .success else .setup;
-}
-
-test "cancelling the device picker is not an error, failing to find a device is" {
-    try std.testing.expectEqual(cli.ExitStatus.success, discoveryStatus(error.SelectionCancelled));
-    for ([_]anyerror{ error.NoDevices, error.AdbMissing, error.SshLoginCancelled, error.OutOfMemory }) |err| {
-        try std.testing.expectEqual(cli.ExitStatus.setup, discoveryStatus(err));
-    }
-}
-
 /// The environment of every ssh but a login: this one's, with this
 /// executable as the askpass program that answers no question
 /// (`ssh_askpass`). Null when the bench cannot name its own path; ssh then
@@ -508,173 +362,6 @@ fn hostSelected(targets: []const model_sync.Target) bool {
         if (target.kind == .host) return true;
     }
     return false;
-}
-
-fn listModels(
-    gpa: std.mem.Allocator,
-    arena: std.mem.Allocator,
-    io: std.Io,
-    workspace_path: []const u8,
-    environ: *const std.process.Environ.Map,
-    json: bool,
-) !void {
-    const models = try model_catalog.scan(gpa, arena, io, .{
-        .workspace_path = workspace_path,
-        .home = environ.get("HOME"),
-        .config_home = environ.get("XDG_CONFIG_HOME"),
-    });
-    var stdout_buf: [4096]u8 = undefined;
-    var stdout = std.Io.File.stdout().writer(io, &stdout_buf);
-    if (json) try model_catalog.writeJson(&stdout.interface, models) else try model_catalog.writeTable(&stdout.interface, models);
-    try stdout.interface.flush();
-}
-
-fn listEngines(
-    gpa: std.mem.Allocator,
-    arena: std.mem.Allocator,
-    io: std.Io,
-    environ: *const std.process.Environ.Map,
-    list: cli.EngineList,
-    diagnostic: *engine_manifest.Diagnostic,
-) !void {
-    const manifests = try engine_registry.load(gpa, arena, io, .{
-        .home = environ.get("HOME"),
-        .config_home = environ.get("XDG_CONFIG_HOME"),
-        .engine_dirs = list.engine_dirs.slice(),
-    }, diagnostic);
-    var stdout_buffer: [4096]u8 = undefined;
-    var stdout = std.Io.File.stdout().writer(io, &stdout_buffer);
-    if (list.json) {
-        try engine_registry.writeJson(&stdout.interface, manifests);
-    } else {
-        try engine_registry.writeTable(&stdout.interface, manifests);
-    }
-    try stdout.interface.flush();
-}
-
-fn listDevices(
-    gpa: std.mem.Allocator,
-    arena: std.mem.Allocator,
-    io: std.Io,
-    environ: *const std.process.Environ.Map,
-    list: cli.DeviceList,
-) !void {
-    const ssh_hosts = try ssh_discovery.configuredHosts(gpa, arena, io, environ.get("HOME"), environ.get("XDG_CONFIG_HOME"));
-    const config_hosts = try ssh_config.hosts(gpa, arena, io, environ.get("HOME"), environ.get("XDG_CONFIG_HOME"), ssh_hosts);
-    var search_status = device_picker.SearchStatus.begin(discovery_setup.searchScope(list.platform, ssh_hosts.len + config_hosts.len > 0));
-    defer search_status.clear();
-    const inventory = try catalog.scan(gpa, arena, io, discovery_setup.catalogFilter(list.platform), ssh_hosts, config_hosts);
-    const candidates = inventory.candidates;
-    // A listing has no group to open: the SSH config hosts ssh reaches by
-    // itself are asked now, a few at a time; those behind a ProxyCommand stay
-    // unchecked, as they do until a launch.
-    var checks = try ssh_checks.Checks.init(gpa, arena, io, candidates);
-    defer checks.finish(candidates);
-    checks.runNow(candidates, try catalog.configRows(arena, candidates));
-    search_status.clear();
-    var stdout_buf: [4096]u8 = undefined;
-    var stdout = std.Io.File.stdout().writer(io, &stdout_buf);
-    if (list.json) {
-        try catalog.writeJson(&stdout.interface, candidates);
-    } else {
-        try catalog.writeTable(&stdout.interface, candidates);
-    }
-    try stdout.interface.flush();
-    if (inventory.unlisted.notice()) |notice| std.debug.print("zzzbench: {s}\n", .{notice});
-}
-
-/// A typed `ssh:` endpoint, set up as discovery sets up a host it finds.
-/// A target discovery already filled is left as it is.
-fn typedSsh(
-    gpa: std.mem.Allocator,
-    arena: std.mem.Allocator,
-    io: std.Io,
-    workspace_path: []const u8,
-    endpoint: *[]const u8,
-    target: ?*model_sync.Target,
-) !void {
-    const bare = ssh_transport.bareHost(endpoint.*);
-    endpoint.* = try discovery_setup.resolveSshEndpoint(gpa, arena, io, workspace_path, endpoint.*);
-    if (target) |slot| slot.* = try typedSshTarget(arena, slot.*, endpoint.*, bare);
-}
-
-/// The model target of a typed endpoint once `discovery_setup.resolveSshEndpoint` has run;
-/// `staged_host` is set when it was typed as `ssh:HOST` and staged. That
-/// one is named `ssh:HOST`, as discovery names a host, so it is staged
-/// again if it drops off (`Session.needsPreparing`). An `ssh:HOST:DIR`
-/// names its own directory and has no id: it is only ever reconnected.
-/// Both take models, which go to the host in the endpoint.
-fn typedSshTarget(
-    arena: std.mem.Allocator,
-    current: model_sync.Target,
-    endpoint: []const u8,
-    staged_host: ?[]const u8,
-) !model_sync.Target {
-    if (current.kind != .unsupported) return current;
-    _ = ssh_transport.parse(endpoint) catch return current;
-    return .{ .kind = .ssh, .id = if (staged_host) |host| try ssh_discovery.idFor(arena, host) else "" };
-}
-
-test "typed ssh endpoints take models; only a staged one is named for staging again" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-    const endpoint = "ssh:pi@board.example:/home/pi/.cache/zzzbench/zzz-1a2b3c4d5e6f";
-    const staged = try typedSshTarget(arena.allocator(), .{ .kind = .unsupported }, endpoint, "pi@board.example");
-    try std.testing.expectEqual(model_sync.Kind.ssh, staged.kind);
-    try std.testing.expectEqualStrings("ssh:pi@board.example", staged.id);
-    const named = try typedSshTarget(arena.allocator(), .{ .kind = .unsupported }, "ssh:pi:/srv/zzz", null);
-    try std.testing.expectEqual(model_sync.Kind.ssh, named.kind);
-    try std.testing.expectEqualStrings("", named.id);
-    // Not SSH, or already set up by discovery: left as it was.
-    try std.testing.expectEqual(model_sync.Kind.unsupported, (try typedSshTarget(arena.allocator(), .{ .kind = .unsupported }, "tcp:7780", null)).kind);
-    const discovered = try typedSshTarget(arena.allocator(), .{ .kind = .ssh, .id = "ssh:pi" }, endpoint, null);
-    try std.testing.expectEqualStrings("ssh:pi", discovered.id);
-}
-
-/// The IDs `--devices` named, for `reportDiscoveryError`.
-fn namedDevices(discovery: ?cli.Discovery) []const u8 {
-    return if (discovery) |wanted| wanted.devices else "";
-}
-
-fn reportDiscoveryError(err: anyerror, named_devices: []const u8) void {
-    switch (err) {
-        error.InteractiveSelectionNeedsTty => std.debug.print(
-            "zzzbench: device selection needs a terminal; use --devices ID[,ID...] or --all\n",
-            .{},
-        ),
-        error.DeviceNotFound => std.debug.print(
-            "zzzbench: --devices contains an unknown id ('{f}'); run `zzzbench devices`\n",
-            .{tty.safe(named_devices)},
-        ),
-        error.DeviceUnavailable => std.debug.print(
-            "zzzbench: selected device is not ready ('{f}'); run `zzzbench devices` to inspect its transport state\n",
-            .{tty.safe(named_devices)},
-        ),
-        error.AdbMissing => std.debug.print("zzzbench: Android discovery requires `adb` on PATH\n", .{}),
-        error.AdbDevicesFailed => std.debug.print("zzzbench: `adb devices -l` failed\n", .{}),
-        error.DevicectlMissing => std.debug.print("zzzbench: iOS discovery requires `xcrun devicectl`\n", .{}),
-        error.DevicectlDevicesFailed => std.debug.print("zzzbench: `xcrun devicectl list devices` failed\n", .{}),
-        error.NoDevices, error.NoDevicesSelected => std.debug.print(
-            "zzzbench: no selectable devices found; run `zzzbench devices` to inspect discovery\n",
-            .{},
-        ),
-        error.TooManyDevices => std.debug.print(
-            "zzzbench: selection exceeds the five-device dashboard limit\n",
-            .{},
-        ),
-        error.SelectionCancelled => std.debug.print("zzzbench: device selection cancelled\n", .{}),
-        error.ProbeBootstrapFailed => std.debug.print(
-            "zzzbench: Android probe launch did not pass its Hello handshake; inspect the workspace probe.log under /data/local/tmp/zzz-*\n",
-            .{},
-        ),
-        error.IncompatibleProbeRunning => std.debug.print(
-            "zzzbench: another probe is still holding this Android port. It does not match\n" ++
-                "  the supplied runtime, so it cannot be reused for this benchmark.\n" ++
-                "  Stop it on the device and retry, or rerun with --replace-probe to stop it.\n",
-            .{},
-        ),
-        else => std.debug.print("zzzbench: device setup failed: {s}\n", .{@errorName(err)}),
-    }
 }
 
 /// The model picker's answer for an SSH primary with no model target: the

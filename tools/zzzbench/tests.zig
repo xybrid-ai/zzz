@@ -19,6 +19,7 @@ test {
     _ = @import("comparison/table.zig");
     _ = @import("config_file.zig");
     _ = @import("main.zig");
+    _ = @import("open_devices.zig");
     _ = @import("device_comparison.zig");
     _ = @import("cli.zig");
     _ = @import("engine.zig");
