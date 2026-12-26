@@ -3,7 +3,8 @@
 //! The two differ while a choice is on its way: a sync can fail on its second
 //! device, and until every device has the new model the session still points at
 //! the previous one. Both are held then, each in an arena of its own, and
-//! never more than two however often the model is changed or retried.
+//! never more than two between calls, however often the model is changed or
+//! retried. `request` holds a third until it has freed the one it replaces.
 
 const std = @import("std");
 
@@ -51,8 +52,10 @@ pub const Selection = struct {
 
     /// Take a copy of `model` as the latest choice, in place of one that was
     /// never applied. `model` may be `current()`: that is a retry, and starts
-    /// over without the paths of the attempt before. The result is good until
-    /// the next call here. On failure nothing changes.
+    /// over without the paths of the attempt before. The result points into
+    /// this selection: it is valid until the next `request`, `apply`, `take` or
+    /// `deinit`. A copy of its `model` stays valid through `apply` and `take`.
+    /// On failure nothing changes.
     pub fn request(self: *Selection, gpa: std.mem.Allocator, model: catalog.Model) error{OutOfMemory}!*SelectedModel {
         const replacement = try SelectedModel.init(gpa, model);
         if (self.requested) |unapplied| unapplied.arena.deinit();

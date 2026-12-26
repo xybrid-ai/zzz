@@ -3854,6 +3854,9 @@ test "changing the model many times keeps the memory of one selection" {
         const name = if (i % 2 == 0) "Other-2B" else "Third-3B";
         try session.selectModelNamed(name);
         try std.testing.expectEqualStrings(name, session.engine.model);
+        // A probe that names no model leaves the title on this one.
+        session.adoptHelloModelName();
+        try std.testing.expectEqualStrings(name, session.engine.model);
         try std.testing.expectEqualStrings(name, session.selection.current().?.name);
         try std.testing.expectEqual(one, counting.allocated_bytes - counting.freed_bytes);
     }
@@ -3941,6 +3944,9 @@ test "new devices take over the running and the requested model, each freed once
     var painter: Session.SyncPainter = .{};
     try session.applyModel(session.planSinks(), session.selection.current().?, &painter);
     try std.testing.expectEqualStrings("/beta/Other-2B-Q4_0.gguf", session.model_paths[1]);
+    try std.testing.expectEqualStrings("Other-2B", session.engine.model);
+    // A probe that names no model leaves the title on this one.
+    session.adoptHelloModelName();
     try std.testing.expectEqualStrings("Other-2B", session.engine.model);
     try std.testing.expect(std.mem.endsWith(u8, session.engine_model, "/Other-2B-Q4_0.gguf"));
     try fixture.expectSpec(beta, "/beta/Other-2B-Q4_0.gguf", false);
