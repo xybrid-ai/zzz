@@ -369,7 +369,8 @@ fn readEvent(frame: []const u8) error{Desync}!*const proto.ExecEvent {
 
 /// How long to wait for a device that another bench's run holds.
 pub const Wait = struct {
-    /// Between asks. A busy probe refuses at once, so asking is cheap.
+    /// Between asks. A busy probe refuses at once, so asking is cheap. 0 is
+    /// taken as 1, so that every ask brings `limit_ms` closer.
     retry_ms: u32 = 5_000,
     /// After this, the refusal is the outcome, like any other.
     limit_ms: u32 = 10 * 60 * 1000,
@@ -416,8 +417,9 @@ pub fn runWhenFree(conn: *Connection, options: Options, sink: Sink, wait: Wait) 
         announced = true;
         // Telemetry queues on the socket meanwhile; the next `run` reads
         // past it, as it does after any gap between runs.
-        sleepMs(wait.retry_ms);
-        waited.* += wait.retry_ms;
+        const pause_ms = @max(wait.retry_ms, 1);
+        sleepMs(pause_ms);
+        waited.* += pause_ms;
         if (wait.stopped()) return outcome;
     }
 }
@@ -1052,41 +1054,44 @@ test "a device busy with another bench's run is asked again until it is free" {
 }
 
 test "a device that stays busy past the limit is reported busy, and other refusals are not waited on" {
-    var probe = try FakeProbe.init();
-    defer probe.deinit();
-    var capture: Capture = .{};
-    defer capture.deinit();
+    for ([_]u32{ 1, 0 }) |retry_ms| {
+        var probe = try FakeProbe.init();
+        defer probe.deinit();
+        var capture: Capture = .{};
+        defer capture.deinit();
 
-    const thread = try std.Thread.spawn(.{}, struct {
-        fn serve(fake: *FakeProbe) void {
-            var request: proto.ExecRequest.Decoded = undefined;
-            // Limit 3 ms at 1 ms a wait: the first ask and three more.
-            for (0..4) |_| {
+        const thread = try std.Thread.spawn(.{}, struct {
+            fn serve(fake: *FakeProbe) void {
+                var request: proto.ExecRequest.Decoded = undefined;
+                // Limit 3 ms at 1 ms a wait, the least there is: the first ask
+                // and three more.
+                for (0..4) |_| {
+                    fake.readRequest(&request) catch return;
+                    fake.sendEvent(.{ .kind = .rejected, .reason = .busy, .run_id = request.run_id }) catch return;
+                }
                 fake.readRequest(&request) catch return;
-                fake.sendEvent(.{ .kind = .rejected, .reason = .busy, .run_id = request.run_id }) catch return;
+                fake.sendEvent(.{ .kind = .rejected, .reason = .disabled, .run_id = request.run_id }) catch return;
             }
-            fake.readRequest(&request) catch return;
-            fake.sendEvent(.{ .kind = .rejected, .reason = .disabled, .run_id = request.run_id }) catch return;
-        }
-    }.serve, .{&probe});
-    defer thread.join();
+        }.serve, .{&probe});
+        defer thread.join();
 
-    const busy = try runWhenFree(&probe.client, .{
-        .run_id = 9,
-        .timeout_ms = 1_000,
-        .argv = &.{"/bin/true"},
-        .client_deadline_ms = 5_000,
-    }, capture.sink(), .{ .retry_ms = 1, .limit_ms = 3 });
-    try testing.expectEqual(proto.ExecEvent.Kind.rejected, busy.kind);
-    try testing.expectEqual(proto.ExecEvent.Reason.busy, busy.reason);
+        const busy = try runWhenFree(&probe.client, .{
+            .run_id = 9,
+            .timeout_ms = 1_000,
+            .argv = &.{"/bin/true"},
+            .client_deadline_ms = 5_000,
+        }, capture.sink(), .{ .retry_ms = retry_ms, .limit_ms = 3 });
+        try testing.expectEqual(proto.ExecEvent.Kind.rejected, busy.kind);
+        try testing.expectEqual(proto.ExecEvent.Reason.busy, busy.reason);
 
-    const disabled = try runWhenFree(&probe.client, .{
-        .run_id = 10,
-        .timeout_ms = 1_000,
-        .argv = &.{"/bin/true"},
-        .client_deadline_ms = 5_000,
-    }, capture.sink(), .{ .retry_ms = 1 });
-    try testing.expectEqual(proto.ExecEvent.Reason.disabled, disabled.reason);
+        const disabled = try runWhenFree(&probe.client, .{
+            .run_id = 10,
+            .timeout_ms = 1_000,
+            .argv = &.{"/bin/true"},
+            .client_deadline_ms = 5_000,
+        }, capture.sink(), .{ .retry_ms = retry_ms });
+        try testing.expectEqual(proto.ExecEvent.Reason.disabled, disabled.reason);
+    }
 }
 
 test "the busy limit is the comparison's, and a stop ends the wait" {
