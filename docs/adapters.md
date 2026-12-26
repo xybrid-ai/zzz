@@ -108,8 +108,13 @@ you intend to execute; a manifest is configuration, not a sandbox.
 
 An explicit prompt or non-default kernel option fails if the corresponding
 optional argument array is absent. Add these arrays only when the executable
-supports those controls. Manifests are limited to 64 KiB; resolved commands to
-32 arguments, 16 environment entries, and 8 KiB including framing overhead.
+supports those controls.
+
+Manifests are limited to 64 KiB. A resolved command must fit in one probe request:
+at most 32 arguments, 16 environment entries, and 8 KiB. The size counts the
+expanded text of each argument and each `KEY=VALUE` entry, plus two bytes for each.
+A command over a limit, for example because of a long prompt, fails with
+`CommandTooLarge` before the benchmark starts.
 
 ## Supported Output Formats
 
