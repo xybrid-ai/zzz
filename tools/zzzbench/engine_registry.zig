@@ -98,7 +98,9 @@ fn loadDirectory(
     while (try iterator.next(io)) |entry| {
         if (entry.kind != .file and entry.kind != .sym_link) continue;
         if (!std.mem.endsWith(u8, entry.name, ".toml")) continue;
-        try names.append(gpa, try gpa.dupe(u8, entry.name));
+        const name = try gpa.dupe(u8, entry.name);
+        errdefer gpa.free(name);
+        try names.append(gpa, name);
     }
     std.mem.sort([]const u8, names.items, {}, lessThanText);
 
@@ -356,4 +358,36 @@ test "a failed file keeps its source and field diagnostic alive" {
         diagnostic.source,
         "invalid-engine.toml",
     ));
+}
+
+fn loadFrom(gpa: std.mem.Allocator, path: []const u8) !void {
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    var diagnostic: manifest_mod.Diagnostic = .{};
+    const manifests = try load(gpa, arena_state.allocator(), std.testing.io, .{ .engine_dirs = &.{path} }, &diagnostic);
+    try std.testing.expectEqual(builtin_files.len + 2, manifests.len);
+    try std.testing.expectEqualStrings("extra-one", manifests[0].id);
+    try std.testing.expectEqualStrings("extra-two", manifests[1].id);
+}
+
+test "a directory that cannot be listed for want of memory frees the names it read" {
+    var directory = std.testing.tmpDir(.{});
+    defer directory.cleanup();
+    inline for (.{ "one", "two" }) |name| {
+        try directory.dir.writeFile(std.testing.io, .{
+            .sub_path = name ++ ".toml",
+            .data = "schema = 1\nid = \"extra-" ++ name ++ "\"\n" ++
+                \\label = "Extra"
+                \\parser = "json-object"
+                \\fidelity = "summary"
+                \\bin.host = "/tmp/extra"
+                \\metrics.prefill = "prefill"
+                \\metrics.decode = "decode"
+                \\argv = ["{bin}", "{model}"]
+            ,
+        });
+    }
+    const path = try directory.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
+    defer std.testing.allocator.free(path);
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, loadFrom, .{path});
 }

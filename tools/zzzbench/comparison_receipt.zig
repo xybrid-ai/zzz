@@ -101,8 +101,21 @@ pub const Receipt = struct {
     ) !void {
         var text: std.Io.Writer.Allocating = .init(self.gpa);
         defer text.deinit();
+        // Growing memory is all these writers do, so it is what a failed
+        // write is.
+        renderPlan(&text.writer, plan, sources) catch |err| switch (err) {
+            error.WriteFailed => return error.OutOfMemory,
+        };
+        try self.writeFile("plan.json", text.written());
+    }
+
+    fn renderPlan(
+        writer: *std.Io.Writer,
+        plan: comparison.Plan,
+        sources: []const []const u8,
+    ) !void {
         var json: std.json.Stringify = .{
-            .writer = &text.writer,
+            .writer = writer,
             .options = .{ .whitespace = .indent_2 },
         };
         try json.beginObject();
@@ -182,19 +195,22 @@ pub const Receipt = struct {
         }
         try json.endArray();
         try json.endObject();
-        try text.writer.writeByte('\n');
-
-        try self.writeFile("plan.json", text.written());
+        try writer.writeByte('\n');
     }
 
     pub fn writeResult(self: *Receipt, result: comparison.Result) !void {
         var text: std.Io.Writer.Allocating = .init(self.gpa);
         defer text.deinit();
-        try comparison.writeJson(&text.writer, result);
+        comparison.writeJson(&text.writer, result) catch |err| switch (err) {
+            error.WriteFailed => return error.OutOfMemory,
+            else => |e| return e,
+        };
         try self.writeFile("result.json", text.written());
         var summary: std.Io.Writer.Allocating = .init(self.gpa);
         defer summary.deinit();
-        try report.write(&summary.writer, result);
+        report.write(&summary.writer, result) catch |err| switch (err) {
+            error.WriteFailed => return error.OutOfMemory,
+        };
         try self.writeFile("SUMMARY.md", summary.written());
     }
 
@@ -454,4 +470,37 @@ fn readReceiptFile(root: []const u8, name: []const u8) ![]u8 {
     const path = try std.fmt.allocPrint(testing.allocator, "{s}/{s}", .{ root, name });
     defer testing.allocator.free(path);
     return std.Io.Dir.cwd().readFileAlloc(testing.io, path, testing.allocator, .limited(64 * 1024));
+}
+
+fn writeWholeReceipt(gpa: std.mem.Allocator, root: []const u8, plan: comparison.Plan, result: comparison.Result) !void {
+    var receipt = try Receipt.create(gpa, testing.io, root, "20260826-120000", plan.run_id, &.{"zzz"});
+    defer receipt.deinit();
+    try receipt.writePlan(plan, &.{"builtin:zzz.toml"});
+    try receipt.writeResult(result);
+}
+
+test "a receipt that cannot be written for want of memory says so" {
+    var temporary_directory = testing.tmpDir(.{});
+    defer temporary_directory.cleanup();
+    const root = try temporary_directory.dir.realPathFileAlloc(testing.io, ".", testing.allocator);
+    defer testing.allocator.free(root);
+    const plan: comparison.Plan = .{
+        .run_id = 0x2a,
+        .device = "example",
+        .model_path = "/data/local/tmp/model.gguf",
+        .model_sha256 = "abc123",
+        .policy = .{ .reps = 1, .warmup = false, .stat = .mean },
+        .arms = &.{.{
+            .id = "zzz",
+            .label = "zzz",
+            .parser = .json_object,
+            .fidelity = .streaming,
+            .metrics = .{ .prefill = "prefill_tps", .decode = "decode_tps" },
+            .argv = &.{ "fixture-engine", "model.gguf" },
+        }},
+    };
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const result = try comparison.execute(arena.allocator(), plan, EchoTransport.transport(), null);
+    try testing.checkAllAllocationFailures(testing.allocator, writeWholeReceipt, .{ root, plan, result });
 }

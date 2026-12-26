@@ -188,12 +188,15 @@ pub fn supplied(
         .engine => overrides.engine,
     };
     const override = if (std.c.getenv(name)) |raw| std.mem.span(raw) else null;
-    const path = resolve(gpa, io, executable, artifact, override, tier) catch |err| {
-        std.debug.print(
-            "zzzbench: {s} {s} unavailable ({s}); install the full zzzbench bundle or set {s}\n",
-            .{ overrides.label, @tagName(artifact), @errorName(err), name },
-        );
-        return err;
+    const path = resolve(gpa, io, executable, artifact, override, tier) catch |err| switch (err) {
+        error.OutOfMemory, error.Canceled => |e| return e,
+        else => |e| {
+            std.debug.print(
+                "zzzbench: {s} {s} unavailable ({s}); install the full zzzbench bundle or set {s}\n",
+                .{ overrides.label, @tagName(artifact), @errorName(e), name },
+            );
+            return e;
+        },
     };
     errdefer gpa.free(path);
     const file = try std.Io.Dir.cwd().openFile(io, path, .{});
@@ -357,4 +360,23 @@ test "only aarch64 ELF is staged on a device" {
     try std.testing.expect(!isAarch64Elf(&x86));
     try std.testing.expect(!isAarch64Elf("\xcf\xfa\xed\xfe" ++ "\x00" ** 16));
     try std.testing.expect(!isAarch64Elf(arm[0..10]));
+}
+
+fn resolveFallback(gpa: std.mem.Allocator, executable: []const u8) !void {
+    const path = try resolve(gpa, std.testing.io, executable, .engine, null, .i8mm);
+    defer gpa.free(path);
+    try std.testing.expect(std.mem.endsWith(u8, path, "/baseline/zzz"));
+}
+
+test "a bundle that cannot be searched for want of memory is not a missing one" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, android_dir ++ "/baseline");
+    try tmp.dir.writeFile(io, .{ .sub_path = android_dir ++ "/baseline/zzz", .data = "" });
+    const root = try tmp.dir.realPathFileAlloc(io, ".", std.testing.allocator);
+    defer std.testing.allocator.free(root);
+    const executable = try std.fs.path.join(std.testing.allocator, &.{ root, "bin", "zzzbench" });
+    defer std.testing.allocator.free(executable);
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, resolveFallback, .{executable});
 }

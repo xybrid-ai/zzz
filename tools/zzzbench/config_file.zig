@@ -183,3 +183,28 @@ test "values the reader cannot represent are refused" {
     try std.testing.expectError(error.InvalidConfig, stringArray(std.testing.allocator, "ssh_hosts = [\"a\\\\b\"]\n", "ssh_hosts"));
     try std.testing.expectError(error.InvalidConfig, stringArray(std.testing.allocator, "ssh_hosts = [\"a\", \"b\n", "ssh_hosts"));
 }
+
+fn readHosts(gpa: std.mem.Allocator, config_home: []const u8) !void {
+    const text = (try read(gpa, std.testing.io, null, config_home)).?;
+    defer gpa.free(text);
+    const values = try stringArray(gpa, text, "ssh_hosts");
+    defer {
+        for (values) |value| gpa.free(value);
+        gpa.free(values);
+    }
+    try std.testing.expectEqual(@as(usize, 3), values.len);
+    try std.testing.expectEqualStrings("three", values[2]);
+}
+
+test "a config that cannot be read for want of memory is neither absent nor invalid" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(std.testing.io, "zzzbench");
+    try tmp.dir.writeFile(std.testing.io, .{
+        .sub_path = "zzzbench/config.toml",
+        .data = "ssh_hosts = [\"one\", \"two\", \"three\"]\n",
+    });
+    const config_home = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
+    defer std.testing.allocator.free(config_home);
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, readHosts, .{config_home});
+}
