@@ -76,9 +76,8 @@ pub const PreparedComparison = struct {
 };
 
 /// The caller owns what is returned and releases it with `deinit`. `arena` and
-/// the strings of `opts` must outlive it. The errors that
-/// `compare_command.reportComparisonError` passes over have been explained on
-/// stderr already; it names every other.
+/// the strings of `opts` must outlive it. An error that only this module has a
+/// name for has been explained on stderr; `compare_command` names the others.
 pub fn prepareComparison(
     gpa: std.mem.Allocator,
     arena: std.mem.Allocator,
@@ -92,9 +91,12 @@ pub fn prepareComparison(
         .home = environ.get("HOME"),
         .config_home = environ.get("XDG_CONFIG_HOME"),
         .engine_dirs = opts.engine_dirs.slice(),
-    }, &diagnostic) catch |err| {
-        engine_registry.reportError(err, diagnostic);
-        return error.InvalidManifest;
+    }, &diagnostic) catch |err| switch (err) {
+        error.OutOfMemory, error.Canceled => |e| return e,
+        else => {
+            engine_registry.reportError(err, diagnostic);
+            return if (err == error.InvalidManifest) error.InvalidManifest else error.EnginesUnreadable;
+        },
     };
 
     // `compare ssh:HOST` stages the probe and engine first, like the
@@ -193,7 +195,7 @@ pub fn prepareComparison(
             .platform = platform,
             .binary = if (platform == .host and std.mem.eql(u8, id, "zzz") and opts.engine_bin.len > 0 and
                 (opts.engine_bin_override or std.mem.eql(u8, manifest.source, builtin_zzz)))
-                try std.Io.Dir.cwd().realPathFileAlloc(io, opts.engine_bin, arena)
+                std.Io.Dir.cwd().realPathFileAlloc(io, opts.engine_bin, arena) catch |err| return engineUnusable(opts.engine_bin, err)
             else
                 null,
             .home = environ.get("HOME"),
@@ -266,6 +268,35 @@ pub fn prepareComparison(
         .receipt_root = receipt_root,
         .stamp = stamp,
     };
+}
+
+/// Prepares a comparison on a probe that is not there, with the user's engines
+/// under `config_home`.
+fn prepareWithoutProbe(arena: std.mem.Allocator, io: std.Io, config_home: []const u8) !void {
+    var environ: std.process.Environ.Map = .init(arena);
+    try environ.put("XDG_CONFIG_HOME", config_home);
+    const opts: cli.Comparison = .{ .endpoint = "/no-such-zzzbench-probe.sock", .model = "model.gguf" };
+    if (prepareComparison(arena, arena, io, &environ, "/workspace", opts)) |_| return error.TestUnexpectedResult else |err| {
+        // Past the engines, which is where this ends.
+        if (err != error.ProbeUnavailable) return err;
+    }
+}
+
+test "engines that cannot be read are not invalid manifests, and a passing failure keeps its name" {
+    const failing_io = @import("../failing_io.zig");
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(std.testing.io, "zzzbench/engines");
+    const config_home = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
+    defer std.testing.allocator.free(config_home);
+    try @import("../failing_allocator.zig").checkEachInArena(prepareWithoutProbe, .{ std.testing.io, config_home });
+
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    try std.testing.expectError(error.Canceled, prepareWithoutProbe(arena_state.allocator(), failing_io.openDir(error.Canceled), config_home));
+    try std.testing.expectError(error.EnginesUnreadable, prepareWithoutProbe(arena_state.allocator(), failing_io.openDir(error.SystemResources), config_home));
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "zzzbench/engines/broken.toml", .data = "schema = 2\n" });
+    try std.testing.expectError(error.InvalidManifest, prepareWithoutProbe(arena_state.allocator(), std.testing.io, config_home));
 }
 
 /// Whether this comparison's repetitions can be voided by the device's
@@ -440,6 +471,22 @@ pub fn findManifest(
     return manifest;
 }
 
+/// What `err`, met with the zzz engine at `path`, ends the comparison with.
+/// Says on stderr which engine it was, unless this machine is to blame.
+fn engineUnusable(path: []const u8, err: anyerror) error{ OutOfMemory, Canceled, EngineUnusable } {
+    switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.Canceled => return error.Canceled,
+        else => {
+            tty.diag(
+                "zzzbench compare: engine '{f}' cannot be used: {s}; check --engine-bin or ZZZBENCH_ENGINE_BIN\n",
+                .{ tty.safe(path), @errorName(err) },
+            );
+            return error.EngineUnusable;
+        },
+    }
+}
+
 /// How the engine of `manifest` runs with `options`. What is new is the
 /// arena's; names are the manifest's.
 pub fn planArm(
@@ -448,18 +495,21 @@ pub fn planArm(
     manifest: engine_manifest.Manifest,
     options: engine_command.ResolveOptions,
 ) !plan_mod.ArmPlan {
-    const command = engine_command.resolve(arena, manifest, options) catch |err| {
-        tty.diag(
-            "zzzbench compare: engine '{s}' cannot run this policy: {s}\n",
-            .{ manifest.id, @errorName(err) },
-        );
-        return err;
+    const command = engine_command.resolve(arena, manifest, options) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => {
+            tty.diag(
+                "zzzbench compare: engine '{s}' cannot run this policy: {s}\n",
+                .{ manifest.id, @errorName(err) },
+            );
+            return error.PolicyUnsupported;
+        },
     };
 
     // Third-party streaming adapters may emit these frames without implementing
     // zzz's CLI. Only the bundled zzz adapter owns this identity contract.
     if (options.platform == .host and std.mem.eql(u8, manifest.source, builtin_zzz)) {
-        try engine_contract.check(arena, io, command.argv[0]);
+        engine_contract.check(arena, io, command.argv[0]) catch |err| return engineUnusable(command.argv[0], err);
     }
 
     // What actually ran, when this host can see it. A receipt that names

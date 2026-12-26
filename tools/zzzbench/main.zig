@@ -35,7 +35,6 @@ const std = @import("std");
 const cli = @import("cli.zig");
 const compare_command = @import("compare_command.zig");
 const dashboard_command = @import("dashboard_command.zig");
-const host_engine = @import("host_engine.zig");
 const list_command = @import("list_command.zig");
 const logos_preview = @import("logos_preview.zig");
 const open_devices = @import("open_devices.zig");
@@ -98,10 +97,8 @@ fn bench(init: std.process.Init) !cli.ExitStatus {
         .help => printUsage(init.io),
         .logos => showLogos(init.io),
         .dashboard => |wanted| if (findSsh(init)) dashboard_command.run(init, argv0, wanted) else .setup,
-        // `--vs` on the dashboard is the same coordinator with a screen in
-        // front of it, not a second implementation.
-        .comparison_screen => |wanted| compareEngines(init, argv0, wanted, .screen),
-        .compare => |wanted| compareEngines(init, argv0, wanted.comparison, if (wanted.json) .json else .table),
+        .comparison_screen => |wanted| if (findSsh(init)) compare_command.compareEngines(init, argv0, wanted, .screen) else .setup,
+        .compare => |wanted| if (findSsh(init)) compare_command.compareEngines(init, argv0, wanted.comparison, if (wanted.json) .json else .table) else .setup,
         .devices => |list| if (findSsh(init)) list_command.devices(init, list) else .setup,
         .models => |list| list_command.models(init, list),
         .engines => |list| list_command.engines(init, list),
@@ -151,31 +148,6 @@ fn testProbes(init: std.process.Init, targets: cli.ProbeTest) !cli.ExitStatus {
         return .setup;
     };
     return if (passed) .success else .failed;
-}
-
-fn compareEngines(
-    init: std.process.Init,
-    argv0: []const u8,
-    wanted: cli.Comparison,
-    view: enum { screen, table, json },
-) !cli.ExitStatus {
-    if (!findSsh(init)) return .setup;
-    const workspace_path = try std.process.currentPathAlloc(init.io, init.gpa);
-    defer init.gpa.free(workspace_path);
-    const engine = host_engine.find(init, argv0, workspace_path, wanted.engine_bin) orelse return .setup;
-    var opts = wanted;
-    opts.engine_bin = engine.path;
-    opts.engine_bin_override = engine.named;
-    const arena = init.arena.allocator();
-    const ended: anyerror!void = switch (view) {
-        .screen => compare_command.runComparisonScreen(init.gpa, arena, init.io, init.environ_map, workspace_path, opts),
-        .table, .json => compare_command.runComparison(init.gpa, arena, init.io, init.environ_map, workspace_path, opts, view == .json),
-    };
-    ended catch |err| {
-        compare_command.reportComparisonError(err);
-        return .setup;
-    };
-    return .success;
 }
 
 /// The one `ssh` every host is reached with, looked up once. False when the

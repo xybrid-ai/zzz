@@ -1,8 +1,7 @@
 //! Comparison commands: the headless `compare` and the dashboard's `--vs`.
 //!
-//! Both resolve adapters, plan the arms, run the coordinator over a probe
-//! connection, and write the same receipt; they differ only in what they
-//! draw while the run happens.
+//! Both prepare, measure and record the same comparison the same way, and
+//! differ only in what they show of it.
 
 const std = @import("std");
 const proto = @import("proto");
@@ -16,67 +15,73 @@ const prepare = @import("comparison/prepare.zig");
 const ProbeTransport = @import("comparison/probe_transport.zig").ProbeTransport;
 const receipt_mod = @import("comparison/receipt.zig");
 const result_mod = @import("comparison/result.zig");
+const host_engine = @import("host_engine.zig");
 const run = @import("comparison/run.zig");
 const table = @import("comparison/table.zig");
 const tty = @import("tty.zig");
 const comparison_screen = @import("ui/comparison_screen.zig");
 
-/// The headless half of `--vs`: resolve manifests, run the comparison on
-/// one probe, and print the same `result.json` the receipt holds.
-///
-/// The probe must already be running with `--allow-exec`. Bootstrapping
-/// one on demand belongs with the dashboard path that knows how to push
-/// binaries; refusing early with the exact restart instruction beats
-/// silently measuring nothing.
-pub fn runComparison(
-    gpa: std.mem.Allocator,
-    arena: std.mem.Allocator,
-    io: std.Io,
-    environ: *const std.process.Environ.Map,
-    workspace_path: []const u8,
-    opts: cli.Comparison,
-    json_output: bool,
-) !void {
-    var prepared = try prepare.prepareComparison(gpa, arena, io, environ, workspace_path, opts);
-    defer prepared.deinit();
-    var receipt = try prepared.startReceipt(gpa, io);
-    defer receipt.deinit();
+/// What a comparison shows: itself while it runs and then its table, or only
+/// its numbers once it is over.
+pub const View = enum { screen, table, json };
 
-    var transport = prepared.transport();
-    transport.busy_notice = ProbeTransport.waitingNotice(&prepared.plan.device);
-    const result = try run.execute(gpa, arena, prepared.plan, transport.transport(), receipt.recorder());
-    try receipt.writeResult(result);
-    try printResult(io, result, receipt, if (json_output) .json else .table);
+/// Measures the engines of `wanted` against zzz on one device. `argv0` is the
+/// bench's own name, for finding the engine installed with it.
+///
+/// The probe must be running with `--allow-exec` already, but for one at an
+/// `ssh:HOST`, which is staged. It serves one client at a time, so a
+/// comparison never shares its device with a dashboard.
+pub fn compareEngines(init: std.process.Init, argv0: []const u8, wanted: cli.Comparison, view: View) !cli.ExitStatus {
+    const workspace_path = try std.process.currentPathAlloc(init.io, init.gpa);
+    defer init.gpa.free(workspace_path);
+    const engine = host_engine.find(init, argv0, workspace_path, wanted.engine_bin) orelse return .setup;
+    var opts = wanted;
+    opts.engine_bin = engine.path;
+    opts.engine_bin_override = engine.named;
+    runComparison(init, workspace_path, opts, view) catch |err| {
+        reportError(err);
+        return .setup;
+    };
+    return .success;
 }
 
-/// The dashboard's `--vs`: the same plan, transport and receipt the
-/// headless path uses, with the run drawn while it happens.
-///
-/// The probe serves one client at a time, so a comparison cannot share
-/// the socket with a live telemetry dashboard. Rather than pretend
-/// otherwise, `--vs` is its own screen for the duration of the run: the
-/// comparison owns the connection, and the device conditions the
-/// dashboard would have shown are recorded per repetition in the
-/// receipt instead.
-pub fn runComparisonScreen(
+fn runComparison(init: std.process.Init, workspace_path: []const u8, opts: cli.Comparison, view: View) !void {
+    const arena = init.arena.allocator();
+    var prepared = try prepare.prepareComparison(init.gpa, arena, init.io, init.environ_map, workspace_path, opts);
+    defer prepared.deinit();
+    var receipt = try prepared.startReceipt(init.gpa, init.io);
+    defer receipt.deinit();
+    const result = switch (view) {
+        .screen => try runOnScreen(init.gpa, arena, init.io, &prepared, &receipt),
+        .table, .json => measured: {
+            var transport = prepared.transport();
+            transport.busy_notice = ProbeTransport.waitingNotice(&prepared.plan.device);
+            const result = try run.execute(init.gpa, arena, prepared.plan, transport.transport(), receipt.recorder());
+            try receipt.writeResult(result);
+            break :measured result;
+        },
+    };
+    // After a screen too, which takes with it all that was on it.
+    try printResult(init.io, result, receipt, if (view == .json) .json else .table);
+}
+
+/// Runs the comparison behind a screen that shows it, and leaves the screen
+/// before it returns. The result, its receipt written, is `arena`'s.
+fn runOnScreen(
     gpa: std.mem.Allocator,
     arena: std.mem.Allocator,
     io: std.Io,
-    environ: *const std.process.Environ.Map,
-    workspace_path: []const u8,
-    opts: cli.Comparison,
-) !void {
-    var prepared = try prepare.prepareComparison(gpa, arena, io, environ, workspace_path, opts);
-    defer prepared.deinit();
-    var receipt = try prepared.startReceipt(gpa, io);
-    defer receipt.deinit();
-
-    var live: live_mod.LiveComparison = .{ .io = io, .receipt = &receipt };
+    prepared: *prepare.PreparedComparison,
+    receipt: *receipt_mod.Receipt,
+) !result_mod.Result {
+    var live: live_mod.LiveComparison = .{ .io = io, .receipt = receipt };
     live.seed(prepared.plan);
 
     var raw_tty = tui.RawTty.enable();
     defer raw_tty.disable();
     try tty.write(tui.terminal.enter_alt_screen);
+    // Nothing to do about a stdout that has gone away: the numbers go there
+    // next, and say so.
     defer tty.write(tui.terminal.leave_alt_screen) catch {};
     if (raw_tty.enabled) tui.terminal.drainStdin();
 
@@ -88,29 +93,10 @@ pub fn runComparisonScreen(
         .live = &live,
     };
     const thread = try std.Thread.spawn(.{}, live_mod.Worker.work, .{&worker});
-    // Declared after the receipt and the socket, so LIFO unwinding ends
-    // the worker *before* the state it is still using goes away. Every
-    // exit from here — including an error unwinding out of a render —
-    // has to wait for it, and asks it to stop first so waiting is
-    // bounded by one repetition rather than by the whole run.
-    var joined = false;
-    defer if (!joined) {
-        live.requestStop();
-        thread.join();
-    };
-
-    // The run happens on the worker; this loop only draws it and reads
-    // keys, so a slow terminal can never stall a measurement. A frame
-    // that cannot be drawn is dropped rather than propagated: losing the
-    // display is not a reason to abandon a measurement in flight.
-    while (true) {
-        comparison_screen.render(live.snapshot()) catch {};
-        if (live.runEnded()) break;
-        if (raw_tty.enabled and readStopKey()) live.requestStop();
-        std.Io.sleep(io, .fromMilliseconds(100), .awake) catch {};
-    }
+    // Returns once the worker has ended, and has no other way out: the worker
+    // uses `live`, the receipt and the connection until then.
+    drawUntilEnded(io, &live, raw_tty.enabled);
     thread.join();
-    joined = true;
 
     if (worker.failure) |err| return err;
     const result = worker.result.?;
@@ -119,14 +105,18 @@ pub fn runComparisonScreen(
     live.markDone(result);
     comparison_screen.render(live.snapshot()) catch {};
     if (raw_tty.enabled) waitForKey();
+    return result;
+}
 
-    // The table also goes to the real terminal, so a comparison run
-    // through the dashboard leaves the same artifact a scripted one
-    // does rather than vanishing with the alternate screen.
-    // Also when stdout has gone away: what the receipt lacks goes to stderr.
-    tty.write(tui.terminal.leave_alt_screen) catch {};
-    raw_tty.disable();
-    try printResult(io, result, receipt, .table);
+/// Only draws the run and reads keys, so a slow terminal never stalls a
+/// measurement. A frame that cannot be drawn is no reason to abandon one.
+fn drawUntilEnded(io: std.Io, live: *live_mod.LiveComparison, keys_readable: bool) void {
+    while (true) {
+        comparison_screen.render(live.snapshot()) catch {};
+        if (live.runEnded()) return;
+        if (keys_readable and readStopKey()) live.requestStop();
+        std.Io.sleep(io, .fromMilliseconds(100), .awake) catch {};
+    }
 }
 
 /// The numbers on stdout, then on stderr what could not be saved of them: a
@@ -169,15 +159,18 @@ fn waitForKey() void {
     _ = std.posix.read(std.posix.STDIN_FILENO, &buf) catch {};
 }
 
-pub fn reportComparisonError(err: anyerror) void {
+fn reportError(err: anyerror) void {
     switch (err) {
-        // Already explained at the point it was detected.
-        error.InvalidManifest,
-        error.ProbeUnavailable,
+        // Explained where they were found.
+        error.EngineUnusable,
+        error.EnginesUnreadable,
         error.ExecUnavailable,
-        error.UnknownEngine,
-        error.PlatformUnavailable,
+        error.InvalidManifest,
         error.ModelUnreadable,
+        error.PlatformUnavailable,
+        error.PolicyUnsupported,
+        error.ProbeUnavailable,
+        error.UnknownEngine,
         => {},
         else => tty.diag("zzzbench compare: {s}\n", .{@errorName(err)}),
     }
@@ -509,6 +502,10 @@ test "both front ends print the numbers, then the same lines on what the receipt
             \\
         , .{root});
         try testing.expect(std.mem.indexOf(u8, result.stdout, numbers) != null);
+        // The screen is left once, and before the numbers go where it was.
+        const screens: usize = @intFromBool(front_end == .screen);
+        try testing.expectEqual(screens, std.mem.count(u8, result.stdout, "\x1b[?1049h"));
+        try testing.expectEqual(screens, std.mem.count(u8, result.stdout, "\x1b[?1049l"));
         try testing.expectEqualStrings(try std.fmt.allocPrint(arena, spoiled, .{root}), result.stderr);
         const summary = try std.Io.Dir.cwd().readFileAlloc(testing.io, try std.fs.path.join(arena, &.{ root, "SUMMARY.md" }), arena, .limited(65536));
         try testing.expect(std.mem.indexOf(u8, summary, "digests: [plan.json](plan.json). ") != null);
@@ -578,6 +575,59 @@ test "numbers that cannot be printed fail the comparison, and what its receipt l
         try std.testing.expectError(error.WriteFailed, printResult(io, fixture.result, receipt, format));
         try std.testing.expect(std.mem.indexOf(u8, try stderr.take(), "runs/example: AccessDenied\n") != null);
     }
+}
+
+/// What stderr says of a `compare` with `args` that ends before its first run,
+/// on a probe that says it runs on `platform` (`proto.platform_*`). Exit 2.
+fn refusal(arena: std.mem.Allocator, platform: u8, args: []const []const u8) ![]const u8 {
+    const process = @import("process.zig");
+    const stand_in = @import("stand_in.zig");
+    const hello: proto.Hello = .{ .capabilities = proto.capability_exec, .platform = platform };
+    var probe: stand_in.Probe = try .init();
+    defer probe.deinit();
+    probe.greeting = std.mem.asBytes(&hello);
+    var env: std.process.Environ.Map = .init(arena);
+    try env.put("PATH", "/no-such-zzzbench-test-path");
+    const thread = try std.Thread.spawn(.{}, stand_in.Probe.serve, .{&probe});
+    const ended = process.capture(arena, std.testing.io, try std.mem.concat(arena, []const u8, &.{
+        &.{ @import("test_options").zzzbench_exe, "compare", probe.endpoint, "--vs", "llamacpp" }, args,
+    }), 10_000, &env);
+    thread.join();
+    const result = try ended;
+    try std.testing.expectEqual(null, probe.failure);
+    try std.testing.expectEqual(@intFromEnum(cli.ExitStatus.setup), result.term.exited);
+    try std.testing.expectEqualStrings("", result.stdout);
+    return result.stderr;
+}
+
+test "an engine that cannot be used is named with the options that choose it" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    // On this computer the model only has to exist.
+    const model = @import("test_options").zzzbench_exe;
+    try std.testing.expectEqualStrings(
+        "zzzbench compare: engine '/no-such?[2J/zzz' cannot be used: FileNotFound; check --engine-bin or ZZZBENCH_ENGINE_BIN\n",
+        try refusal(arena, proto.platform_darwin, &.{ "--model", model, "--engine-bin", "/no-such\x1b[2J/zzz" }),
+    );
+    // There, but nothing that runs.
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "zzz", .data = "" });
+    const path = try tmp.dir.realPathFileAlloc(std.testing.io, "zzz", arena);
+    try std.testing.expectEqualStrings(
+        try std.fmt.allocPrint(arena, "zzzbench compare: engine '{s}' cannot be used: AccessDenied; check --engine-bin or ZZZBENCH_ENGINE_BIN\n", .{path}),
+        try refusal(arena, proto.platform_darwin, &.{ "--model", model, "--engine-bin", path }),
+    );
+}
+
+test "a policy an engine cannot run is reported once" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    try std.testing.expectEqualStrings(
+        "zzzbench compare: engine 'llamacpp' cannot run this policy: UnsupportedPrompt\n",
+        try refusal(arena_state.allocator(), proto.platform_android, &.{ "--model", "/data/local/tmp/model.gguf", "--prompt", "Hello" }),
+    );
 }
 
 test "no diagnostic of a comparison prints an argument the terminal would act on" {
