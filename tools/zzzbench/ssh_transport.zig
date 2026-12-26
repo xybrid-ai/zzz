@@ -1024,7 +1024,7 @@ test "closing the bench's end is end-of-input to a child holding the other end" 
     var ours_open = true;
     defer if (ours_open) net.close(ours);
     const child_end: std.Io.File = .{ .handle = fds[1], .flags = .{ .nonblocking = false } };
-    var child = std.process.spawn(io, .{
+    var child = process.spawn(io, .{
         .argv = &.{"/bin/cat"},
         .stdin = .{ .file = child_end },
         .stdout = .{ .file = child_end },
@@ -1034,7 +1034,7 @@ test "closing the bench's end is end-of-input to a child holding the other end" 
         return err;
     };
     net.close(fds[1]);
-    errdefer child.kill(io);
+    defer process.cleanup(&child, io);
 
     // A round trip first: the child is running and attached.
     _ = try net.write(ours, "ping");
@@ -1050,7 +1050,7 @@ test "closing the bench's end is end-of-input to a child holding the other end" 
     try std.testing.expectEqual(@as(usize, 1), try std.posix.poll(&pfd, 2000));
     var tail: [16]u8 = undefined;
     try std.testing.expectEqual(@as(usize, 0), try std.posix.read(child.stderr.?.handle, &tail));
-    _ = try child.wait(io);
+    _ = try process.wait(&child, io, .within(2 * std.time.ns_per_s));
 }
 
 test "the host is separated from ssh options" {

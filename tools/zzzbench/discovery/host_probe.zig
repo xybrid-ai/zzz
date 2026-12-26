@@ -12,13 +12,11 @@ const tui = @import("tuiz");
 
 const wire = @import("../wire.zig");
 const process = @import("../process.zig");
+const stand_in = @import("../stand_in.zig");
 
 /// How long a probe this started gets to answer. Half a second, the old
 /// limit, failed on a loaded machine while the probe was still starting.
 pub const startup_ms: u32 = 3000;
-
-/// `lsof` and `ps` answer in milliseconds; this bounds a wedged one.
-const tool_timeout_ms: u32 = 5000;
 
 /// One process, as `lsof` names it.
 pub const Process = struct {
@@ -145,7 +143,7 @@ pub fn start(
     // descriptors and a fresh process group make this daemon independent of
     // the bench TUI. Its output goes to the log, so a probe that stops can
     // say why.
-    var child = std.process.spawn(io, .{
+    var child = process.spawn(io, .{
         .argv = &.{ probe_path, endpoint, "--allow-exec" },
         .stdin = .ignore,
         .stdout = .ignore,
@@ -169,7 +167,7 @@ pub fn start(
         }
         if (wire.probeHealthy(endpoint)) return null;
     }
-    const holders = try portHolders(gpa, arena, io, endpoint);
+    const holders = try portHolders(gpa, arena, io, endpoint, .{});
     return .{
         .problem = classify(holders, started_pid, exited),
         .started_pid = started_pid,
@@ -257,17 +255,22 @@ fn contains(processes: []const Process, pid: i32) bool {
 }
 
 /// Who holds a `tcp:` endpoint's port; null when that cannot be told.
-fn portHolders(gpa: std.mem.Allocator, arena: std.mem.Allocator, io: std.Io, endpoint: []const u8) error{ OutOfMemory, Canceled }!?Holders {
+fn portHolders(gpa: std.mem.Allocator, arena: std.mem.Allocator, io: std.Io, endpoint: []const u8, query: process.Query) error{ OutOfMemory, Canceled }!?Holders {
     if (!std.mem.startsWith(u8, endpoint, "tcp:")) return null;
     const port = (wire.parseTcpEndpoint(endpoint) catch return null).port;
     var spec_buf: [16]u8 = undefined;
     const spec = std.fmt.bufPrint(&spec_buf, "-iTCP:{d}", .{port}) catch return null;
-    const result = process.capture(gpa, io, &.{ "lsof", "-nP", spec, "-FpcnT" }, tool_timeout_ms, null) catch |err| switch (err) {
+    const argv = [_][]const u8{ "lsof", "-nP", spec, "-FpcnT" };
+    const result = process.capture(gpa, io, &argv, query.timeout_ms, query.environ_map) catch |err| switch (err) {
         error.OutOfMemory, error.Canceled => |e| return e,
+        error.Timeout => {
+            process.reportTimeout(&argv, query.timeout_ms);
+            return null;
+        },
         else => return null,
     };
     defer result.deinit(gpa);
-    // 1 is "nothing matched"; a missing lsof is the shell's 127.
+    // 1 is "nothing matched".
     if (result.term != .exited or result.term.exited > 1) return null;
     return try parseLsof(arena, result.stdout, port, std.c.getpid());
 }
@@ -289,14 +292,13 @@ pub fn parsePs(line: []const u8) ?Detail {
     };
 }
 
-/// `pid`'s start time and command line. `environ_map` null inherits this
-/// process's environment.
+/// `pid`'s start time and command line; null when `ps` does not give them.
 fn describe(
     gpa: std.mem.Allocator,
     arena: std.mem.Allocator,
     io: std.Io,
     pid: i32,
-    environ_map: ?*const std.process.Environ.Map,
+    query: process.Query,
 ) error{ OutOfMemory, Canceled }!?Detail {
     var pid_buf: [16]u8 = undefined;
     const pid_text = std.fmt.bufPrint(&pid_buf, "{d}", .{pid}) catch return null;
@@ -304,7 +306,7 @@ fn describe(
     // 2026`) runs past the 24 columns `parsePs` splits at. Only the time is
     // pinned, so the command line keeps the operator's character set.
     const argv = [_][]const u8{ "env", "-u", "LC_ALL", "LC_TIME=C", "ps", "-o", "lstart=,args=", "-p", pid_text };
-    const result = process.capture(gpa, io, &argv, tool_timeout_ms, environ_map) catch |err| switch (err) {
+    const result = process.capture(gpa, io, &argv, query.timeout_ms, query.environ_map) catch |err| switch (err) {
         error.OutOfMemory, error.Canceled => |e| return e,
         else => return null,
     };
@@ -416,7 +418,7 @@ fn printProcess(gpa: std.mem.Allocator, arena: std.mem.Allocator, io: std.Io, la
     const command = tui.sanitize.into(&command_buf, shown.command);
     // The reason is already known, and worth more than what this adds to it:
     // no failure here may take its place.
-    if (describe(gpa, arena, io, shown.pid, null) catch null) |detail| {
+    if (describe(gpa, arena, io, shown.pid, .{}) catch null) |detail| {
         std.debug.print("  {s: <8} pid {d}, since {s}: {s}\n", .{ label, shown.pid, detail.started, tui.sanitize.into(&args_buf, detail.args) });
     } else {
         std.debug.print("  {s: <8} pid {d}: {s}\n", .{ label, shown.pid, command });
@@ -520,7 +522,7 @@ test "a start time reads the same in any locale" {
     // cuts before its year. Where French is not installed, ps falls back
     // to the C locale and this passes either way.
     try environ.put("LC_ALL", "fr_FR.UTF-8");
-    const detail = try describe(std.testing.allocator, arena_state.allocator(), std.testing.io, std.c.getpid(), &environ) orelse
+    const detail = try describe(std.testing.allocator, arena_state.allocator(), std.testing.io, std.c.getpid(), .{ .environ_map = &environ }) orelse
         return error.SkipZigTest;
     // `Tue Oct  6 12:00:00 2026`
     try std.testing.expectEqual(@as(usize, 24), detail.started.len);
@@ -633,7 +635,7 @@ test "a port another program holds is named, with that program" {
     var len: std.posix.socklen_t = @sizeOf(std.posix.sockaddr.in);
     try std.testing.expectEqual(@as(c_int, 0), std.c.getsockname(listener, @ptrCast(&addr), &len));
     const endpoint = try std.fmt.allocPrint(arena, "tcp:{d}", .{std.mem.bigToNative(u16, addr.port)});
-    const holders = try portHolders(std.testing.allocator, arena, std.testing.io, endpoint) orelse return error.SkipZigTest;
+    const holders = try portHolders(std.testing.allocator, arena, std.testing.io, endpoint, .{}) orelse return error.SkipZigTest;
     try std.testing.expectEqual(@as(i32, std.c.getpid()), holders.listener.?.pid);
     const problem = classify(holders, -1, true);
     try std.testing.expect(problem == .taken);
@@ -648,7 +650,7 @@ fn readSampleLsof(arena: std.mem.Allocator) !void {
 fn describeExample(arena: std.mem.Allocator) !void {
     const failing_io = @import("../failing_io.zig");
     const io = failing_io.spawnAfter(&.{"echo 'Mon Jan  1 12:00:00 2024 /opt/example/zzzprobe tcp:7779'"}, error.AccessDenied);
-    const detail = (try describe(std.testing.allocator, arena, io, 1, null)).?;
+    const detail = (try describe(std.testing.allocator, arena, io, 1, .{})).?;
     try std.testing.expectEqualStrings("Mon Jan  1 12:00:00 2024", detail.started);
     try std.testing.expectEqualStrings("/opt/example/zzzprobe tcp:7779", detail.args);
 }
@@ -664,11 +666,11 @@ test "a reason that cannot be found for want of memory is not guessed at" {
     const arena = arena_state.allocator();
     inline for (.{ error.OutOfMemory, error.Canceled }) |failure| {
         const io = failing_io.spawn(failure);
-        try std.testing.expectError(failure, portHolders(gpa, arena, io, "tcp:7779"));
-        try std.testing.expectError(failure, describe(gpa, arena, io, 1, null));
+        try std.testing.expectError(failure, portHolders(gpa, arena, io, "tcp:7779", .{}));
+        try std.testing.expectError(failure, describe(gpa, arena, io, 1, .{}));
     }
     // Without `lsof` nothing is known, and that is not a failure.
-    try std.testing.expectEqual(@as(?Holders, null), try portHolders(gpa, arena, failing_io.spawn(error.AccessDenied), "tcp:7779"));
+    try std.testing.expectEqual(@as(?Holders, null), try portHolders(gpa, arena, failing_io.spawn(error.AccessDenied), "tcp:7779", .{}));
 
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -698,4 +700,40 @@ test "a cancelled start is neither a missing probe nor one without a log" {
     try std.testing.expectError(error.Canceled, openLog(failing_io.createFile(error.Canceled), log));
     // A log that cannot be made is one the probe runs without.
     try std.testing.expectEqual(@as(?std.Io.File, null), try openLog(failing_io.createFile(error.AccessDenied), log));
+}
+
+test "a probe that cannot be run is one that exited, and is reaped" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const probe = try fakeProbe(&tmp, "#!/no-such-zzzbench-interpreter\n");
+    defer std.testing.allocator.free(probe);
+    const root = try tmp.dir.realPathFileAlloc(std.testing.io, ".", arena);
+    const log = try std.fs.path.join(arena, &.{ root, "host-probe.log" });
+    const endpoint = try std.fmt.allocPrint(arena, "tcp:{d}", .{try freePort()});
+    const failure = (try start(std.testing.allocator, arena, std.testing.io, endpoint, probe, log, 2000)).?;
+    try std.testing.expectEqual(Problem.exited, failure.problem);
+    // Whoever tried to run it says which file it was.
+    try std.testing.expect(std.mem.indexOf(u8, failure.last_line, probe) != null);
+    try stand_in.expectReaped(failure.started_pid);
+}
+
+test "a wedged lsof or ps leaves the reason unknown, and is ended" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var lsof: stand_in.StandIn = try .init("lsof", "echo p4830; exec sleep 30");
+    defer lsof.deinit();
+    const started = process.now();
+    try std.testing.expectEqual(@as(?Holders, null), try portHolders(gpa, arena, io, "tcp:7779", .{ .timeout_ms = 100, .environ_map = &lsof.environ }));
+    try lsof.expectNothingLeft();
+    var ps: stand_in.StandIn = try .init("ps", "exec sleep 30");
+    defer ps.deinit();
+    try std.testing.expectEqual(@as(?Detail, null), try describe(gpa, arena, io, 4830, .{ .timeout_ms = 100, .environ_map = &ps.environ }));
+    try ps.expectNothingLeft();
+    try std.testing.expect(process.now() - started < 2 * std.time.ns_per_s);
 }

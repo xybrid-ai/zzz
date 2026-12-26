@@ -6,6 +6,8 @@ const std = @import("std");
 const contract = @import("engine_contract");
 const proto = @import("proto");
 const bundle = @import("bundle.zig");
+const process = @import("process.zig");
+const StandIn = @import("stand_in.zig").StandIn;
 
 pub const Engine = struct {
     name: []const u8,
@@ -263,7 +265,7 @@ pub const Runner = struct {
         // Pipe (not inherit) — the bench's alt-screen would otherwise
         // mix engine stderr into the rendered TUI; we drain it and
         // surface the first line on exit instead.
-        const c = try std.process.spawn(self.io, .{
+        const c = try process.spawn(self.io, .{
             .argv = argv,
             .stdout = .pipe,
             .stderr = .pipe,
@@ -367,11 +369,12 @@ pub const Runner = struct {
             self.drainStderr();
             self.closeStdout();
             self.closeStderr();
-            if (c.id) |pid| {
-                // Child.kill sends TERM then waits indefinitely if ignored.
-                std.posix.kill(pid, .KILL) catch {};
-                _ = c.wait(self.io) catch {};
-            }
+            // Without a grace, and with a limit on the wait for it: the
+            // dashboard draws nothing meanwhile. One the kernel will not let
+            // go of is left behind.
+            process.end(c, self.io, 0) catch {
+                process.cleanup_unverified.store(true, .release);
+            };
             self.child = null;
             self.terminal = null;
         }
@@ -720,6 +723,22 @@ test "progress keeps a report's rates only when they are rates" {
         p.update(report);
         try std.testing.expectEqual(State.failed, p.state());
     }
+}
+
+test "stopping an engine that ignores the request ends and reaps it" {
+    const io = std.testing.io;
+    var tool: StandIn = try .init("engine", "trap '' TERM; echo ready; while :; do :; done");
+    defer tool.deinit();
+    var runner: Runner = .{ .allocator = std.testing.allocator, .io = io };
+    runner.child = try process.spawn(io, .{ .argv = &.{"engine"}, .environ_map = &tool.environ, .stdin = .ignore, .stdout = .pipe, .stderr = .pipe });
+    defer runner.stop();
+    var ready: [1]u8 = undefined;
+    try std.testing.expectEqual(@as(usize, 1), try std.posix.read(runner.child.?.stdout.?.handle, &ready));
+    const started = process.now();
+    runner.stop();
+    try std.testing.expect(process.now() - started < std.time.ns_per_s);
+    try std.testing.expect(!runner.isRunning());
+    try tool.expectNothingLeft();
 }
 
 test "the build mode is read out of the engine's own banner" {

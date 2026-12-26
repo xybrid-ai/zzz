@@ -10,6 +10,8 @@ const tui = @import("tuiz");
 
 const device = @import("device.zig");
 const Peer = @import("../peer.zig").Peer;
+const process = @import("../process.zig");
+const StandIn = @import("../stand_in.zig").StandIn;
 
 /// On-device port the iOS probe app is expected to listen on.
 /// Deliberately matches zzzprobe's default and Android's device port.
@@ -33,7 +35,7 @@ pub fn scan(
     arena: std.mem.Allocator,
     io: std.Io,
 ) ![]device.Candidate {
-    const stdout = try listDevicesJson(gpa, io);
+    const stdout = try listDevicesJson(gpa, io, .{});
     defer gpa.free(stdout);
     const found = try parseDevices(gpa, stdout);
     defer freeDevices(gpa, found);
@@ -93,7 +95,7 @@ pub fn discover(
     io: std.Io,
     peer_buf: []Peer,
 ) !Setup {
-    const devices_stdout = try listDevicesJson(gpa, io);
+    const devices_stdout = try listDevicesJson(gpa, io, .{});
     defer gpa.free(devices_stdout);
 
     const discovered = try parseDevices(gpa, devices_stdout);
@@ -195,8 +197,10 @@ fn parseDevices(allocator: std.mem.Allocator, output: []const u8) ![]Device {
 }
 
 /// CoreDevice sometimes needs a retry right after the phone is
-/// reconnected or unlocked, so this retries before reporting failure.
-fn listDevicesJson(gpa: std.mem.Allocator, io: std.Io) ![]u8 {
+/// reconnected or unlocked, so this retries before reporting failure. Each
+/// attempt has the whole of `query`'s limit. The caller frees the list.
+fn listDevicesJson(gpa: std.mem.Allocator, io: std.Io, query: process.Query) ![]u8 {
+    const argv = [_][]const u8{ "xcrun", "devicectl", "-q", "list", "devices", "--json-output", "-" };
     const max_attempts = 3;
     var last_stdout: ?[]u8 = null;
     var last_stderr: ?[]u8 = null;
@@ -205,19 +209,27 @@ fn listDevicesJson(gpa: std.mem.Allocator, io: std.Io) ![]u8 {
 
     var attempt: usize = 0;
     while (attempt < max_attempts) : (attempt += 1) {
-        const devices_res = std.process.run(gpa, io, .{
-            .argv = &.{ "xcrun", "devicectl", "-q", "list", "devices", "--json-output", "-" },
-            .stdout_limit = .limited(256 * 1024),
-            .stderr_limit = .limited(16 * 1024),
+        const devices_res = process.run(gpa, io, &argv, .{
+            .timeout_ms = query.timeout_ms,
+            .stdout_limit = 256 * 1024,
+            .environ_map = query.environ_map,
         }) catch |err| switch (err) {
-            error.OutOfMemory, error.Canceled => |e| return e,
-            else => |e| {
-                std.debug.print("zzzbench: --auto-ios requires Xcode's `xcrun devicectl` ({s})\n", .{@errorName(e)});
+            error.ProgramMissing => {
+                std.debug.print("zzzbench: --auto-ios requires Xcode's `xcrun devicectl`\n", .{});
                 return error.DevicectlMissing;
             },
+            error.Timeout => {
+                process.reportTimeout(&argv, query.timeout_ms);
+                continue;
+            },
+            error.StreamTooLong => {
+                std.debug.print("zzzbench: `xcrun devicectl list devices` printed more than a device list\n", .{});
+                return error.DevicectlDevicesFailed;
+            },
+            else => |e| return e,
         };
 
-        if (devices_res.term == .exited and devices_res.term.exited == 0) {
+        if (devices_res.succeeded()) {
             if (last_stdout) |s| {
                 gpa.free(s);
                 last_stdout = null;
@@ -397,4 +409,36 @@ test "running out of memory is not a missing devicectl" {
         try std.testing.expectError(failure, discover(gpa, arena, io, &peers));
     }
     try std.testing.expectError(error.DevicectlMissing, scan(gpa, arena, failing_io.spawn(error.FileNotFound)));
+}
+
+test "a wedged devicectl is asked again, and is a failure in the end" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var wedged: StandIn = try .init("xcrun", "echo '{'; exec sleep 30");
+    defer wedged.deinit();
+    const started = process.now();
+    try std.testing.expectError(error.DevicectlDevicesFailed, listDevicesJson(gpa, io, .{ .timeout_ms = 100, .environ_map = &wedged.environ }));
+    try std.testing.expect(process.now() - started < 2 * std.time.ns_per_s);
+    try std.testing.expectEqual(@as(usize, 3), try wedged.calls("devicectl -q list devices"));
+    try wedged.expectNothingLeft();
+
+    // It answers once it has been asked before.
+    var waking: StandIn = try .init("xcrun", "[ $(wc -l <\"$STAND_IN/calls\") -gt 1 ] || exec sleep 30; printf '{}'");
+    defer waking.deinit();
+    const list = try listDevicesJson(gpa, io, .{ .timeout_ms = 200, .environ_map = &waking.environ });
+    defer gpa.free(list);
+    try std.testing.expectEqualStrings("{}", list);
+    try waking.expectNothingLeft();
+}
+
+test "a list past any number of devices is a failure, and no xcrun is a missing one" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tool: StandIn = try .init("xcrun", "while :; do printf '%08192d' 0; done");
+    defer tool.deinit();
+    try std.testing.expectError(error.DevicectlDevicesFailed, listDevicesJson(gpa, io, .{ .environ_map = &tool.environ }));
+    try std.testing.expectEqual(@as(usize, 1), try tool.calls("devicectl"));
+    try tool.expectNothingLeft();
+    try tool.environ.put("PATH", "/nonexistent-zzzbench");
+    try std.testing.expectError(error.DevicectlMissing, listDevicesJson(gpa, io, .{ .environ_map = &tool.environ }));
 }
