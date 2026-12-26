@@ -559,7 +559,8 @@ fn writeCommands(w: *std.Io.Writer, commands: CommandSet) std.Io.Writer.Error!vo
 const Refused = error{Refused};
 
 /// Decide what `args`, argv[0] included, asks for. When it is refused, `diag`
-/// says why; the caller decides whether and how to report it.
+/// says why; the caller decides whether and how to report it. Both borrow the
+/// strings of `args`.
 pub fn parse(args: []const []const u8, diag: *Diagnostic) Refused!Command {
     const arguments = args[@min(args.len, 1)..];
     const selected = try select(arguments, diag);

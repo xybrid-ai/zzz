@@ -18,6 +18,7 @@ pub const Parser = enum {
     llama_bench_json,
     json_object,
 
+    /// What a manifest and a listing call it. Static.
     pub fn label(self: Parser) []const u8 {
         return switch (self) {
             .zzz_binary => "zzz-binary",
@@ -62,6 +63,7 @@ pub const PlatformPaths = struct {
     android: ?[]const u8 = null,
     linux: ?[]const u8 = null,
 
+    /// The manifest's own text, like every field.
     pub fn get(self: PlatformPaths, platform: Platform) ?[]const u8 {
         return switch (platform) {
             .host => self.host,
@@ -76,6 +78,7 @@ pub const PlatformEnvironment = struct {
     android: []const EnvironmentEntry = &.{},
     linux: []const EnvironmentEntry = &.{},
 
+    /// The manifest's own entries.
     pub fn get(self: PlatformEnvironment, platform: Platform) []const EnvironmentEntry {
         return switch (platform) {
             .host => self.host,
@@ -90,6 +93,8 @@ pub const Metrics = struct {
     decode: ?[]const u8 = null,
 };
 
+/// One engine. Everything it points to belongs to the arena `parse` was given,
+/// which every copy of the struct needs alive.
 pub const Manifest = struct {
     source: []const u8,
     id: []const u8,
@@ -129,6 +134,7 @@ pub const Diagnostic = struct {
     line: u32 = 0,
     kind: Kind = .none,
 
+    /// What is wrong, without where. Static.
     pub fn message(self: Diagnostic) []const u8 {
         return switch (self.kind) {
             .none => "no error",
@@ -355,6 +361,8 @@ const Scanner = struct {
     }
 };
 
+/// Read one manifest. `source` and what is kept of `text` are copied into `arena`,
+/// for the result and for the `diagnostic` of `error.InvalidManifest`.
 pub fn parse(
     arena: std.mem.Allocator,
     source: []const u8,

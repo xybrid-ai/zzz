@@ -12,6 +12,7 @@ const StandIn = @import("../stand_in.zig").StandIn;
 const tty = @import("../tty.zig");
 const wire = @import("../wire.zig");
 
+/// A probe that answers at `endpoint`, which is the `arena`'s of `prepare`.
 pub const Prepared = struct {
     endpoint: []const u8,
     bootstrapped: bool,
@@ -277,7 +278,8 @@ fn killProbeTree(gpa: std.mem.Allocator, io: std.Io, adb: android.Adb, serial: [
 }
 
 /// `root` and every process descended from it, read from
-/// `ps -A -o PID,PPID`. `root` comes first; the rest borrow `ps_output`.
+/// `ps -A -o PID,PPID`: a part of `out`. `root` comes first; the rest borrow
+/// `ps_output`.
 pub fn processTree(ps_output: []const u8, root: []const u8, out: [][]const u8) []const []const u8 {
     out[0] = root;
     var len: usize = 1;
@@ -532,7 +534,8 @@ test "a neighbouring workspace's probe is not ours to kill" {
 /// appears in `ps`.
 const device_endpoint = "tcp:7779";
 
-/// The running probe, as `ps` sees it.
+/// The running probe, as `ps` sees it. Borrows the `ProbeBuffers` it was read
+/// into.
 pub const RunningProbe = struct {
     pid: []const u8,
     /// Its executable. Empty when `ps` does not say: a bare `zzzprobe`
@@ -828,6 +831,7 @@ fn stopWorkspaceProbe(
     try adbChecked(gpa, io, adb, &.{ "adb", "-s", serial, "shell", command });
 }
 
+/// Where this workspace's files go on a device. Written to `out`, and borrows it.
 pub fn remoteWorkspacePath(workspace_path: []const u8, out: *[96]u8) []const u8 {
     var digest: [std.crypto.hash.sha2.Sha256.digest_length]u8 = undefined;
     std.crypto.hash.sha2.Sha256.hash(workspace_path, &digest, .{});

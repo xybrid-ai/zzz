@@ -13,7 +13,7 @@ const wire = @import("../wire.zig");
 
 pub const Filter = enum { all, android, ios, host, linux };
 
-/// What a scan found.
+/// What a scan found. The rows are in the scan's `arena`.
 pub const Inventory = struct {
     candidates: []device.Candidate,
     unlisted: Unlisted = .{},
@@ -25,7 +25,7 @@ pub const Unlisted = struct {
     android: bool = false,
     ios: bool = false,
 
-    /// What to tell whoever chooses among the devices that were found.
+    /// What to tell whoever chooses among the devices that were found. Static.
     pub fn notice(self: Unlisted) ?[]const u8 {
         if (self.android and self.ios) return "adb and devicectl both failed — Android phones, iPhones and iPads are not listed";
         if (self.android) return "adb failed — Android phones are not listed";
@@ -39,6 +39,8 @@ pub const Unlisted = struct {
 /// `config_hosts` are the aliases of this Mac's SSH config
 /// (`ssh_config.hosts`), listed last and not contacted at all: a picker
 /// checks them once its SSH group is opened (`ssh_checks`).
+///
+/// The rows are `arena`'s. Those of `config_hosts` keep its strings.
 pub fn scan(
     gpa: std.mem.Allocator,
     arena: std.mem.Allocator,
@@ -90,7 +92,7 @@ pub fn scan(
     return .{ .candidates = try arena.dupe(device.Candidate, candidates.items), .unlisted = unlisted };
 }
 
-/// The SSH config rows among `candidates`, by index.
+/// The SSH config rows among `candidates`, by index, in a list of `arena`'s.
 pub fn configRows(arena: std.mem.Allocator, candidates: []const device.Candidate) ![]usize {
     var rows: std.ArrayListUnmanaged(usize) = .empty;
     for (candidates, 0..) |candidate, index| {

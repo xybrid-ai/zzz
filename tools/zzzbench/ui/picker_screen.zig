@@ -398,7 +398,8 @@ fn explain(list: DeviceList, buf: []u8) ?[]const u8 {
 }
 
 /// Why a device row reads as it does, when its state needs words: a login
-/// to come, a check in flight, a host the bundle cannot serve.
+/// to come, a check in flight, a host the bundle cannot serve. In `buf`, or
+/// part of the row itself.
 pub fn explainDevice(candidate: device.Candidate, buf: []u8) ?[]const u8 {
     const state = candidate.transport_state;
     const name = candidate.name;

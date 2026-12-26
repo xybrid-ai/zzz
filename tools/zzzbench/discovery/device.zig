@@ -10,6 +10,7 @@ pub const Platform = enum {
     /// A Linux device reached over `ssh:HOST:DIR` (a Raspberry Pi).
     linux,
 
+    /// What a listing calls it. Static.
     pub fn label(self: Platform) []const u8 {
         return switch (self) {
             .android => "android",
@@ -45,11 +46,13 @@ pub const ProbeState = enum {
     missing,
     unknown,
 
+    /// What a listing calls it. Static.
     pub fn label(self: ProbeState) []const u8 {
         return @tagName(self);
     }
 };
 
+/// One device a picker or a listing shows. Every copy borrows the same strings.
 pub const Candidate = struct {
     platform: Platform,
     /// Stable transport identifier: adb serial, CoreDevice identifier,
@@ -85,6 +88,7 @@ pub const Candidate = struct {
             std.mem.eql(u8, self.transport_state, state_checking);
     }
 
+    /// The PLATFORM cell, empty while nothing is known. Borrows the row's own text.
     pub fn platformName(self: Candidate) []const u8 {
         if (self.unchecked()) return "";
         return if (self.platform_label.len > 0) self.platform_label else self.platform.label();

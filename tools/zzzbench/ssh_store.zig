@@ -39,6 +39,7 @@ pub fn expectQuietShell(stdout: []const u8) error{ SshShellOutput, SshMarkerMiss
 /// `zzz-` and the first 12 hex digits of SHA-256(workspace path).
 pub const workspace_name_len = 16;
 
+/// The directory this workspace's files go to. Written to `out`, and borrows it.
 pub fn workspaceDirName(workspace_path: []const u8, out: *[workspace_name_len]u8) []const u8 {
     var digest: [std.crypto.hash.sha2.Sha256.digest_length]u8 = undefined;
     std.crypto.hash.sha2.Sha256.hash(workspace_path, &digest, .{});
@@ -137,7 +138,7 @@ pub const ModelSlot = struct {
 };
 
 /// One round trip, which also creates the slot's directory under `dir`,
-/// the directory the device's endpoint names.
+/// the directory the device's endpoint names. The path is `arena`'s.
 pub fn modelSlot(
     gpa: std.mem.Allocator,
     arena: std.mem.Allocator,
@@ -214,7 +215,8 @@ pub fn sha256(gpa: std.mem.Allocator, io: std.Io, host: []const u8, path: []cons
 /// SHA-256 of each of `paths` on the host, as lowercase hex, "" where it
 /// could not be read: one `sha256sum` run through the login shell, which
 /// finds it wherever the host's PATH does — as staging's own checks do —
-/// where the probe's exec channel would need its absolute path.
+/// where the probe's exec channel would need its absolute path. The list and
+/// the digests are `arena`'s, in the order of `paths`.
 pub fn sha256Paths(
     gpa: std.mem.Allocator,
     arena: std.mem.Allocator,
@@ -257,7 +259,7 @@ pub fn parseDigest(line: []const u8) ?[32]u8 {
 }
 
 /// `ssh_transport.run`, with ssh's own failures reported against the host
-/// with their fix.
+/// with their fix. The caller frees the result.
 pub fn runReported(
     gpa: std.mem.Allocator,
     io: std.Io,

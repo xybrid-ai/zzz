@@ -126,6 +126,8 @@ pub fn cleanup(child: *std.process.Child, io: std.Io) void {
     };
 }
 
+/// What a child wrote and how it ended. `deinit` frees the streams, with the
+/// allocator they were collected with.
 pub const Output = struct {
     term: std.process.Child.Term,
     stdout: []u8,

@@ -18,7 +18,8 @@ const tty = @import("../tty.zig");
 /// limit, failed on a loaded machine while the probe was still starting.
 pub const startup_ms: u32 = 3000;
 
-/// One process, as `lsof` names it.
+/// One process, as `lsof` names it. The name is the arena's `lsof`'s output was
+/// read into.
 pub const Process = struct {
     pid: i32,
     /// The short command name: `zzzprobe`, `zzzbench`.
@@ -34,6 +35,7 @@ pub const Holders = struct {
     clients: [max_clients]Process = undefined,
     client_count: usize = 0,
 
+    /// Borrows `self`.
     pub fn clientList(self: *const Holders) []const Process {
         return self.clients[0..self.client_count];
     }
@@ -78,7 +80,7 @@ pub const Error = error{
 };
 
 /// The reason in one line, for the dashboard's `c` picker: `report` prints
-/// to stderr, which the dashboard has already drawn over.
+/// to stderr, which the dashboard has already drawn over. Static.
 pub fn flash(err: anyerror) ?[]const u8 {
     return switch (err) {
         error.HostProbeBusy => "this Mac's probe is serving another dashboard — quit that one and retry",
@@ -91,7 +93,8 @@ pub fn flash(err: anyerror) ?[]const u8 {
     };
 }
 
-/// What failed, and what the probe that was started said.
+/// What failed, and what the probe that was started said. `last_line` is the
+/// arena's of `start`, `log_path` the caller's own.
 pub const Failure = struct {
     problem: Problem,
     started_pid: i32,
@@ -282,7 +285,7 @@ pub const Detail = struct {
 };
 
 /// One `ps -o lstart=,args=` line, in the C locale `describe` runs it in: a
-/// fixed 24-column start time, then the command line.
+/// fixed 24-column start time, then the command line. Borrows `line`.
 pub fn parsePs(line: []const u8) ?Detail {
     const trimmed = std.mem.trim(u8, line, " \t\r\n");
     if (trimmed.len <= 24) return null;
@@ -323,7 +326,7 @@ fn describe(
     };
 }
 
-/// The log's last non-empty line, or "".
+/// The log's last non-empty line, a part of `text`, or "".
 pub fn lastLine(text: []const u8) []const u8 {
     var lines = std.mem.splitBackwardsScalar(u8, text, '\n');
     while (lines.next()) |line| {
@@ -355,7 +358,8 @@ fn openLog(io: std.Io, log_path: ?[]const u8) error{Canceled}!?std.Io.File {
     };
 }
 
-/// `$XDG_CACHE_HOME/zzzbench/host-probe.log`, else under `~/.cache`.
+/// `$XDG_CACHE_HOME/zzzbench/host-probe.log`, else under `~/.cache`; null with
+/// neither. The path is `arena`'s.
 pub fn defaultLogPath(arena: std.mem.Allocator) error{OutOfMemory}!?[]const u8 {
     if (std.c.getenv("XDG_CACHE_HOME")) |cache| {
         return try std.fs.path.join(arena, &.{ std.mem.span(cache), "zzzbench", "host-probe.log" });

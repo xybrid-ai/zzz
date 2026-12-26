@@ -14,6 +14,7 @@ pub const Source = enum {
     huggingface,
     config,
 
+    /// What a listing calls it. Static.
     pub fn label(self: Source) []const u8 {
         return switch (self) {
             .workspace => "workspace",
@@ -23,6 +24,8 @@ pub const Source = enum {
     }
 };
 
+/// One GGUF file. Its strings belong to the arena `scan` or `inspect` was given,
+/// which every copy of the struct needs alive.
 pub const Model = struct {
     path: []const u8,
     name: []const u8,
@@ -32,6 +35,7 @@ pub const Model = struct {
     size_bytes: u64,
     source: Source,
 
+    /// Why it cannot be chosen; null when it can. Static.
     pub fn unavailableReason(self: Model) ?[]const u8 {
         if (std.mem.eql(u8, self.architecture, "bert") or std.mem.eql(u8, self.architecture, "nomic-bert")) {
             return "Embedding model — this benchmark measures text generation.";
@@ -144,7 +148,8 @@ fn endsWithGguf(path: []const u8) bool {
     return std.ascii.eqlIgnoreCase(path[path.len - ".gguf".len ..], ".gguf");
 }
 
-/// One GGUF, described from its path and header.
+/// One GGUF, described from its path and header, which are copied into
+/// `arena`; the file is closed again.
 pub fn inspect(
     gpa: std.mem.Allocator,
     arena: std.mem.Allocator,
@@ -193,6 +198,8 @@ pub fn describeError(buf: []u8, err: anyerror) []const u8 {
     } catch problem;
 }
 
+/// `model_dirs`, with `~` standing for `home`. The list and its paths are
+/// `arena`'s.
 pub fn parseModelDirs(arena: std.mem.Allocator, text: []const u8, home: ?[]const u8) ![][]const u8 {
     const paths = try config_file.stringArray(arena, text, "model_dirs");
     errdefer {
@@ -213,6 +220,7 @@ pub fn parseModelDirs(arena: std.mem.Allocator, text: []const u8, home: ?[]const
 }
 
 pub const Match = union(enum) {
+    /// Its strings are still those of the list that was searched.
     found: Model,
     /// More than one model answers to the name.
     ambiguous,

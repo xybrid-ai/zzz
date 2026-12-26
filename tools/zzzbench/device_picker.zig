@@ -261,6 +261,8 @@ pub const Picker = struct {
         notice: ?[]const u8 = null,
     };
 
+    /// Borrows `candidates`, whose rows its checks fill in, and what `config`
+    /// points to; `deinit` frees only the lines.
     pub fn init(allocator: std.mem.Allocator, candidates: []device.Candidate, config: Config) !Picker {
         var picker: Picker = .{
             .candidates = candidates,

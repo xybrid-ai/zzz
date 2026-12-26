@@ -21,7 +21,7 @@ const ssh_transport = @import("../ssh_transport.zig");
 const tty = @import("../tty.zig");
 const workers = @import("workers.zig");
 
-/// One alias, as `ssh -G` resolves it.
+/// One alias, as `ssh -G` resolves it, with the strings of the listing's arena.
 pub const Host = struct {
     alias: []const u8,
     /// `user@hostname:port`; empty when `ssh -G` could not say.
@@ -73,7 +73,8 @@ const code_forges = [_][]const u8{
 
 /// The SSH config hosts to list: not already among `configured` (the
 /// `ssh_hosts` of config.toml, listed and checked as before), not matching
-/// `ssh_config_exclude` in config.toml, and not a code forge.
+/// `ssh_config_exclude` in config.toml, and not a code forge. The list and its
+/// strings are `arena`'s.
 pub fn hosts(
     gpa: std.mem.Allocator,
     arena: std.mem.Allocator,
@@ -182,6 +183,7 @@ fn isForge(name: []const u8) bool {
     return false;
 }
 
+/// What to read. Its strings are lent until `readAliases` returns.
 pub const Sources = struct {
     home: ?[]const u8,
     /// `~/.ssh/config`; null reads only the system file.
@@ -194,6 +196,7 @@ pub const Sources = struct {
     limits: Limits = .{},
 };
 
+/// The concrete aliases found; `readAliases` says whose they are.
 pub const Aliases = struct {
     names: []const []const u8,
     /// The first limit something was left out for; null when nothing was.

@@ -25,7 +25,8 @@ const tok_floor: f32 = 20;
 
 pub const Peer = struct {
     /// User-supplied label (the LABEL part of `LABEL:ENDPOINT`).
-    /// Falls back to the device_name from Hello if empty.
+    /// Falls back to the device_name from Hello if empty. Borrowed for the
+    /// whole session, as `endpoint` is.
     label: []const u8,
     endpoint: []const u8,
     sock_opt: ?std.posix.fd_t = null,
@@ -167,7 +168,7 @@ pub const Peer = struct {
 /// blank); the endpoint is anything `wire.connectEndpoint` accepts —
 /// `tcp:PORT`, `/abs/path`, or `@abstract-name`. Endpoints can
 /// themselves contain colons (`tcp:7779`), so this splits on the FIRST
-/// colon only and treats the remainder as the endpoint.
+/// colon only and treats the remainder as the endpoint. Both borrow `spec`.
 pub fn parseSpec(spec: []const u8) ?struct { label: []const u8, endpoint: []const u8 } {
     const colon = std.mem.indexOfScalar(u8, spec, ':') orelse return null;
     const label = spec[0..colon];

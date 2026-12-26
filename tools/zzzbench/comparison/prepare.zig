@@ -413,7 +413,8 @@ test "digests missing for want of memory are not digests the device could not gi
     }
 }
 
-/// The manifest `id` names, or an error once stderr says why it cannot run.
+/// The manifest `id` names, which still borrows from the list, or an error once
+/// stderr says why it cannot run.
 pub fn findManifest(
     manifests: []const engine_manifest.Manifest,
     id: []const u8,

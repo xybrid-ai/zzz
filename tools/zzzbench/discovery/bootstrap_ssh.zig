@@ -18,6 +18,8 @@ const ssh_transport = @import("../ssh_transport.zig");
 const tty = @import("../tty.zig");
 const wire = @import("../wire.zig");
 
+/// A staged probe that answered at `endpoint`, which is the `arena`'s of
+/// `prepare`.
 pub const Prepared = struct {
     endpoint: []const u8,
     /// Whether anything had to be uploaded.

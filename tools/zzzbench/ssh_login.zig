@@ -85,7 +85,8 @@ pub const State = enum {
     gone,
 };
 
-/// The `ControlPath=` option of `host`'s live master, if it has one.
+/// The `ControlPath=` option of `host`'s live master, if it has one. The text
+/// is never freed; the socket it names is gone once the master has left.
 pub fn controlPath(host: []const u8) ?[]const u8 {
     const master = find(host) orelse return null;
     if (master.gone.load(.acquire)) return null;

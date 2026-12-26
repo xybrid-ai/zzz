@@ -42,6 +42,7 @@ pub const Output = struct {
         self.complete = false;
     }
 
+    /// Borrows `self`; the next `push` or `reset` changes it.
     pub fn slice(self: *const Output) []const u8 {
         return self.buf[0..self.len];
     }

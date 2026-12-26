@@ -18,6 +18,9 @@ pub const LoadOptions = struct {
     engine_dirs: []const []const u8 = &.{},
 };
 
+/// The built-in manifests, the user's, then those in `engine_dirs`, sorted by id;
+/// of two with the same id the later one counts. The list, its strings and the
+/// text of a `diagnostic` are `arena`'s.
 pub fn load(
     gpa: std.mem.Allocator,
     arena: std.mem.Allocator,
@@ -40,6 +43,7 @@ pub fn load(
     return manifests.toOwnedSlice(arena);
 }
 
+/// The manifests compiled in, `arena`'s as `load` returns them.
 pub fn loadBuiltins(
     arena: std.mem.Allocator,
     diagnostic: *manifest_mod.Diagnostic,

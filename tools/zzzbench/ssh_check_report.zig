@@ -28,6 +28,7 @@ pub const limits = [_][]const u8{
     "Remote PID/start-time checks and signals are not atomic; PID reuse between them remains possible.",
 };
 
+/// One `ssh-check`. Its strings and `cases` are borrowed from that run.
 pub const Report = struct {
     schema_version: u32 = 1,
     host: []const u8,

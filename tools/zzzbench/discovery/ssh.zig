@@ -36,7 +36,7 @@ const identity_command = "sh -c '" ++
 
 /// `ssh_hosts` from the user's config. Unreadable config or a malformed
 /// list is reported and read as no hosts: discovery is best-effort, and the
-/// other transports still have devices to show.
+/// other transports still have devices to show. The list is `arena`'s.
 pub fn configuredHosts(
     gpa: std.mem.Allocator,
     arena: std.mem.Allocator,
@@ -73,7 +73,7 @@ pub const Hosts = struct {
     skipped: usize,
 };
 
-/// The usable entries of `ssh_hosts`, in order, each once.
+/// The usable entries of `ssh_hosts`, in order, each once, in `arena`.
 pub fn parseHosts(arena: std.mem.Allocator, text: []const u8) !Hosts {
     const hosts = try config_file.stringArray(arena, text, "ssh_hosts");
     var kept: usize = 0;
@@ -136,7 +136,8 @@ const Listing = struct {
     }
 };
 
-/// What one identity query found out about a host.
+/// What one identity query found out about a host. Its text is static or in the
+/// `arena` of `check`.
 pub const Check = struct {
     state: []const u8,
     selectable: bool = false,
@@ -213,7 +214,7 @@ pub const Naming = enum {
     alias,
 };
 
-/// Fold a check into its row.
+/// Fold a check into its row, which borrows `result`'s strings from then on.
 pub fn apply(row: *device.Candidate, result: Check, naming: Naming) void {
     row.transport_state = result.state;
     row.selectable = result.selectable;
@@ -246,7 +247,8 @@ fn systemLabel(arena: std.mem.Allocator, system: []const u8) error{OutOfMemory}!
     return out;
 }
 
-/// The row of an SSH config alias, before anyone has asked it anything.
+/// The row of an SSH config alias, before anyone has asked it anything. Its id
+/// is `arena`'s; the rest borrows `host`'s strings.
 pub fn configRow(arena: std.mem.Allocator, host: ssh_config.Host) !device.Candidate {
     return .{
         .platform = .linux,
@@ -262,12 +264,12 @@ pub fn configRow(arena: std.mem.Allocator, host: ssh_config.Host) !device.Candid
     };
 }
 
-/// `ssh:HOST`, the device id of a configured host.
+/// `ssh:HOST`, the device id of a configured host, in `arena`.
 pub fn idFor(arena: std.mem.Allocator, host: []const u8) ![]const u8 {
     return std.fmt.allocPrint(arena, "{s}{s}", .{ ssh_transport.prefix, host });
 }
 
-/// The host an `ssh:HOST` device id names.
+/// The host an `ssh:HOST` device id names: a part of `id`.
 pub fn hostOf(id: []const u8) []const u8 {
     return if (std.mem.startsWith(u8, id, ssh_transport.prefix)) id[ssh_transport.prefix.len..] else id;
 }
@@ -278,6 +280,7 @@ fn upperDupe(arena: std.mem.Allocator, text: []const u8) ![]const u8 {
     return out;
 }
 
+/// A host's own words, straight from the reply that was parsed.
 pub const Identity = struct {
     /// Device-tree model ("Raspberry Pi 5 Model B Rev 1.1"); empty off
     /// device-tree machines.
@@ -290,6 +293,7 @@ pub const Identity = struct {
     system: []const u8 = "",
 };
 
+/// The answer to `identity_command`. Borrows `stdout`.
 pub fn parseIdentity(stdout: []const u8) !Identity {
     ssh_store.expectQuietShell(stdout) catch |err| switch (err) {
         error.SshMarkerMissing => return error.SshIdentityMalformed,

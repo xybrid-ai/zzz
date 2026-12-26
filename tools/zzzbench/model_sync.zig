@@ -23,6 +23,8 @@ pub const max_targets: usize = device_picker.max_selected;
 
 pub const Kind = enum { android, host, ssh, unsupported };
 
+/// A device to put a model on. Its strings are borrowed and must outlive the
+/// sync.
 pub const Target = struct {
     kind: Kind,
     /// The device: an adb serial, `ssh:HOST`, `localhost`.
@@ -33,6 +35,7 @@ pub const Target = struct {
     endpoint: []const u8 = "",
 };
 
+/// The path each target opens, in their order; `prepare` says whose they are.
 pub const Prepared = struct {
     paths: [max_targets][]const u8 = @splat(""),
     len: usize = 0,
@@ -42,7 +45,8 @@ pub const Prepared = struct {
 /// push plus an on-device SHA-256 is tens of seconds — so the caller
 /// gets one of these before each phase starts and repeatedly during
 /// the upload, and paints a frame from it. Without that the screen
-/// keeps the picker up and looks hung.
+/// keeps the picker up and looks hung. `model` and `device` are only
+/// lent for the call that reports it.
 pub const Status = struct {
     pub const Phase = enum {
         scanning,
@@ -52,6 +56,7 @@ pub const Status = struct {
         verifying,
         pointing,
 
+        /// What the screen says is going on. Static.
         pub fn label(self: Phase) []const u8 {
             return switch (self) {
                 .scanning => "scanning for models",
@@ -942,6 +947,7 @@ test "unsafe model basenames do not reach the Android shell" {
 
 /// Parent of the `zzzbench/` cache directory, which records models already
 /// pushed to devices. Follows XDG; without `HOME` it falls back to `./.cache`.
+/// A path from `XDG_CACHE_HOME` is `environ`'s, any other `arena`'s.
 pub fn cacheRoot(
     arena: std.mem.Allocator,
     workspace_path: []const u8,

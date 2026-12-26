@@ -21,6 +21,7 @@ const ssh_login = @import("../ssh_login.zig");
 const ssh_transport = @import("../ssh_transport.zig");
 const tty = @import("../tty.zig");
 
+/// What `run` opened. Its strings are the command line's or `run`'s `arena`'s.
 pub const Result = struct {
     endpoint: []const u8,
     peer_count: usize,
@@ -30,13 +31,15 @@ pub const Result = struct {
     model_target_count: usize,
 };
 
+/// One device ready to connect to. Borrows its strings from whoever listed it.
 pub const Target = struct {
     label: []const u8,
     endpoint: []const u8,
     model: model_sync.Target = .{ .kind = .unsupported },
 };
 
-/// `endpoint` and `probes` are the ones typed on the command line.
+/// `endpoint` and `probes` are the ones typed on the command line. The peers
+/// written to `peer_buf` borrow their strings as the result does.
 pub fn run(
     gpa: std.mem.Allocator,
     arena: std.mem.Allocator,
@@ -179,6 +182,7 @@ fn allowsEmptyDiscovery(endpoint: ?[]const u8, probes: []const cli.Probe) bool {
     return endpoint != null or probes.len > 0;
 }
 
+/// Where the search looks, as the status line says it. Static.
 pub fn searchScope(filter: cli.PlatformFilter, has_ssh_hosts: bool) []const u8 {
     return switch (filter) {
         .all => if (has_ssh_hosts) "Android · iOS · SSH hosts · this Mac" else "Android · iOS · this Mac",
@@ -193,6 +197,8 @@ fn targetCount(discovered: usize, manual: usize, has_explicit_primary: bool) usi
     return discovered + manual + @intFromBool(has_explicit_primary);
 }
 
+/// Get `candidate` ready to connect to. The result borrows its strings; an
+/// endpoint made here is `arena`'s.
 pub fn prepareCandidate(
     gpa: std.mem.Allocator,
     arena: std.mem.Allocator,
@@ -447,8 +453,8 @@ test "preflight target count includes an explicit primary" {
 }
 
 /// `ssh:HOST` names a host and nothing staged on it yet: bootstrap it and
-/// return the `ssh:HOST:DIR` it produced. Any other endpoint is returned
-/// as it is.
+/// return the `ssh:HOST:DIR` it produced, in `arena`. Any other endpoint is
+/// returned as it is.
 pub fn resolveSshEndpoint(
     gpa: std.mem.Allocator,
     arena: std.mem.Allocator,

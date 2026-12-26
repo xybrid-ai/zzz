@@ -54,6 +54,7 @@ pub const TokenText = struct {
     buf: [proto.TokenText.max_payload]u8,
     len: u16,
 
+    /// Borrows `self`.
     pub fn slice(self: *const TokenText) []const u8 {
         return self.buf[0..self.len];
     }
@@ -212,6 +213,7 @@ test "probe platform comes from Hello.platform, else the legacy source inference
 /// Backoff handles retry pacing — each attempt just needs to fail fast.
 const connect_timeout_ms: i32 = 250;
 
+/// `host` is part of the endpoint that was parsed; null is this machine.
 pub const TcpEndpoint = struct {
     host: ?[]const u8,
     port: u16,
