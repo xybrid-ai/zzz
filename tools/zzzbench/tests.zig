@@ -85,7 +85,6 @@ test {
     _ = @import("ui/output.zig");
     _ = @import("ui/peer_band.zig");
     _ = @import("ui/race.zig");
-    _ = @import("ui/splash.zig");
     _ = @import("ui/state.zig");
     _ = @import("ui/export.zig");
     _ = @import("ui/stats.zig");

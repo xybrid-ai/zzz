@@ -1,22 +1,20 @@
 //! Optional artwork catalogue. No brand or project artwork is bundled.
 //! Adding artwork is deferred; see ARTWORK.md for the inclusion requirements.
 const std = @import("std");
-const splash = @import("splash.zig");
+const Mark = @import("mark.zig").Mark;
 
 pub const Named = struct {
     /// What `--logo` matches on: lowercase, no spaces.
     id: []const u8,
     label: []const u8,
-    /// Gallery size — big enough to look at on its own.
-    mark: splash.Mark,
     /// Plate size, for sitting beside the hero without competing with
     /// the number. Null when the mark has no art small enough to sit
     /// there at all.
-    plate: ?splash.Mark,
+    plate: ?Mark,
     /// A smaller cut still, for terminals too narrow for the
     /// double-size headline digits, where `plate` would overpower a
     /// five-row number. Null when no smaller rendition is available.
-    plate_sm: ?splash.Mark = null,
+    plate_sm: ?Mark = null,
 };
 
 pub const catalog: [0]Named = .{};

@@ -17,9 +17,10 @@
 const std = @import("std");
 const tui = @import("tuiz");
 
-const splash = @import("splash.zig");
+const mark_art = @import("mark.zig");
 const theme = @import("theme.zig");
 const tty = @import("../tty.zig");
+const Mark = mark_art.Mark;
 
 /// Rows of text under the art.
 const text_rows: usize = 2;
@@ -35,7 +36,7 @@ pub const text_w_max: usize = 28;
 /// `--logo zzz` puts a 56-cell bitmap on the plate, twice `text_w_max`
 /// — so any buffer sized for a plate row must be sized from here and
 /// not from the text cap.
-pub const max_plate_w: usize = splash.max_cells;
+pub const max_plate_w: usize = mark_art.max_cells;
 
 /// Scratch for one filtered text line. `sanitize` never grows a
 /// string in bytes — each dangerous sequence collapses to one `?` —
@@ -62,12 +63,12 @@ const beside_gap: usize = 2;
 pub const beside_text_min: usize = 8;
 
 pub const Credit = struct {
-    mark: splash.Mark,
+    mark: Mark,
     layout: Layout = .stacked,
     /// A smaller cut of the same mark, for when the headline digits are
     /// at single size and `mark` would tower over them. Null for marks
     /// with no legible smaller bake — they are dropped instead.
-    mark_sm: ?splash.Mark = null,
+    mark_sm: ?Mark = null,
     /// `Neutrino-0.6B` — the headline, brightest row.
     model: []const u8,
     /// `Example · Q4_K_M` — who made it and at what precision.
@@ -192,7 +193,7 @@ fn centreOffset(w: usize, outer: usize) usize {
 
 const testing = std.testing;
 
-const test_mark = splash.Mark{ .bitmap = .{
+const test_mark = Mark{ .bitmap = .{
     .w = 6,
     .h = 4,
     .px = &(.{tui.logo.transparent} ** 24),
@@ -273,8 +274,8 @@ test "a mark too tall for the digits shrinks before it is dropped" {
     // dropping alone meant `--logo` drew nothing below 200 columns,
     // because that is where the headline digits fall to single size and
     // the ceiling with them.
-    const tall = splash.Mark{ .bitmap = .{ .w = 4, .h = 14, .px = &(.{tui.logo.transparent} ** 56) } }; // 7 rows
-    const small = splash.Mark{ .bitmap = .{ .w = 4, .h = 10, .px = &(.{tui.logo.transparent} ** 40) } }; // 5 rows
+    const tall = Mark{ .bitmap = .{ .w = 4, .h = 14, .px = &(.{tui.logo.transparent} ** 56) } }; // 7 rows
+    const small = Mark{ .bitmap = .{ .w = 4, .h = 10, .px = &(.{tui.logo.transparent} ** 40) } }; // 5 rows
 
     var c = testCredit();
     c.mark = tall;
