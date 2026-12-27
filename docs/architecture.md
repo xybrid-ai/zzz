@@ -276,8 +276,9 @@ this section says otherwise. Remove an entry with the change that makes it untru
 
 - No test runs a real probe, engine, phone, or SSH host. What only macOS has is
   tested only there, and `zzzbench ssh check` is run by hand against a real host.
-- The check on terminal output follows names. It does not see a write to a
-  descriptor given as a number, or by a child that inherits the terminal.
+- The check on terminal output follows names. It does not see a write through
+  another name for `std.debug` or for a file of std's, to a descriptor given as a
+  number, or by a child that inherits the terminal.
 - Some fixtures use the names of public models as sample file names.
 
 Keep measurement policy in the coordinator, command/output translation in the

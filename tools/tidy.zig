@@ -72,7 +72,7 @@ test "every file with tests is listed by a test root" {
 
     var unlisted: usize = 0;
     for (try listFiles(arena, &source_dirs, &.{".zig"})) |path| {
-        if (registered.contains(path) or !hasTests(try readText(arena, path))) continue;
+        if (registered.contains(path) or !hasTests(try arena.dupeZ(u8, try readText(arena, path)))) continue;
         std.debug.print("tidy: tests in {s} never run; add it to tools/zzzbench/tests.zig or a test root\n", .{path});
         unlisted += 1;
     }
@@ -111,7 +111,7 @@ test "documented build steps exist" {
             const step = text[start..end];
             if (step.len == 0 or !std.ascii.isLower(step[0])) continue;
             if (isStep(step)) continue;
-            std.debug.print("tidy: {s}:{d}: `zig build {s}` is not a build step\n", .{ path, lineOf(text, at), step });
+            std.debug.print("tidy: {s}:{d}: `zig build {s}` is not a build step; correct the command, or declare the step\n", .{ path, lineOf(text, at), step });
             missing += 1;
         }
     }
@@ -129,13 +129,20 @@ fn isStepChar(c: u8) bool {
     return std.ascii.isAlphanumeric(c) or c == '-' or c == '_';
 }
 
-fn hasTests(source: []const u8) bool {
-    var lines = std.mem.splitScalar(u8, source, '\n');
-    while (lines.next()) |line| {
-        const code = std.mem.trimStart(u8, line, " \t");
-        if (std.mem.startsWith(u8, code, "test \"") or std.mem.startsWith(u8, code, "test {")) return true;
+fn hasTests(source: [:0]const u8) bool {
+    var tokenizer = std.zig.Tokenizer.init(source);
+    while (true) switch (tokenizer.next().tag) {
+        .keyword_test => return true,
+        .eof => return false,
+        else => {},
+    };
+}
+
+test "tidy sees a test whatever it is named by, and not one in a comment or a string" {
+    for ([_][:0]const u8{ "test \"a\" {}", "test {}", "test greeting {}", "const A = struct { test {} };" }) |source| {
+        try std.testing.expect(hasTests(source));
     }
-    return false;
+    try std.testing.expect(!hasTests("// test {}\nconst text = \"test {}\";\nconst testing = 1;"));
 }
 
 /// Repository-relative paths of the `.zig` files `from` imports by path. An
@@ -364,9 +371,20 @@ const Source = struct {
     ast: Ast,
 
     fn parse(arena: std.mem.Allocator, path: []const u8, text: []const u8) !Source {
-        const ast = try Ast.parse(arena, try arena.dupeZ(u8, text), .zig);
-        if (ast.errors.len > 0) return error.SourceDoesNotParse;
-        return .{ .path = path, .ast = ast };
+        const source: Source = .{ .path = path, .ast = try Ast.parse(arena, try arena.dupeZ(u8, text), .zig) };
+        if (source.ast.errors.len == 0) return source;
+        std.debug.print("{s}", .{try source.firstError(arena)});
+        return error.SourceDoesNotParse;
+    }
+
+    /// The compiler reports one too, but only in a file it was given.
+    fn firstError(self: *const Source, arena: std.mem.Allocator) ![]const u8 {
+        const found = self.ast.errors[0];
+        var line: std.Io.Writer.Allocating = .init(arena);
+        try line.writer.print("tidy: {s}:{d}: ", .{ self.path, lineOf(self.ast.source, self.ast.tokenStart(found.token)) });
+        try self.ast.renderError(found, &line.writer);
+        try line.writer.writeAll("; correct it\n");
+        return line.written();
     }
 
     /// The text of `node`, if it is a single token.
@@ -464,12 +482,12 @@ const terminal_writers = [_][2][]const u8{
 fn checkTerminal(report: *Report, source: *const Source) !void {
     if (std.mem.eql(u8, source.path, "tools/zzzbench/tty.zig")) return;
     const decls = source.ast.rootDecls();
-    const for_tests = try testDecls(report.arena, source);
+    const units: Units = try .init(report.arena, source);
     for (source.ast.tokens.items(.tag), 0..) |tag, index| {
         const token: Ast.TokenIndex = @intCast(index);
         if (tag != .identifier or !reachesTerminal(source, token)) continue;
         const owner = rootDeclAt(source, token) orelse continue;
-        if (for_tests.isSet(owner)) continue;
+        if (units.for_tests.isSet(units.of[token])) continue;
         const name = declName(source, decls[owner]);
         for (terminal_writers) |writer| {
             if (std.mem.eql(u8, writer[0], source.path) and std.mem.eql(u8, writer[1], name)) break;
@@ -495,7 +513,10 @@ fn reachesTerminal(source: *const Source, token: Ast.TokenIndex) bool {
             else => true,
         };
     }
-    if (std.mem.eql(u8, text, "log")) return source.follows(token, &.{ ".", "std" });
+    if (std.mem.eql(u8, text, "log") or std.mem.eql(u8, text, "Progress")) {
+        return source.follows(token, &.{ ".", "std" }) or source.follows(token, &.{ ".", ")", "\"std\"", "(", "@import" });
+    }
+    if (std.mem.eql(u8, text, "fatal")) return source.follows(token, &.{ ".", "process" });
     const writes = std.mem.eql(u8, text, "print") or std.mem.eql(u8, text, "lockStderr") or std.mem.startsWith(u8, text, "dump");
     return writes and source.follows(token, &.{ ".", "debug" });
 }
@@ -508,49 +529,84 @@ fn rootDeclAt(source: *const Source, token: Ast.TokenIndex) ?usize {
     return null;
 }
 
-/// Which of the file's own declarations are only for tests: the tests, what
-/// names `std.testing`, what names one of these, and what is private and
-/// named by nothing else.
-fn testDecls(arena: std.mem.Allocator, source: *const Source) !std.DynamicBitSetUnmanaged {
-    const decls = source.ast.rootDecls();
-    var by_name: std.StringHashMapUnmanaged(usize) = .empty;
-    for (decls, 0..) |decl, index| if (declNameToken(source, decl)) |token| try by_name.put(arena, source.ast.tokenSlice(token), index);
+/// A file in the parts that are for tests or not: its own declarations, and
+/// each function and test inside one.
+const Units = struct {
+    /// For each token, the innermost part it is in; `none` outside of any.
+    of: []const u32,
+    /// The tests, what names `std.testing`, what is in or names one of these,
+    /// and a declaration that is private and named by nothing else. A test
+    /// beside the functions of a container says nothing about them.
+    for_tests: std.DynamicBitSetUnmanaged,
 
-    var for_tests: std.DynamicBitSetUnmanaged = try .initEmpty(arena, decls.len);
-    var uses: std.ArrayList(struct { user: usize, used: usize }) = .empty;
-    for (decls, 0..) |decl, user| {
-        if (source.ast.nodeTag(decl) == .test_decl) for_tests.set(user);
-        for (source.ast.firstToken(decl)..source.ast.lastToken(decl)) |index| {
+    const none = std.math.maxInt(u32);
+
+    fn init(arena: std.mem.Allocator, source: *const Source) !Units {
+        const Unit = struct {
+            node: Ast.Node.Index,
+            first: Ast.TokenIndex,
+            last: Ast.TokenIndex,
+            is_root: bool,
+
+            fn startsBefore(_: void, a: @This(), b: @This()) bool {
+                return if (a.first == b.first) a.last > b.last else a.first < b.first;
+            }
+        };
+        const ast = &source.ast;
+        var units: std.ArrayList(Unit) = .empty;
+        for (0..ast.nodes.len) |index| {
+            const node: Ast.Node.Index = @enumFromInt(index);
+            const is_root = std.mem.indexOfScalar(Ast.Node.Index, ast.rootDecls(), node) != null;
+            if (!is_root and ast.nodeTag(node) != .fn_decl and ast.nodeTag(node) != .test_decl) continue;
+            try units.append(arena, .{ .node = node, .first = ast.firstToken(node), .last = ast.lastToken(node), .is_root = is_root });
+        }
+        std.mem.sort(Unit, units.items, {}, Unit.startsBefore);
+
+        // What is inside another comes after it, and takes its tokens over.
+        const of = try arena.alloc(u32, ast.tokens.len);
+        @memset(of, none);
+        const parents = try arena.alloc(u32, units.items.len);
+        var by_name: std.StringHashMapUnmanaged(u32) = .empty;
+        for (units.items, parents, 0..) |unit, *parent, index| {
+            parent.* = of[unit.first];
+            @memset(of[unit.first .. unit.last + 1], @intCast(index));
+            if (unit.is_root) if (declNameToken(source, unit.node)) |token| try by_name.put(arena, ast.tokenSlice(token), @intCast(index));
+        }
+
+        var for_tests: std.DynamicBitSetUnmanaged = try .initEmpty(arena, units.items.len);
+        var uses: std.ArrayList(struct { user: u32, used: u32 }) = .empty;
+        for (units.items, 0..) |unit, index| if (ast.nodeTag(unit.node) == .test_decl) for_tests.set(index);
+        for (of, 0..) |user, index| {
             const token: Ast.TokenIndex = @intCast(index);
-            if (source.ast.tokenTag(token) != .identifier) continue;
-            const name = source.ast.tokenSlice(token);
+            if (user == none or ast.tokenTag(token) != .identifier) continue;
+            const name = ast.tokenSlice(token);
             if (std.mem.eql(u8, name, "testing")) for_tests.set(user);
-            if (token > 0 and source.ast.tokenTag(token - 1) == .period) continue;
+            if (token > 0 and ast.tokenTag(token - 1) == .period) continue;
             const used = by_name.get(name) orelse continue;
-            if (used != user) try uses.append(arena, .{ .user = user, .used = used });
+            // Not its own name.
+            if (token < units.items[used].first or token > units.items[used].last) try uses.append(arena, .{ .user = user, .used = used });
         }
-    }
-    var changed = true;
-    while (changed) {
-        changed = false;
-        for (decls, 0..) |decl, index| {
-            if (for_tests.isSet(index)) continue;
-            var users: usize = 0;
-            var other_users: usize = 0;
-            const names_one = for (uses.items) |use| {
-                if (use.user == index and for_tests.isSet(use.used)) break true;
-                if (use.used != index) continue;
-                users += 1;
-                if (!for_tests.isSet(use.user)) other_users += 1;
-            } else false;
-            const private = source.ast.tokenTag(source.ast.firstToken(decl)) != .keyword_pub;
-            if (!names_one and !(private and users > 0 and other_users == 0)) continue;
-            for_tests.set(index);
-            changed = true;
+
+        const Users = struct { all: usize = 0, others: usize = 0 };
+        const users = try arena.alloc(Users, units.items.len);
+        var marked: usize = 0;
+        while (marked != for_tests.count()) {
+            marked = for_tests.count();
+            @memset(users, .{});
+            for (uses.items) |use| {
+                if (for_tests.isSet(use.used)) for_tests.set(use.user);
+                users[use.used].all += 1;
+                if (!for_tests.isSet(use.user)) users[use.used].others += 1;
+            }
+            for (units.items, parents, users, 0..) |unit, parent, used_by, index| {
+                const private = unit.is_root and ast.tokenTag(unit.first) != .keyword_pub;
+                if (private and used_by.all > 0 and used_by.others == 0) for_tests.set(index);
+                if (parent != none and for_tests.isSet(parent)) for_tests.set(index);
+            }
         }
+        return .{ .of = of, .for_tests = for_tests };
     }
-    return for_tests;
-}
+};
 
 /// The name `decl` declares; empty for a test, a field or a comptime block.
 fn declName(source: *const Source, decl: Ast.Node.Index) []const u8 {
@@ -630,13 +686,21 @@ fn isPascalCase(name: []const u8) bool {
 
 /// A function or value is read through the name of its file, which says where
 /// it comes from. Modules that are not files of this repository are left
-/// alone: std, tuiz, and the build options, which are values.
+/// alone: std, tuiz, and the build options, which are values. So is what a
+/// function keeps for its own use, once the file has a name.
 fn checkImports(report: *Report, sources: []const Source, source: *const Source) !void {
     const ast = &source.ast;
+    var members: std.DynamicBitSetUnmanaged = try .initEmpty(report.arena, ast.nodes.len);
+    for (ast.rootDecls()) |decl| members.set(@intFromEnum(decl));
+    for (0..ast.nodes.len) |index| {
+        var buf: [2]Ast.Node.Index = undefined;
+        const container = ast.fullContainerDecl(&buf, @enumFromInt(index)) orelse continue;
+        for (container.ast.members) |member| members.set(@intFromEnum(member));
+    }
     for (0..ast.nodes.len) |index| {
         const node: Ast.Node.Index = @enumFromInt(index);
         const variable = ast.fullVarDecl(node) orelse continue;
-        const value = variable.ast.init_node.unwrap() orelse continue;
+        const value = bareValue(source, variable.ast.init_node.unwrap() orelse continue);
         if (ast.nodeTag(value) != .field_access) continue;
         const member = ast.tokenSlice(ast.nodeData(value).node_and_token[1]);
         if (isPascalCase(member)) continue;
@@ -646,7 +710,7 @@ fn checkImports(report: *Report, sources: []const Source, source: *const Source)
         const module = importedModule(source, origin) orelse module: {
             // `pub` offers another file's declaration as this one's own.
             if (variable.visib_token != null) continue;
-            if (std.mem.indexOfScalar(Ast.Node.Index, ast.rootDecls(), node) == null) continue;
+            if (!members.isSet(index)) continue;
             const file = rootDeclNamed(source, source.word(origin)) orelse continue;
             const imported = (ast.fullVarDecl(file) orelse continue).ast.init_node.unwrap() orelse continue;
             break :module importedModule(source, imported) orelse continue;
@@ -655,6 +719,16 @@ fn checkImports(report: *Report, sources: []const Source, source: *const Source)
         if (depth == 1 and isNamespace(target, member)) continue;
         try report.addAt(source, variable.ast.mut_token + 1, "{s} is pulled out of {s}; import the file and name {s} through it", .{ member, target.path, member });
     }
+}
+
+/// `node` without the parentheses around it, or an `&`.
+fn bareValue(source: *const Source, node: Ast.Node.Index) Ast.Node.Index {
+    var value = node;
+    while (true) value = switch (source.ast.nodeTag(value)) {
+        .grouped_expression => source.ast.nodeData(value).node_and_token[0],
+        .address_of => source.ast.nodeData(value).node,
+        else => return value,
+    };
 }
 
 /// The name in quotes, when `node` is an `@import`.
@@ -707,15 +781,41 @@ fn checkLayouts(report: *Report, source: *const Source) !void {
     }
 }
 
-/// `Name`, where `token` begins `@sizeOf(Name) ==` and what it is compared
-/// with is no size of the compiler's own.
+/// `Name`, where `token` is the `@sizeOf` of `assert(@sizeOf(Name) == N)` and
+/// `N` is a number, or the name of one in this file. Anything else could be
+/// the compiler's own size again, which every layout has.
 fn pinnedAt(arena: std.mem.Allocator, source: *const Source, token: Ast.TokenIndex) !?[]const u8 {
-    if (!std.mem.eql(u8, source.ast.tokenSlice(token), "@sizeOf")) return null;
-    var name: std.ArrayList(u8) = .empty;
+    if (!std.mem.eql(u8, source.ast.tokenSlice(token), "@sizeOf") or !source.follows(token, &.{ "(", "assert" })) return null;
     var next = token + 2;
-    while (source.ast.tokenTag(next) != .r_paren) : (next += 1) try name.appendSlice(arena, source.ast.tokenSlice(next));
-    if (source.ast.tokenTag(next + 1) != .equal_equal or source.ast.tokenTag(next + 2) == .builtin) return null;
-    return name.items;
+    const name = try textUntil(arena, source, &next, .r_paren);
+    if (source.ast.tokenTag(next + 1) != .equal_equal) return null;
+    next += 2;
+    if (source.ast.tokenTag(next) == .number_literal) return if (source.ast.tokenTag(next + 1) == .r_paren) name else null;
+    const size = try textUntil(arena, source, &next, .r_paren);
+    return if (isNumber(source, source.ast.rootDecls(), size)) name else null;
+}
+
+/// The tokens from `next` on, joined, up to the first with the tag `end`, where
+/// `next` is left.
+fn textUntil(arena: std.mem.Allocator, source: *const Source, next: *Ast.TokenIndex, end: std.zig.Token.Tag) ![]const u8 {
+    var text: std.ArrayList(u8) = .empty;
+    while (source.ast.tokenTag(next.*) != end) : (next.* += 1) try text.appendSlice(arena, source.ast.tokenSlice(next.*));
+    return text.items;
+}
+
+/// Whether `path`, as in `Frame.header_bytes`, is declared among `members` as a
+/// number.
+fn isNumber(source: *const Source, members: []const Ast.Node.Index, path: []const u8) bool {
+    const dot = std.mem.indexOfScalar(u8, path, '.') orelse path.len;
+    for (members) |member| {
+        if (!std.mem.eql(u8, declName(source, member), path[0..dot])) continue;
+        const value = (source.ast.fullVarDecl(member) orelse return false).ast.init_node.unwrap() orelse return false;
+        if (dot == path.len) return source.ast.nodeTag(value) == .number_literal;
+        var buf: [2]Ast.Node.Index = undefined;
+        const container = source.ast.fullContainerDecl(&buf, value) orelse return false;
+        return isNumber(source, container.ast.members, path[dot + 1 ..]);
+    }
+    return false;
 }
 
 /// `Outer.Inner`, as the file itself would write it; null for a container that
@@ -735,6 +835,15 @@ fn containerNameAmong(arena: std.mem.Allocator, source: *const Source, members: 
     }
     return null;
 }
+
+/// Declarations nothing has to name: std and the compiler look for them, in the
+/// root of a program or in a type they are given, and only when they are `pub`.
+/// Without it a type is printed or parsed the usual way, and nobody is told.
+const looked_up_names = [_][]const u8{
+    "main",   "build",         "panic",     "std_options",
+    "format", "jsonStringify", "jsonParse", "jsonParseFromValue",
+    "hash",   "eql",           "lessThan",  "swap",
+};
 
 /// A function or value is `pub` for another file that uses it. Judged by name:
 /// one whose name some other file uses for something else is not noticed.
@@ -757,10 +866,10 @@ fn checkVisibility(report: *Report, sources: []const Source) !void {
             const token = declNameToken(source, node) orelse continue;
             if (source.ast.tokenTag(source.ast.firstToken(node)) != .keyword_pub) continue;
             const name = source.ast.tokenSlice(token);
-            // The compiler and std look for these by name.
-            if (std.mem.eql(u8, name, "main") or std.mem.eql(u8, name, "build")) continue;
             if (isPascalCase(name) or users.get(name).? == null) continue;
-            try report.addAt(source, token, "no other file uses {s}; drop its `pub`", .{name});
+            for (looked_up_names) |looked_up| {
+                if (std.mem.eql(u8, looked_up, name)) break;
+            } else try report.addAt(source, token, "no other file uses {s}; drop its `pub`", .{name});
         }
     }
 }
@@ -781,7 +890,7 @@ test "every repository path the documents name exists, and the source map is who
     try report.expectEmpty();
 }
 
-/// Everything committed but the hidden files at the root, whatever it is.
+/// Everything there but what is generated, whatever it is.
 fn repositoryFiles(arena: std.mem.Allocator) ![]const []const u8 {
     var files: std.ArrayList([]const u8) = .empty;
     try files.appendSlice(arena, try listFiles(arena, &(scanned_dirs ++ .{"assets"}), &.{""}));
@@ -789,7 +898,7 @@ fn repositoryFiles(arena: std.mem.Allocator) ![]const []const u8 {
     defer root.close(io);
     var entries = root.iterate();
     while (try entries.next(io)) |entry| {
-        if (entry.kind != .directory and entry.name[0] != '.') try files.append(arena, try arena.dupe(u8, entry.name));
+        if (entry.kind != .directory and !isSkipped(entry.name)) try files.append(arena, try arena.dupe(u8, entry.name));
     }
     return files.items;
 }
@@ -830,8 +939,8 @@ fn checkPaths(report: *Report, files: []const []const u8, document: []const u8, 
     while (mentions.next()) |mention| {
         const line = lineOf(text, mention.at);
         if (mention.is_link) {
-            const target = mention.text[0 .. std.mem.indexOfScalar(u8, mention.text, '#') orelse mention.text.len];
-            if (target.len == 0 or std.mem.indexOf(u8, target, "://") != null) continue;
+            const target = linkedPath(mention.text);
+            if (target.len == 0) continue;
             if (exists(files, try std.fs.path.resolvePosix(report.arena, &.{ dir, target }))) continue;
             try report.add(document, line, "the link to {s} leads nowhere; correct it", .{target});
         } else {
@@ -841,6 +950,20 @@ fn checkPaths(report: *Report, files: []const []const u8, document: []const u8, 
             try report.add(document, line, "there is no {s}; correct the path", .{mention.text});
         }
     }
+}
+
+/// The path in what a link has between its parentheses, without a title, the
+/// `<` and `>` it may stand in, or a heading; empty when it leads elsewhere.
+fn linkedPath(link: []const u8) []const u8 {
+    const text = std.mem.trim(u8, link, " ");
+    const target = if (std.mem.startsWith(u8, text, "<"))
+        text[1 .. std.mem.indexOfScalar(u8, text, '>') orelse text.len]
+    else
+        text[0 .. std.mem.indexOfScalar(u8, text, ' ') orelse text.len];
+    // Before a colon in its first part is a scheme, such as `https` or `mailto`.
+    const part = target[0 .. std.mem.indexOfAny(u8, target, "/#") orelse target.len];
+    if (std.mem.indexOfScalar(u8, part, ':') != null) return "";
+    return target[0 .. std.mem.indexOfScalar(u8, target, '#') orelse target.len];
 }
 
 /// Whether a code span means a place in this repository: it starts at one of
@@ -974,6 +1097,50 @@ test "tidy finds what reaches the terminal by itself, and leaves tests alone" {
         \\    warn("", .{});
         \\}
     }});
+    try expectFindings(
+        \\tidy: tools/zzzbench/a.zig:2: say reaches stdout or stderr by itself; go through tools/zzzbench/tty.zig
+        \\tidy: tools/zzzbench/a.zig:3: say reaches stdout or stderr by itself; go through tools/zzzbench/tty.zig
+        \\tidy: tools/zzzbench/a.zig:4: say reaches stdout or stderr by itself; go through tools/zzzbench/tty.zig
+        \\
+    , checkTerminal, &.{.{
+        "tools/zzzbench/a.zig",
+        \\pub fn say(io: std.Io) noreturn {
+        \\    @import("std").log.err("a", .{});
+        \\    _ = std.Progress.start(io, .{});
+        \\    std.process.fatal("b", .{});
+        \\}
+    }});
+}
+
+test "tidy tells the tests of a container from its functions" {
+    try expectFindings(
+        \\tidy: tools/zzzbench/a.zig:4: Box reaches stdout or stderr by itself; go through tools/zzzbench/tty.zig
+        \\
+    , checkTerminal, &.{.{
+        "tools/zzzbench/a.zig",
+        \\pub const Box = struct {
+        \\    limit: u8,
+        \\    fn say() void {
+        \\        std.debug.print("a", .{});
+        \\    }
+        \\    fn expectLimit(self: Box) !void {
+        \\        errdefer std.debug.print("b", .{});
+        \\        try std.testing.expectEqual(1, self.limit);
+        \\    }
+        \\    test "nested" {
+        \\        std.debug.print("c", .{});
+        \\    }
+        \\};
+        \\const io = std.testing.io;
+        \\const Fixture = struct {
+        \\    fn show() void {
+        \\        std.debug.print("d", .{});
+        \\    }
+        \\};
+        \\test "one" {
+        \\    Fixture.show();
+        \\}
+    }});
 }
 
 test "tidy tells functions, types and namespaces apart by name" {
@@ -1046,6 +1213,9 @@ test "tidy lets an import bring in a namespace or a type, and nothing else" {
         \\tidy: tools/zzzbench/ui/a.zig:2: marker is pulled out of tools/zzzbench/store.zig; import the file and name marker through it
         \\tidy: tools/zzzbench/ui/a.zig:3: open is pulled out of tools/zzzbench/store.zig; import the file and name open through it
         \\tidy: tools/zzzbench/ui/a.zig:4: now is pulled out of shared/clock.zig; import the file and name now through it
+        \\tidy: tools/zzzbench/ui/a.zig:6: marker is pulled out of tools/zzzbench/store.zig; import the file and name marker through it
+        \\tidy: tools/zzzbench/ui/a.zig:8: marker is pulled out of tools/zzzbench/store.zig; import the file and name marker through it
+        \\tidy: tools/zzzbench/ui/a.zig:9: marker is pulled out of tools/zzzbench/store.zig; import the file and name marker through it
         \\
     , checkImports, &.{
         store, .{ "shared/clock.zig", "pub fn now() void {}" },
@@ -1055,6 +1225,11 @@ test "tidy lets an import bring in a namespace or a type, and nothing else" {
             \\const marker = store.marker;
             \\const open = @import("../store.zig").open;
             \\const now = @import("clock").now;
+            \\const Nested = struct {
+            \\    const nested = store.marker;
+            \\};
+            \\const pointer = &store.marker;
+            \\const grouped = (store.marker);
         },
     });
 }
@@ -1066,10 +1241,15 @@ test "tidy wants the size of every extern struct pinned to a number of its own" 
         \\    bins: [2]Bin,
         \\    pub const Bin = extern struct { ticks: u64 };
         \\};
+        \\const Header = extern struct {
+        \\    ticks: u64,
+        \\    const bytes: usize = 8;
+        \\};
         \\const Text = struct { bytes: []const u8 };
         \\comptime {
         \\    std.debug.assert(@sizeOf(Frame) == 16);
         \\    std.debug.assert(@sizeOf(Frame.Bin) == 8);
+        \\    std.debug.assert(@sizeOf(Header) == Header.bytes);
         \\}
     }});
     try expectFindings(
@@ -1077,6 +1257,8 @@ test "tidy wants the size of every extern struct pinned to a number of its own" 
         \\tidy: a.zig:1: pin the size of Frame: comptime { std.debug.assert(@sizeOf(Frame) == N); }
         \\tidy: a.zig:5: pin the size of Late: comptime { std.debug.assert(@sizeOf(Late) == N); }
         \\tidy: a.zig:7: give this extern struct a name in the file, and pin its size
+        \\tidy: a.zig:9: pin the size of Named: comptime { std.debug.assert(@sizeOf(Named) == N); }
+        \\tidy: a.zig:11: pin the size of Mentioned: comptime { std.debug.assert(@sizeOf(Mentioned) == N); }
         \\
     , checkLayouts, &.{.{
         "a.zig",
@@ -1088,9 +1270,14 @@ test "tidy wants the size of every extern struct pinned to a number of its own" 
         \\fn Pair(comptime T: type) type {
         \\    return extern struct { left: T };
         \\}
+        \\const Named = extern struct { ticks: u64 };
+        \\const own_size = @sizeOf(Named);
+        \\const Mentioned = extern struct { ticks: u64 };
         \\comptime {
         \\    std.debug.assert(64 >= @sizeOf(Frame));
         \\    std.debug.assert(@sizeOf(Frame.Bin) == @sizeOf(u64));
+        \\    std.debug.assert(@sizeOf(Named) == own_size);
+        \\    _ = @sizeOf(Mentioned) == 999;
         \\}
         \\test "too late" {
         \\    try std.testing.expect(@sizeOf(Late) == 8);
@@ -1112,6 +1299,11 @@ test "tidy finds a pub that no other file uses" {
             \\};
             \\pub const limit = 4;
             \\pub fn main() void {}
+            \\pub const std_options: std.Options = .{};
+            \\const Rate = struct {
+            \\    pub fn jsonStringify() void {}
+            \\    pub fn hash() void {}
+            \\};
             \\fn private() void {}
         },
         .{
@@ -1124,15 +1316,24 @@ test "tidy finds a pub that no other file uses" {
     });
 }
 
+test "tidy says where a source does not parse" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const broken: Source = .{ .path = "a.zig", .ast = try Ast.parse(arena, "const a = 1;\nconst b = ;\n", .zig) };
+    try std.testing.expectEqualStrings("tidy: a.zig:2: expected expression, found ';'; correct it\n", try broken.firstError(arena));
+}
+
 test "tidy checks the paths a document names, and no others" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    const files = [_][]const u8{ "docs/a.md", "docs/b.md", "tools/app/main.zig", "tools/app/ssh_login.zig", "build.zig" };
+    const files = [_][]const u8{ "docs/a.md", "docs/b.md", "tools/app/main.zig", "tools/app/ssh_login.zig", "build.zig", ".zigversion" };
     var report: Report = .{ .arena = arena };
     try checkPaths(&report, &files, "docs/a.md",
         \\`tools/`, `tools/app/main.zig`, `app/main.zig`, `main.zig`, `tools/app/ssh_*.zig`, `docs/`,
         \\[b](b.md#title), [here](#title), [build](../build.zig), [out](https://example.com/tools/none.zig),
+        \\[title](b.md "The other"), [angle](<b.md#a title>), [hidden](../.zigversion), [mail](mailto:none@example.com),
         \\`~/tools/none.zig`, `bin/app`, `zig build`, `plan.json`, `.zig`, ``a ` b``
         \\
         \\```sh
@@ -1145,6 +1346,7 @@ test "tidy checks the paths a document names, and no others" {
         \\
         \\`tools/app/none.zig`, `docs/none`,
         \\`none.zig`, `tools/app/tcp_*.zig`, [none](none.md), [root](build.zig#title)
+        \\[none](none.md "The other"), [none](<none.md>)
     );
     try std.testing.expectEqualStrings(
         \\tidy: docs/a.md:3: there is no tools/app/none.zig; correct the path
@@ -1153,6 +1355,8 @@ test "tidy checks the paths a document names, and no others" {
         \\tidy: docs/a.md:4: there is no tools/app/tcp_*.zig; correct the path
         \\tidy: docs/a.md:4: the link to none.md leads nowhere; correct it
         \\tidy: docs/a.md:4: the link to build.zig leads nowhere; correct it
+        \\tidy: docs/a.md:5: the link to none.md leads nowhere; correct it
+        \\tidy: docs/a.md:5: the link to none.md leads nowhere; correct it
         \\
     , report.text.items);
 }

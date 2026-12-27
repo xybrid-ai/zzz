@@ -78,7 +78,8 @@ sockets. They never need engine or probe binaries, models, devices, or
 credentials — keep it that way.
 
 The same command runs the repository checks in `tools/tidy.zig`. Each failure
-names the file, the line, and what to do. Fix the cause, not the check. They cover:
+names the file, the line where there is one, and what to do. Fix the cause, not
+the check. They cover:
 
 - **Reach** — every Zig file is imported from a build root, and every file with
   tests is listed by a test root
@@ -182,7 +183,8 @@ for the rest. The places that still differ are listed under
 - Import a file as a namespace, or one of its types: `const store =
   @import("store.zig")`, then `store.open()`. Do not pull a function or value out of
   it (*checked*).
-- Make a function or value `pub` only when another file uses it (*checked*, by name).
+- Make a function or value `pub` only when another file uses it (*checked*, by name)
+  or std looks for it, as `std.json` does for `jsonStringify`.
 - Say which thread uses a variable declared outside any function.
 
 **Comments**
