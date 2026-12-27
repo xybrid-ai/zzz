@@ -402,6 +402,7 @@ lost, cut without saying so, or shown as it came:
 | A phone or SSH host that could not be set up | The name of an error, as in `device setup failed: AdbTimeout` | Says what to do about it, unless the message above it has |
 | `compare` with an engine it cannot use | The name of an error, as in `zzzbench compare: FileNotFound` | Names the engine, and `--engine-bin` |
 | `compare` with a run an engine does not support | Gave the reason twice | Gives it once |
+| `--logos` when its output cannot be written, as on a full disk | `SocketError` | The reason, as in `NoSpaceLeft` |
 | DEL and the characters U+0080 to U+009F in `compare --json`, `result.json`, and `plan.json` | Written as they came | Written as `\u` escapes, which a JSON reader turns back into the same characters |
 | What the device picker says of a host with a very long name | Nothing | Shortens the name |
 | The live comparison, and the progress of a model upload | Long names and narrow terminals wrapped their rows | Names are cut to the row; on a narrow terminal the comparison closes up its columns and leaves out words, never part of a number |
