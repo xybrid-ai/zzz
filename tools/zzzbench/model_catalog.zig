@@ -52,8 +52,9 @@ pub const ScanOptions = struct {
 };
 
 /// Every model under the workspace, the Hugging Face cache and the configured
-/// directories, by name. `arena` owns the list and its strings; the work of
-/// finding them comes from `gpa` and is freed.
+/// directories, by name. A file that cannot be read or is no GGUF is left out;
+/// running out of memory or descriptors is an error. `arena` owns the list and
+/// its strings; the work of finding them comes from `gpa` and is freed.
 pub fn scan(
     gpa: std.mem.Allocator,
     arena: std.mem.Allocator,
@@ -126,14 +127,23 @@ fn scanRoot(
         // live. Symlinks open fine on every consumer of this path.
         var canonical_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
         const canonical_len = std.Io.Dir.cwd().realPathFile(io, joined, &canonical_buf) catch |err| switch (err) {
-            error.Canceled => return error.Canceled,
+            error.Canceled,
+            error.SystemResources,
+            error.ProcessFdQuotaExceeded,
+            error.SystemFdQuotaExceeded,
+            => |e| return e,
             else => continue,
         };
         const canonical = canonical_buf[0..canonical_len];
         if (seen.contains(canonical)) continue;
         // Unreadable, or not a GGUF: not a model to offer.
         const model = inspect(arena, joined, source) catch |err| switch (err) {
-            error.OutOfMemory, error.Canceled => |e| return e,
+            error.OutOfMemory,
+            error.Canceled,
+            error.SystemResources,
+            error.ProcessFdQuotaExceeded,
+            error.SystemFdQuotaExceeded,
+            => |e| return e,
             else => continue,
         };
         try models.ensureUnusedCapacity(gpa, 1);
@@ -768,6 +778,27 @@ test "a scan that runs out of memory fails rather than list fewer models" {
     const root = try tmp.dir.realPathFileAlloc(io, ".", std.testing.allocator);
     defer std.testing.allocator.free(root);
     try failing_allocator.checkEach(scanFixtures, .{root});
+}
+
+test "a scan this machine has no room to finish fails rather than list fewer models" {
+    const failing_io = @import("failing_io.zig");
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "fixtures/models");
+    try tmp.dir.writeFile(io, .{ .sub_path = "fixtures/models/Demo-1B-Q4_0.gguf", .data = empty_gguf });
+    const root = try tmp.dir.realPathFileAlloc(io, ".", std.testing.allocator);
+    defer std.testing.allocator.free(root);
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const options: ScanOptions = .{ .workspace_path = root };
+
+    inline for (.{ error.SystemResources, error.ProcessFdQuotaExceeded, error.SystemFdQuotaExceeded }) |failure| {
+        try std.testing.expectError(failure, scan(std.testing.allocator, arena, failing_io.realPath(failure), options));
+    }
+    // A file that is only unreadable is left out, as one that is no model.
+    try std.testing.expectEqual(0, (try scan(std.testing.allocator, arena, failing_io.realPath(error.AccessDenied), options)).len);
 }
 
 fn selectByPath(gpa: std.mem.Allocator, dir: std.Io.Dir, models: []const Model) !void {
