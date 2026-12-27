@@ -1,26 +1,13 @@
-//! The hero block: a display-sized tok/s figure on the left, a
-//! full-height area chart behind it on the right.
+//! The hero block: a display-sized tok/s figure on the left, and charts of
+//! the decode rate and the prime core's load on the right.
 //!
-//! Four states share the geometry. While a run is live the number is
-//! gold and a token progress bar sits on the chart's baseline; once it
-//! finishes the number dims to teal and holds the run average, and the
-//! bar becomes a call to action; before any run, and after one that
-//! ended without a result, there is no figure to show but the layout
-//! is already in place.
+//! The charts are two stacked lanes, each with its own axis and a caption
+//! naming its unit, because a rate and a percentage cannot share a scale. Both
+//! are sampled on the same telemetry tick, so column N of each is the same
+//! instant.
 //!
-//! To their right are two stacked lanes: decode rate above,
-//! prime-core load below, each with its own baseline, its own
-//! normaliser, and a caption naming both. They are two lanes rather
-//! than one because a rate and a percentage share no unit — on a
-//! single axis their relative heights would mean nothing. Both are
-//! sampled on the same telemetry tick, so column N is the same
-//! instant in each and the pair can be read against one another
-//! vertically.
-//!
-//! Nothing here depends on run state: `measure` takes no `running`
-//! flag, and the caption row, digit scale and band height are all
-//! sized for the taller of the two states, so a run starting or
-//! ending moves nothing on screen.
+//! The geometry does not depend on whether a run is live, so a run that starts
+//! or ends moves nothing on screen: `measure` is not told.
 
 const std = @import("std");
 const proto = @import("proto");
@@ -34,28 +21,22 @@ const theme = @import("theme.zig");
 const UiState = @import("state.zig").UiState;
 const tty = @import("../tty.zig");
 
-/// Left column bounds. A third of the width matches the mock's
-/// 361/1280 split, so the number scales with the terminal instead of
-/// leaving a void between a small figure and a far-right chart.
+/// Bounds of the left column, which takes a third of the width between them.
 const left_w_min: usize = 36;
 const left_w_max: usize = 72;
 
-/// Thresholds for doubling the digit font (each font pixel becomes
-/// 4×2 cells). Below these the big number would collide with the
-/// chart column.
+/// Least room for digits of double size, whose font pixels are 4×2 cells.
 const big_font_left_w: usize = 64;
 const big_font_chart_rows: usize = 12;
 const big_font_term_rows: usize = 30;
 
-/// Narrowest chart still worth drawing. Below this the left column
-/// takes the width instead — a six-cell chart reads as noise.
+/// Narrowest chart still worth drawing. The left column takes the width of a
+/// narrower one.
 const chart_w_min: usize = 24;
 
-/// The left column is sized against the widest figure `formatRate`
-/// can produce (four digits and a point) rather than the number
-/// currently on screen. Sizing against the live value would make the
-/// column — and therefore the chart — change width as the rate moved
-/// through 9.99 → 12.34 → 123.4 mid-run.
+/// The widest figure `formatRate` produces. The left column is sized for it
+/// and not for the figure on screen, so the chart keeps its width as the rate
+/// changes.
 const number_template = "00.00";
 
 /// Cells the unit stack needs to the right of the digits: two of
@@ -71,8 +52,8 @@ fn leftContentWidth(scale: usize) usize {
 /// Everything the hero draws from.
 pub const View = struct {
     frame: *const proto.TelemetryFrame,
-    /// Top lane: decode rate, one sample per telemetry tick, 0 when no
-    /// run is producing one.
+    /// Top lane: decode rate in tok/s, one sample per telemetry tick, 0 when
+    /// no run is producing one.
     tok_lane: *const Series,
     /// Bottom lane: prime-core utilisation, same clock.
     prime_lane: *const Series,
@@ -91,7 +72,7 @@ pub const View = struct {
 
 /// Where one lane sits inside the band. A lane is a caption row, a
 /// body, and a baseline axis.
-pub const Lane = struct {
+const Lane = struct {
     caption_row: usize,
     body_top: usize,
     body_rows: usize,
@@ -100,24 +81,18 @@ pub const Lane = struct {
 
 /// Rows a lane spends on chrome: its caption and its axis.
 const lane_chrome_rows: usize = 2;
-/// Shortest body worth drawing. Two rows of eighth-blocks read as a
-/// smudge; below this the band carries one lane instead of two.
+/// Shortest body worth drawing. Below this the band has one lane, not two.
 const lane_body_min: usize = 3;
 
-/// Where the credit plate sits relative to the number and the chart.
-///
-/// `above` is the odd one: it costs no width and usually no height
-/// either. The left column bottom-aligns against the last lane's
-/// baseline, so on any terminal tall enough for a real chart there is
-/// already slack above the number — `left_top` rows of it. The plate
-/// drops into that gap instead of pushing the whole block down.
+/// Where the credit plate sits relative to the number and the chart. `above`
+/// takes no width, and usually no height: it goes into the `left_top` rows
+/// that a tall chart leaves empty over the number.
 pub const PlateSide = enum { off, left, right, above };
 
 /// Cells between the plate and whatever it sits against.
 const plate_gap: usize = 2;
 
-/// Row-by-row geometry, resolved once per frame so the render loop
-/// stays a straight walk down the block.
+/// The block's geometry for one frame.
 pub const Metrics = struct {
     /// Cells a row may take past the gutter.
     content_w: usize,
@@ -136,16 +111,12 @@ pub const Metrics = struct {
     lanes: [2]Lane,
     rows: usize,
 
-    /// Absolute column the number's block starts in. A left-hand plate
-    /// pushes everything else across; a right-hand one changes nothing
-    /// before it.
+    /// Column of the terminal the number's block starts in.
     fn leftX(self: Metrics) usize {
         return theme.margin + if (self.plate_side == .left) self.plate_w + plate_gap else 0;
     }
 
-    /// First row of an `above` plate: bottom-aligned against the top of
-    /// the digits, so the mark sits on the number rather than floating
-    /// somewhere in the slack.
+    /// First row of an `above` plate, which stands on the number.
     fn plateTop(self: Metrics, plate_rows: usize) usize {
         return self.left_top -| plate_rows;
     }
@@ -156,11 +127,9 @@ pub const Metrics = struct {
 
     fn plateX(self: Metrics) usize {
         return switch (self.plate_side) {
-            // Same column as the number it is crediting.
             .above => self.leftX(),
             .left => theme.margin,
-            // Against the chart's right edge, or the number's when the
-            // terminal was too narrow for a chart at all.
+            // Beside the number when there is no chart.
             .right => if (self.chart_w > 0)
                 self.chartX() + self.chart_w + plate_gap
             else
@@ -183,77 +152,55 @@ pub const Metrics = struct {
 
 pub const Budget = struct {
     content_w: usize,
-    /// Rows the dashboard has set aside for the chart band, baseline
-    /// included. The band is exactly `chart_rows + 1` tall whenever a
-    /// chart is drawn at all.
+    /// The dashboard has set `chart_rows + 1` rows aside for the band, which is
+    /// that tall whenever it has a chart and no plate stretches it.
     chart_rows: usize,
     term_rows: usize,
     show_compare: bool,
-    /// Cells the credit plate wants, and which side it wants them on.
-    /// Taken off the top of the width before anything else is sized,
-    /// so the plate never overlaps the chart.
+    /// Cells the credit plate wants on `plate_side`.
     plate_w: usize = 0,
     /// Rows the plate needs. The band stretches to hold it rather than
     /// clipping its credit lines.
     plate_rows: usize = 0,
-    /// Rows of *art* in the plate, credit lines excluded. Checked
-    /// against the headline digits — see `maxPlateArtRows`.
+    /// Rows of the plate that are art, which `maxPlateArtRows` limits.
     plate_art_rows: usize = 0,
-    /// Cells of art. The art is the part that cannot be cut, so it is
-    /// what an `above` plate's width floor is measured against.
+    /// Cells of the plate that are art, which cannot be cut.
     plate_art_w: usize = 0,
     plate_side: PlateSide = .off,
-    /// Tallest the whole band may become. Only an `above` plate can
-    /// grow it — it stacks on the left column rather than beside it —
-    /// so this is the ceiling that decides whether it is seated.
-    /// Defaults to unbounded for callers that draw no plate.
+    /// Tallest the band may become to seat an `above` plate.
     band_max: usize = std.math.maxInt(usize),
 };
 
-/// Tallest logo allowed beside a number of `scale` digits, as a
-/// percentage of the digits' own height.
-///
-/// The number is the thing the frame is about; a mark taller than it
-/// stops being a credit and becomes the subject. 110% leaves the logo
-/// free to be the larger of the two without taking the eye first.
+/// Tallest art allowed, as a percentage of the digits' height: a mark much
+/// taller than the number would look like the subject of the frame.
 const plate_art_pct: usize = 110;
 
+/// Rows of art allowed beside digits of `num_scale`.
 pub fn maxPlateArtRows(num_scale: usize) usize {
     return tui.bigtext.rows * num_scale * plate_art_pct / 100;
 }
 
-/// The left column carries a caption in every state — `DECODE` while
-/// a run is live, `RUN AVERAGE · …` after one, `NO RESULT` after one
-/// that died, `NO RUN YET` before any. Reserving it unconditionally
-/// is deliberate: a caption that came and went would resize the
-/// column, and with it the chart, every time a run started or ended.
+/// The left column has a caption in every state of a run, so that it never
+/// changes height.
 const left_caption_rows: usize = 1;
 
-/// Rows the left column needs besides the digits: the caption, a
-/// blank, the tokens/seconds line, the action line, and the compare
-/// line.
+/// Rows of the left column: the caption, the digits, a blank, the
+/// tokens and seconds, the action, and the compare line if there is one.
 fn leftRows(show_compare: bool, scale: usize) usize {
     const compare_rows: usize = if (show_compare) 1 else 0;
     return left_caption_rows + 3 + compare_rows + tui.bigtext.rows * scale;
 }
 
-/// Smallest height the left column can occupy, at the single-cell
-/// digit scale. The dashboard spends this before assigning chart
-/// rows, so it can reject a viewport that cannot hold the essential
-/// hero content even with the chart at its minimum.
-///
-/// `measure` guarantees the column never exceeds the height the
-/// dashboard then hands back: double-size digits are only chosen when
-/// they fit inside the band that was budgeted.
+/// Smallest height the left column can occupy, with digits of single size. In
+/// a budget of at least this many rows and with no plate, `measure` stays
+/// within it.
 pub fn minimumRows(show_compare: bool) usize {
     return leftRows(show_compare, 1);
 }
 
-/// The digit scale this viewport picks with no plate in the way.
-///
-/// The plate's own size depends on it — the taller the digits, the
-/// taller a logo may be — so the caller needs the answer before it can
-/// choose which cut of a mark to hand back in `Budget`.
+/// The digit scale this viewport picks with no plate in the way. It limits
+/// how tall a logo may be, so the caller needs it to choose the cut of a mark
+/// that goes into `Budget`.
 pub fn digitScale(b: Budget) usize {
     var without = b;
     without.plate_side = .off;
@@ -274,27 +221,15 @@ pub fn measure(b: Budget) Metrics {
 
     const with = measureWith(b);
 
-    // The plate is a guest. It is dropped unless it can be seated
-    // without changing anything about the number, on two counts:
-    //
-    //   • it must not be taller than the digits allow, and the ceiling
-    //     is set by the scale the number would have picked on its own —
-    //     not the one it was left with after the plate took its width,
-    //     which would let a big logo shrink the digits and then justify
-    //     itself against the smaller ones;
-    //   • it must not cost the number its size at all. The plate takes
-    //     width off the top, and the digit scale is chosen from what
-    //     remains, so a wide plate can quietly halve the headline. The
-    //     headline is the point of the frame; the credit is not.
+    // A plate is dropped when it is too tall for the digits the number would
+    // have on its own, or when its width would cost the number their size.
     const fits_height = b.plate_art_rows <= maxPlateArtRows(bare.num_scale);
     const keeps_digits = with.num_scale == bare.num_scale;
     return if (fits_height and keeps_digits and with.plate_side != .off) with else bare;
 }
 
 fn measureWith(b: Budget) Metrics {
-    // What the plate would cost, and whether there is room for it
-    // alongside a number and a legible chart. Dropped outright when
-    // there is not — better no logo than a logo that ate the dashboard.
+    // A plate goes beside the number and a readable chart, or not at all.
     const beside = b.plate_side == .left or b.plate_side == .right;
     const plate_claim = if (beside) b.plate_w + plate_gap else 0;
     const plate_fits = plate_claim > 0 and
@@ -304,46 +239,26 @@ fn measureWith(b: Budget) Metrics {
     const claimed = if (plate_fits) plate_claim else 0;
     const content_w = b.content_w;
 
-    // A third of the width is the starting point; the column then
-    // grows to whatever the digits and their unit stack actually need.
-    // Without that second step the labels spill past the column, the
-    // chart starts wherever they happen to end, and the row runs off
-    // the right edge of a wide terminal.
-    //
-    // Deliberately a third of the *whole* width, plate included. The
-    // plate competes with the chart for space, not with the number:
-    // sizing the column against `content_w - plate` instead made the
-    // headline's font depend on whether a logo happened to be shown,
-    // and at the 200-column cap that meant any plate silently halved
-    // the digits.
+    // A third of the whole width, plate included, so that showing a logo does
+    // not change the size of the digits. The plate takes its width from the
+    // chart.
     const base_left_w: usize = @max(left_w_min, @min(content_w / 3, left_w_max));
 
-    // The dashboard sized the whole band as `chart_rows + 1`. Doubling
-    // the digits costs five more rows, and taking them would push the
-    // block past the height that was budgeted for it — which the
-    // dashboard cannot detect, because it asks for the geometry after
-    // it has already spent the rows. So the fit is checked here.
     const doubled_fits_height = leftRows(b.show_compare, 2) <= b.chart_rows + 1;
     var num_scale: usize = if (base_left_w >= big_font_left_w and
         b.chart_rows >= big_font_chart_rows and
         b.term_rows >= big_font_term_rows and
         doubled_fits_height) 2 else 1;
     var left_w = @max(base_left_w, leftContentWidth(num_scale));
-    // Double-size digits are a luxury: give them up before giving up
-    // a legible chart.
+    // A readable chart comes before digits of double size.
     if (num_scale == 2 and content_w < left_w + 2 + chart_w_min + claimed) {
         num_scale = 1;
         left_w = @max(base_left_w, leftContentWidth(num_scale));
     }
-    // Still no room even at single size — the chart goes to zero and
-    // the column takes what is left, so nothing overruns the edge.
     left_w = @min(left_w, content_w -| claimed);
 
     const available_chart_w: usize =
         if (content_w > left_w + 2 + claimed) content_w - left_w - 2 - claimed else 0;
-    // Honour the threshold rather than drawing a sliver: a chart
-    // narrower than `chart_w_min` carries no shape, just noise beside
-    // the number. Below it the column takes the whole width.
     const chart_w: usize = if (available_chart_w >= chart_w_min) available_chart_w else 0;
     if (chart_w == 0) left_w = content_w -| claimed;
 
@@ -351,29 +266,16 @@ fn measureWith(b: Budget) Metrics {
     const compare_rows: usize = if (b.show_compare) 1 else 0;
     const left_rows = leftRows(b.show_compare, num_scale);
 
-    // With no chart the band has nothing to stretch for, so it
-    // collapses to the column and the frame simply ends earlier —
-    // better than a tall gap the eye has to cross.
+    // With no chart the band is only as tall as the column.
     const chart_band = if (chart_w == 0) left_rows else @max(b.chart_rows + 1, left_rows);
-    // A plate taller than the band would lose its bottom rows without
-    // saying so — the credit lines are the first thing to go, which is
-    // exactly the part that has to be readable. Stretch instead, but
-    // only when the plate is actually being drawn: a plate dropped for
-    // want of width must not still be paid for in height.
+    // A plate taller than the band stretches it: cut, it would lose its text.
     var band_rows = @max(chart_band, if (plate_fits) b.plate_rows else 0);
 
-    // An `above` plate stacks on the left column instead of sitting
-    // beside it, so it needs the column's own height plus its own — and
-    // it is free whenever the chart has already made the band that
-    // tall, which is the usual case. It must also fit the column's
-    // width, since it shares that column with the digits.
+    // An `above` plate stacks on the left column, so it needs the height of
+    // both and the width of the column.
     if (b.plate_side == .above) {
         const stacked = b.plate_rows + left_rows;
-        // The column may be narrower than the plate asked for. Clamp
-        // rather than drop: the art is fixed but the credit text can be
-        // cut, and a mark with a shortened model name beside it still
-        // reads. Only when the column cannot seat the art plus a usable
-        // scrap of text is the plate given up.
+        // The text can be cut to fit the column. The art cannot.
         const floor = b.plate_art_w + credit.beside_text_min;
         if (left_w >= floor and stacked <= b.band_max) {
             band_rows = @max(chart_band, stacked);
@@ -392,10 +294,7 @@ fn measureWith(b: Budget) Metrics {
         .chart_w = chart_w,
         .plate_w = plate_w,
         .plate_side = plate_side,
-        // The left column bottom-aligns like the mock
-        // (align-items: flex-end): the progress bar lands on the last
-        // lane's baseline and any slack sits above the number rather
-        // than under the stats.
+        // The left column ends on the last lane's axis.
         .left_top = band_rows - left_rows,
         .digit_rows = digit_rows,
         .num_scale = num_scale,
@@ -408,13 +307,9 @@ fn measureWith(b: Budget) Metrics {
 
 const LaneSplit = struct { count: usize, lanes: [2]Lane };
 
-/// Divide the band into stacked lanes, bottom-aligned so the last
-/// axis is the band's last row.
-///
-/// Two lanes when both clear `lane_body_min`, otherwise one. The
-/// decode lane is the one that survives: prime-core load still has a
-/// labelled readout in the CPU column below, whereas throughput has
-/// nowhere else to go.
+/// Divide the band into stacked lanes, the last of which ends on the band's
+/// last row: two when both bodies reach `lane_body_min`, otherwise the decode
+/// lane alone. The CPU column also shows the prime core's load.
 fn splitLanes(band_rows: usize, chart_w: usize) LaneSplit {
     const empty = Lane{ .caption_row = 0, .body_top = 0, .body_rows = 0, .axis_row = 0 };
     if (chart_w == 0) return .{ .count = 0, .lanes = .{ empty, empty } };
@@ -428,8 +323,7 @@ fn splitLanes(band_rows: usize, chart_w: usize) LaneSplit {
         };
     }
 
-    // The odd row goes to the top lane, matching the mock's slightly
-    // taller throughput chart.
+    // An odd row goes to the top lane.
     const body_total = band_rows - 2 * lane_chrome_rows;
     const top_body = body_total - body_total / 2;
     const bottom_body = body_total / 2;
@@ -447,52 +341,34 @@ fn laneAt(top: usize, body_rows: usize) Lane {
     };
 }
 
-/// Headroom over the observed peak, so the tallest column of a run
-/// never clips flat against the top row.
+/// Headroom over the peak on screen, so no column touches the top row.
 const tok_scale_headroom: f32 = 1.12;
 
-/// Prime-core load is a percentage; its lane is pinned to that range
-/// so a column's height means the same thing from one second to the
-/// next, and so idle noise does not fill the lane.
+/// Percent at the top of the prime-core lane. Fixed, so a column's height
+/// keeps its meaning and an idle core does not fill the lane.
 const prime_denom: f32 = 100;
 
 pub fn render(canvas: *tui.Canvas, m: Metrics, view: View, ui: *UiState) !void {
-    // The number follows the run: gold from the moment decoding
-    // starts, dimmed to teal once it ends.
     const num_color = if (view.running) theme.accent else theme.idle_number;
 
-    // Each lane is normalised on its own terms — throughput against
-    // the peak still on screen, load against a percentage's true
-    // ceiling — and says so in its caption. One axis for both would
-    // put a rate and a percentage on the same ruler, which makes their
-    // relative heights mean nothing.
-    // Scaled against the window the lane actually draws, not the whole
-    // ring: a spike that has scrolled off the left of the panel should
-    // stop holding the scale up for the samples still on it.
-    // The headroom must not carry the largest rates past what an f32 holds.
+    // Scaled to the samples on screen, not to all the ring holds. The headroom
+    // must not carry the largest rates past what an f32 holds.
     const tok_peak = @max(view.tok_lane.maxRecent(m.chart_w), 1);
     const tok_denom = @min(tok_peak * tok_scale_headroom, std.math.floatMax(f32));
 
     var num_buf: [16]u8 = undefined;
-    // A run that ended without a result has no figure to headline.
-    // The digits are left blank rather than filled with the zero the
-    // wire reports, which would read as a measurement of zero.
+    // Blank after a run without a result: the 0 the wire reports for one would
+    // read as a measurement.
     const has_figure = view.engine.progress.state() != .failed;
     const num = if (has_figure) formatRate(&num_buf, view.engine.tok_s) else "";
 
     var r: usize = 0;
     while (r < m.rows) : (r += 1) {
-        // A colour-per-subpixel plate row can spend two truecolor SGRs
-        // per cell, which `tui.scratch_len` was never sized for. See
-        // `tui.logo.maxRowBytes`.
         var line_buf: [row_buf_len]u8 = undefined;
         var lw: std.Io.Writer = .fixed(&line_buf);
         try lw.writeAll(theme.margin_pad);
 
-        // Columns are emitted left to right, so a left-hand plate has
-        // to be written before the number rather than after it.
         if (m.plate_side == .left) try writePlateRow(&lw, m, view, r);
-
         if (m.plate_side == .above) try writePlateRow(&lw, m, view, r);
 
         if (r >= m.left_top) {
@@ -519,18 +395,12 @@ pub fn render(canvas: *tui.Canvas, m: Metrics, view: View, ui: *UiState) !void {
     }
 }
 
-/// Per-row buffer for the hero. Wider than `tui.scratch_len` because
-/// the plate can carry bitmap art, which costs escapes per cell rather
-/// than per run — and the art, not the text, is what sets the width.
-/// Sizing this from `credit.text_w_max` looked right and was not:
-/// A 56-cell bitmap can occupy the plate, and a populated
-/// chart row plus that plate overran the writer and failed the frame.
+/// Bytes of the buffer for one row: a chart row's, and those of the widest
+/// plate, whose art can change both colours in every cell.
 const row_buf_len: usize = tui.scratch_len + tui.logo.maxRowBytes(credit.max_plate_w);
 
-/// The plate, bottom-aligned against whatever it is crediting: the
-/// band's own floor when it sits beside the chart, and the top of the
-/// digits when it sits above them. Either way it lands on something
-/// rather than floating in the middle of the slack.
+/// The plate's part of row `r`. The plate stands on the band's last row, or
+/// on the digits when it is above them.
 fn writePlateRow(lw: anytype, m: Metrics, view: View, r: usize) !void {
     const c = view.credit orelse return;
     const top = if (m.plate_side == .above)
@@ -543,8 +413,7 @@ fn writePlateRow(lw: anytype, m: Metrics, view: View, r: usize) !void {
 }
 
 /// Top lane: decode rate. The caption names the unit on the left and
-/// the axis ceiling on the right, so the height of a column can be
-/// read as a number.
+/// `denom`, the rate at the top of the lane, on the right.
 fn writeTokLane(
     lw: anytype,
     m: Metrics,
@@ -562,9 +431,8 @@ fn writeTokLane(
     try writeLaneBody(lw, lane, view.tok_lane, theme.chart_ramp, denom, r, m.chart_w);
 }
 
-/// Bottom lane: prime-core utilisation, with the current reading and
-/// its fixed ceiling spelled out — `97% of 100` — so the lane cannot
-/// be mistaken for a second view of the one above it.
+/// Bottom lane: prime-core utilisation. The caption has the current reading
+/// and the lane's fixed ceiling, as in `97% of 100`.
 fn writePrimeLane(lw: anytype, m: Metrics, lane: Lane, view: View, r: usize) !void {
     if (r == lane.caption_row) {
         var scale_buf: [24]u8 = undefined;
@@ -612,8 +480,7 @@ fn writeLaneBody(
     r: usize,
     chart_w: usize,
 ) !void {
-    // Bright at the baseline, fading toward the peaks — the mock
-    // colours row r with t = 1 - r/(rows-1).
+    // The ramp's first stop is at the baseline.
     const cr = r - lane.body_top;
     const row_span: f32 = @floatFromInt(@max(lane.body_rows - 1, 1));
     const t = 1.0 - @as(f32, @floatFromInt(cr)) / row_span;
@@ -622,26 +489,17 @@ fn writeLaneBody(
     try lw.writeAll(theme.reset);
 }
 
-/// Largest rate the headline will display. A five-digit decode rate
-/// means a corrupt report, not a fast engine; the headline is a
-/// display, not the record, and `peak` / `avg` below it still carry
-/// the unclamped figures.
+/// Largest rate the headline displays, in tok/s. Only a corrupt report has
+/// more.
 const max_display_rate: f32 = 9999;
 
-/// Block digits collide with the chart column past ~5 glyphs, so
-/// decimals are shed as the value grows. The result is never wider
-/// than `number_template`, which is what lets `measure` reserve the
-/// left column once instead of resizing it every frame.
+/// `tok_s` with fewer decimals the larger it is, so that it is never wider
+/// than `number_template`. In `buf`.
 pub fn formatRate(buf: []u8, tok_s: f32) []const u8 {
     const v = @min(engine_mod.rateOrZero(tok_s), max_display_rate);
 
-    // Precision is chosen from the *formatted* result, not from the
-    // raw value. Picking on the raw value looks right and isn't:
-    // 99.999 is below the 100 threshold yet renders as `100.00`, and
-    // 999.96 is below 1000 yet renders as `1000.0` — each a glyph
-    // wider than the reservation, which is enough to push the unit
-    // stack and the chart past the row. Formatting and then checking
-    // is immune to wherever the rounding happens to land.
+    // The text is measured, and not the value, because rounding can add a
+    // digit: 99.999 is below 100 and formats as `100.00`.
     if (v < 100) {
         const s = std.fmt.bufPrint(buf, "{d:.2}", .{v}) catch "0";
         if (fitsReservation(s)) return s;
@@ -676,8 +534,6 @@ fn writeLeftRow(
         try lw.print(" {s}", .{num_color});
         try tui.bigtext.writeRow(lw, num, dr, m.num_scale);
         try lw.writeAll(theme.reset);
-        // The unit sits on the baseline row, beside the digits; what
-        // the number measures is named by the caption above them.
         if (dr == m.digit_rows - 1 and num.len > 0) {
             try lw.print("  {s}tok/s{s}", .{ if (view.running) theme.accent_dark else theme.sep, theme.reset });
         }
@@ -694,13 +550,8 @@ fn writeLeftRow(
     }
 }
 
-/// Names what the headline figure is. The engine derives it as
-/// tokens ÷ elapsed over the whole run, so `RUN AVERAGE` is the
-/// literal truth and the caption says so.
-///
-/// It used to read `LAST RUN`, which invited the opposite reading —
-/// that the number was the most recent instantaneous sample — and put
-/// the screen's largest figure in doubt for anyone captioning it.
+/// Names what the headline figure is: after a run its average, since the
+/// engine reports tokens ÷ elapsed over the whole run.
 fn writeHeadlineCaption(lw: anytype, view: View, ui: *UiState) !void {
     switch (view.engine.progress.state()) {
         .running => try lw.print(" {s}{s}{s}", .{
@@ -728,17 +579,11 @@ fn writeHeadlineCaption(lw: anytype, view: View, ui: *UiState) !void {
     }
 }
 
-/// The two measurements the headline rate is derived from, so a
-/// reader can divide one by the other and get it back.
+/// The two measurements the headline rate is derived from, so a reader can
+/// divide one by the other and get it back.
 ///
-/// This row used to carry `peak` and `avg`, taken as the max and mean
-/// of the reported series. That series is a *running average* — the
-/// engine sends tokens-so-far ÷ elapsed-so-far — so its max was
-/// whatever the average happened to reach while the run was still
-/// short, and its mean was a mean of means. Both read as sustained
-/// rates and neither was one; the peak sat ~28% above the number it
-/// appeared to qualify. Real peak and steady-state need per-token
-/// timings, which the wire does not carry yet.
+/// There is no peak rate to show: the engine reports a running average, whose
+/// maximum is only what it reached while the run was still short.
 fn writeRunStats(lw: anytype, view: View) !void {
     const progress = view.engine.progress;
     if (progress.state() == .never_ran) return;
@@ -789,11 +634,9 @@ fn writeProgress(lw: anytype, engine: engine_mod.Engine, width: usize) !void {
     try lw.print(" {s}press [r] to run{s}", .{ theme.faint, theme.reset });
 }
 
-/// Idle call to action where the progress bar lives while running:
-/// `[m] choose a model ▊` until configured, then `[r] run benchmark ▊`.
-/// The cursor blinks off the probe's second
-/// counter — renders are event-driven, so telemetry cadence is the
-/// cheapest steady blink source available.
+/// The key to press next, where the progress bar is during a run. The cursor
+/// blinks with the seconds of the probe's clock, since a frame is drawn only
+/// when something arrives.
 fn writeIdleHint(lw: anytype, frame: *const proto.TelemetryFrame, needs_model: bool) !void {
     if (needs_model) {
         try lw.print(" {s}[m]{s} choose a model", .{ theme.accent, theme.sub });
@@ -805,8 +648,7 @@ fn writeIdleHint(lw: anytype, frame: *const proto.TelemetryFrame, needs_model: b
     try lw.writeAll(theme.reset);
 }
 
-/// `vs NAME N tok/s · R×` — the compare engine as a quiet line under
-/// the hero block. The layout has no second sparkline.
+/// `vs NAME N tok/s · R×`, for the engine `--compare` names.
 fn writeCompare(lw: anytype, engine: engine_mod.Engine, c: engine_mod.Engine) !void {
     var name_buf: [4 * theme.limits.max_cols]u8 = undefined;
     try lw.print(" {s}vs {s}", .{ theme.faint, tty.fitted(&name_buf, c.name, theme.limits.max_cols) });
@@ -821,8 +663,6 @@ fn writeCompare(lw: anytype, engine: engine_mod.Engine, c: engine_mod.Engine) !v
 
 test "measure bottom-aligns the left column against the last baseline" {
     const m = measure(.{ .content_w = 120, .chart_rows = 10, .term_rows = 40, .show_compare = false });
-    // The band is chart-sized here, so the left column sits at its
-    // foot and the action row lands on the bottom lane's axis.
     try std.testing.expectEqual(@as(usize, 11), m.rows);
     try std.testing.expectEqual(m.rows - (left_caption_rows + m.digit_rows + 3), m.left_top);
     try std.testing.expectEqual(@as(usize, 0), m.lanes[0].caption_row);
@@ -844,20 +684,15 @@ test "two lanes stack without overlapping and end on the band's last row" {
         try std.testing.expectEqual(top.body_top + top.body_rows, top.axis_row);
         try std.testing.expectEqual(top.axis_row + 1, bottom.caption_row);
         try std.testing.expectEqual(bottom.body_top + bottom.body_rows, bottom.axis_row);
-        // The last axis is the band's last row, so the left column's
-        // progress bar lands on it.
         try std.testing.expectEqual(m.rows - 1, bottom.axis_row);
         try std.testing.expect(top.body_rows >= lane_body_min);
         try std.testing.expect(bottom.body_rows >= lane_body_min);
-        // The odd row goes to the throughput lane.
         try std.testing.expect(top.body_rows >= bottom.body_rows);
         try std.testing.expect(top.body_rows - bottom.body_rows <= 1);
     }
 }
 
 test "a band too short for two lanes keeps the decode lane" {
-    // Prime-core load still has a labelled readout in the CPU column;
-    // throughput has nowhere else to go, so it is the one that stays.
     const m = measure(.{ .content_w = 160, .chart_rows = 8, .term_rows = 24, .show_compare = false });
     try std.testing.expectEqual(@as(usize, 1), m.lane_count);
     try std.testing.expectEqual(m.rows - 1, m.lanes[0].axis_row);
@@ -865,9 +700,6 @@ test "a band too short for two lanes keeps the decode lane" {
 }
 
 test "geometry does not depend on whether a run is live" {
-    // `measure` has no run-state input at all, which is the structural
-    // guarantee: nothing in the band can move when a run starts or
-    // ends. This pins that the input stays absent.
     try std.testing.expect(!@hasField(Budget, "idle"));
     try std.testing.expect(!@hasField(Budget, "running"));
 }
@@ -894,11 +726,6 @@ test "render emits exactly the measured number of rows" {
 }
 
 test "the block never outgrows the height the dashboard budgeted" {
-    // The dashboard hands over `chart_rows` after it has already spent
-    // `chart_rows + 1` rows on the band, so the block must never come
-    // back taller. It may come back shorter: a viewport too narrow for
-    // a readable chart collapses the band to the column alone, which
-    // just ends the frame earlier.
     for ([_]usize{ 60, 80, 132, 194, 199, 240 }) |content_w| {
         for (7..31) |chart_rows| {
             for ([_]u16{ 20, 24, 30, 36, 47, 120 }) |term_rows| {
@@ -912,9 +739,6 @@ test "the block never outgrows the height the dashboard budgeted" {
                     });
                     try std.testing.expect(m.rows <= chart_rows + 1);
                     if (m.chart_w > 0) try std.testing.expectEqual(chart_rows + 1, m.rows);
-                    // Every lane has to fit inside the band it was cut
-                    // from, or the frame grows a row the dashboard
-                    // never budgeted.
                     var i: usize = 0;
                     while (i < m.lane_count) : (i += 1) {
                         try std.testing.expect(m.lanes[i].axis_row < m.rows);
@@ -927,8 +751,6 @@ test "the block never outgrows the height the dashboard budgeted" {
 }
 
 test "a chart is either readable or absent, never a sliver" {
-    // `chart_w_min` used to gate only the font-scale decision, so
-    // narrow terminals still drew a nine-cell chart beside the number.
     for (40..260) |content_w| {
         const m = measure(.{
             .content_w = content_w,
@@ -937,17 +759,14 @@ test "a chart is either readable or absent, never a sliver" {
             .show_compare = false,
         });
         try std.testing.expect(m.chart_w == 0 or m.chart_w >= chart_w_min);
-        // Whatever the split, the row still ends inside the frame.
         try std.testing.expect(m.left_w <= content_w);
         if (m.chart_w > 0) try std.testing.expect(m.left_w + 2 + m.chart_w <= content_w);
-        // No chart, no lanes to draw into.
         if (m.chart_w == 0) try std.testing.expectEqual(@as(usize, 0), m.lane_count);
     }
 }
 
 test "the left column reserves room for the digits and their unit stack" {
-    // At 200 columns the doubled digits plus `decode` used to spill
-    // past the column and shove the chart off the right edge.
+    // A terminal of 200 columns, where digits of double size are widest.
     const m = measure(.{ .content_w = 195, .chart_rows = 13, .term_rows = 47, .show_compare = false });
     try std.testing.expectEqual(@as(usize, 2), m.num_scale);
     try std.testing.expect(m.left_w >= leftContentWidth(2));
@@ -958,9 +777,7 @@ test "every formatRate output fits the width the column reserved" {
     const rates = [_]f32{
         0,      0.01,    9.87,    99.99,             100,    123.4,  999.9,   1000,
         1234,   9999,    999_999, std.math.nan(f32),
-        // Values that round *across* a precision threshold. The
-        // earlier version chose precision from the raw value, so
-        // these rendered a glyph wider than the reservation.
+        // Values that rounding takes past a threshold.
         99.999, 99.995, 99.9999, 999.96,
         999.95, 999.999, 9999.4,
     };
@@ -981,9 +798,6 @@ test "a rate that rounds up sheds a decimal instead of a column" {
 }
 
 test "formatRate stays within the reservation across a full sweep" {
-    // The thresholds are crossed by a continuously varying float many
-    // times a second during a run, so walk the whole display range
-    // rather than trusting a handful of hand-picked values.
     const reserved = tui.bigtext.measure(number_template, 1);
     var v: f32 = 0;
     while (v < max_display_rate) : (v += 0.37) {
@@ -1040,9 +854,7 @@ test "a compare engine's name of any length leaves its row to be drawn" {
 }
 
 test "the tokens and seconds on screen divide back into the headline" {
-    // The whole point of this row: a reader can check the big number
-    // without trusting it. Mid-run it must show tokens *produced*,
-    // not the run's target, or the division contradicts the headline.
+    // During a run it is the tokens produced so far, not the run's target.
     var ui = UiState{};
     const frame = proto.sentinelFrame(0);
     const lane = Series{};
@@ -1091,8 +903,7 @@ test "nothing is claimed before a run has happened" {
         .running = false,
     };
     try writeRunStats(&w, view);
-    // A `--engine zzz:20.41` baseline is not a measurement, so the
-    // row stays empty rather than dressing it as one.
+    // The rate of `--engine zzz:20.41` is not a measurement.
     try std.testing.expectEqual(@as(usize, 0), w.buffered().len);
 
     var cap_buf: [tui.scratch_len]u8 = undefined;
@@ -1127,15 +938,11 @@ test "a finished run is captioned as the average it is" {
     }, &ui);
     const text = w.buffered();
     try std.testing.expect(std.mem.indexOf(u8, text, "RUN AVERAGE") != null);
-    // `LAST RUN` read as "the most recent sample" and put the
-    // screen's biggest number in doubt.
+    // That would read as the latest sample.
     try std.testing.expect(std.mem.indexOf(u8, text, "LAST RUN") == null);
 }
 
 test "a logo taller than 110% of the digits is dropped, not drawn" {
-    // The number is what the frame is about. A mark that towers over it
-    // stops reading as a credit and becomes the subject — which is
-    // why this synthetic tall mark must yield to the digits.
     const wide = Budget{
         .content_w = 240,
         .chart_rows = 24,
@@ -1143,9 +950,7 @@ test "a logo taller than 110% of the digits is dropped, not drawn" {
         .show_compare = false,
     };
 
-    // Establish the digit scale this viewport picks on its own — the
-    // cap is defined against that, not against whatever the number is
-    // left with once the plate has taken its width.
+    // The cap follows the digits the number has with no plate.
     const bare = measure(wide);
     const cap = maxPlateArtRows(bare.num_scale);
     try std.testing.expect(cap > 0);
@@ -1157,7 +962,6 @@ test "a logo taller than 110% of the digits is dropped, not drawn" {
     at_cap.plate_rows = cap + 3;
     const seated = measure(at_cap);
     try std.testing.expect(seated.plate_side == .right);
-    // And seating it must not have cost the number its size.
     try std.testing.expectEqual(bare.num_scale, seated.num_scale);
 
     var over = at_cap;
@@ -1167,23 +971,15 @@ test "a logo taller than 110% of the digits is dropped, not drawn" {
     try std.testing.expect(dropped.plate_side == .off);
     try std.testing.expectEqual(@as(usize, 0), dropped.plate_w);
 
-    // Dropping it must hand the width back rather than leave a hole.
     try std.testing.expectEqual(bare.chart_w, dropped.chart_w);
 }
 
 test "the proportion cap tracks the digit scale" {
-    // Double-size digits are twice as tall, so they can carry twice the
-    // logo. A cap that ignored the scale would either ban every mark at
-    // scale 2 or admit a giant one at scale 1.
     try std.testing.expectEqual(@as(usize, 5), maxPlateArtRows(1));
     try std.testing.expectEqual(@as(usize, 11), maxPlateArtRows(2));
 }
 
 test "the widest catalogued plate fits the hero row buffer" {
-    // A wide synthetic bitmap occupies the plate. Sizing the row
-    // buffer against the *text* cap instead of the art meant a chart row
-    // plus that plate overran the fixed writer and the whole frame
-    // failed to render.
     const wide_art = tui.logo.Bitmap{
         .w = credit.max_plate_w,
         .h = 2,
@@ -1191,8 +987,7 @@ test "the widest catalogued plate fits the hero row buffer" {
     };
     var line_buf: [row_buf_len]u8 = undefined;
     var lw: std.Io.Writer = .fixed(&line_buf);
-    // A full chart row's worth of bytes already on the line, then the
-    // plate — which is the real worst case, both on one row.
+    // A full chart row, then the plate.
     try tui.padWidth(&lw, theme.margin);
     var i: usize = 0;
     while (i < 200) : (i += 1) try lw.writeAll("\x1b[38;2;20;52;58m\u{2587}");

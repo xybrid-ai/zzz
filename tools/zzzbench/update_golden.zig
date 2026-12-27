@@ -6,6 +6,7 @@ const std = @import("std");
 const dashboard = @import("ui/dashboard.zig");
 const tty = @import("tty.zig");
 
+/// Not on the stack because of its size. Only `main`'s thread uses it.
 var frames_buf: [dashboard.golden_buf_size]u8 = undefined;
 
 pub fn main() !void {

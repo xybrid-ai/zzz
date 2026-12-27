@@ -1,16 +1,9 @@
-//! The `p` screen: edit what each device is asked to run, without
-//! restarting the bench.
+//! The `p` screen: edits what each device is asked to run, inside the
+//! dashboard's raw mode and alternate screen. The next `r` sends it, in a
+//! `RunSpec`.
 //!
-//! The dashboard already owns raw mode and the alternate screen, so
-//! this module only moves a cursor over a grid and asks
-//! `ui/picker_screen.zig` for the frame. Nothing is pushed and no
-//! probe is restarted — `RunSpec` carries the numbers on the next `r`.
-//!
-//! Column 0 is ALL and writes to every device at once, because the
-//! common case is one thread count for the window and the per-device
-//! columns exist for the case that is *not* common: a Tensor G3 and a
-//! Snapdragon 8 Elite want different counts, and using one for both is
-//! a measurement error rather than a preference.
+//! Column 0 is ALL, which writes to every device at once. The columns after it
+//! are the devices', whose best thread counts can differ.
 
 const std = @import("std");
 
@@ -19,9 +12,8 @@ const picker_screen = @import("ui/picker_screen.zig");
 const run_policy = @import("run_policy.zig");
 const RunPolicy = run_policy.RunPolicy;
 
-/// Edits `policies` in place. Returns true when the operator applied
-/// the change, false when they cancelled — on cancel the caller's copy
-/// is untouched, since the working set is local until `enter`.
+/// Edits `policies` in place. Returns false when the operator cancelled, with
+/// `policies` as it was.
 pub fn interactive(
     labels: []const []const u8,
     policies: []RunPolicy,
@@ -40,9 +32,7 @@ pub fn interactive(
     var field: usize = 0;
     var column: usize = 0;
     while (true) {
-        // The cursor may only land on a column the frame is actually
-        // drawing: a narrow terminal shows fewer devices, and letting
-        // the cursor run past them would edit a device off screen.
+        // A narrow terminal shows fewer devices, and the cursor stays on those.
         const columns = picker_screen.visibleParamColumns(editing.len);
         if (column >= columns) column = 0;
         try picker_screen.renderParams(labels, editing, managed, field, column);
@@ -68,8 +58,7 @@ pub fn interactive(
     }
 }
 
-/// Ceiling on the grid's width. Matches the dashboard's device cap;
-/// the caller never has more policies than that.
+/// The most devices that can be edited. The dashboard never has more.
 const max_columns: usize = 8;
 
 fn adjust(policies: []RunPolicy, field: usize, column: usize, steps: i32) void {

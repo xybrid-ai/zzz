@@ -1,9 +1,5 @@
-//! Composes one frame of the bench dashboard.
-//!
-//! This file owns the vertical budget — how many rows each band gets
-//! at the current terminal size — and nothing else. Every band knows
-//! how to draw itself; the dashboard only decides where each one
-//! starts and how tall the chart is allowed to be.
+//! Composes one frame of the bench dashboard. This file decides how many rows
+//! each band gets at the terminal's size; each band draws itself.
 //!
 //! Layout, top to bottom:
 //!   top margin · title bar · rule
@@ -37,36 +33,28 @@ const title_bar = @import("title_bar.zig");
 
 const UiState = state.UiState;
 
-/// Render scratch. The hero chart dominates: ~600 B of block glyphs
-/// per row at the 200-column cap, one truecolor SGR each, times the
-/// row count, plus peer sections.
+/// Bytes one frame may take. Most are the hero chart's: about 600 of block
+/// glyphs a row at the 200-column cap.
 const frame_buf_size: usize = 32768 + logo_frame_slack;
 
-/// Terminal height at or above which the layout can afford the mock's
-/// 18–22px section gaps. At 24 rows they would push the idle layout
-/// past the bottom edge.
+/// Least terminal height with a blank row on either side of the hero.
 const rhythm_min_rows: usize = 28;
 
 /// Fixed chrome around the hero: top margin, title, three rules, and
 /// the footer.
 const chrome_rows: usize = 6;
 
-/// A colour-per-subpixel logo costs escapes per cell rather than per
-/// run, so a frame carrying one needs far more room than the text-only
-/// worst case `frame_buf_size` was sized for.
+/// Bytes for the colours of a logo, which can change in every cell.
 const logo_frame_slack: usize = 64 * 1024;
 
-/// Chart height bounds. The proportional cap preserves the mock's
-/// chart-to-card ratio; the hard cap keeps a maximum-width frame,
-/// including all peer rows, within `frame_buf_size`.
+/// Bounds of the chart's height. The last keeps a frame of the greatest width,
+/// with every peer, within `frame_buf_size`.
 const chart_rows_min: usize = 7;
 const chart_rows_floor_cap: usize = 13;
 const chart_rows_max: usize = 24;
 
-/// Everything one frame is drawn from. A parameter object rather than
-/// a dozen positional arguments: the render path is a pure function of
-/// this plus the viewport.
-pub const Snapshot = struct {
+/// Everything one frame is drawn from, borrowed for that frame.
+const Snapshot = struct {
     frame: *const proto.TelemetryFrame,
     tok_lane: *const Series,
     prime_lane: *const Series,
@@ -81,23 +69,17 @@ pub const Snapshot = struct {
     credit_at: cli.LogoAt = .right,
     /// Which multi-device layout to draw.
     multi: cli.Multi = .bands,
-    /// The primary device's generated text. Null when the panel is
-    /// toggled off, which is the default — the dashboard's subject is
-    /// how fast the model spoke, not what it said.
+    /// The primary device's generated text. Drawn only while
+    /// `UiState.show_output` is on.
     output: ?output_panel.Panel = null,
-    /// What each device is set to run, indexed primary-first. Drawn on
-    /// every frame so a screencap says which thread count produced the
-    /// number beside it.
-    /// `null` for a device the policy does not reach — a probe still
-    /// using fixed-size `RunRequest` runs its own startup settings,
-    /// and printing a figure the bench does not control would be worse
-    /// than printing none.
+    /// What each device is set to run, the primary's first. Null for a device
+    /// the policy does not reach (`Session.policyManaged`), for which none is
+    /// drawn.
     policies: []const ?run_policy.Shown = &.{},
     /// No configured engine has a selected model for the next run.
     needs_model: bool = false,
-    /// The primary's run is coming from this process's own engine, not
-    /// over the probe socket — so that socket dropping says nothing
-    /// about whether the column is live.
+    /// The primary's run comes from an engine this process started, so the
+    /// probe's socket does not tell whether the column is live.
     local_run_live: bool = false,
 
     /// The policy for device `index`, or the default when the caller
@@ -119,17 +101,13 @@ pub fn render(snap: Snapshot, ui: *UiState, view: tui.Viewport) !void {
     state.consumeExport(ui, rendered);
 }
 
-/// Compose one frame into `out`. Separate from `render` so the layout
-/// can be exercised without a terminal — see the golden test below.
-pub fn draw(snap: Snapshot, ui: *UiState, view: tui.Viewport, out: *std.Io.Writer) !void {
+/// Compose one frame into `out`.
+fn draw(snap: Snapshot, ui: *UiState, view: tui.Viewport, out: *std.Io.Writer) !void {
     var canvas = tui.Canvas.init(out, theme.margin, theme.canvas_style);
 
-    // Home the cursor only — never `\x1b[2J`. On iTerm2 (and a few
-    // other terminals) `[2J` in alt-screen mode pushes the cleared
-    // content into scrollback, which is what makes frames replicate on
-    // a click. Instead every row ends with `[K` and the frame ends
-    // with `[J`, so a taller previous frame is wiped without ever
-    // touching scrollback. Same pattern htop, top, and vim use.
+    // Never `\x1b[2J`: iTerm2 and a few other terminals push what it clears
+    // into the scrollback, even on the alternate screen. Every row ends with
+    // `[K` instead, and the frame with `[J`.
     try canvas.home();
 
     if (view.too_small) return renderTooSmall(&canvas, view, theme.limits.min_rows);
@@ -144,13 +122,8 @@ pub fn draw(snap: Snapshot, ui: *UiState, view: tui.Viewport, out: *std.Io.Write
     const stats_rows = stats.rowCount(content_w);
     const hero_rows_min = hero.minimumRows(show_compare);
 
-    // Which cut of the mark this viewport can carry. The ceiling comes
-    // from the headline digits, and those are half as tall on a
-    // terminal too narrow for the double-size font — so the choice has
-    // to be made per frame, before any rows are spent on the plate.
-    // `top` sets the text beside the mark rather than under it: it sits
-    // in the left column's slack, where rows are the scarce thing and a
-    // stacked plate would be three rows taller for no gain.
+    // `top` sets the text beside the mark, since above the number it is rows
+    // that are scarce.
     const laid_out: ?credit_mod.Credit = if (snap.credit) |c| blk: {
         var placed = c;
         placed.layout = if (snap.credit_at == .top) .beside else .stacked;
@@ -165,10 +138,7 @@ pub fn draw(snap: Snapshot, ui: *UiState, view: tui.Viewport, out: *std.Io.Write
             .show_compare = show_compare,
         })),
     ) else null;
-    // The OUTPUT panel is the first thing to give way on a short
-    // terminal. Same precedence as the credit plate, and for the same
-    // reason: it is an addition to the frame, so it must not cost the
-    // hero the rows the hero needs to be itself.
+    // The OUTPUT panel is dropped when the hero needs its rows.
     const base_essential = chrome_rows + stats_rows +
         peer_band.rowCount(snap.peers.len) + hero_rows_min;
     const panel_rows: usize = if (ui.show_output and snap.output != null and
@@ -177,8 +147,7 @@ pub fn draw(snap: Snapshot, ui: *UiState, view: tui.Viewport, out: *std.Io.Write
     const essential_rows = base_essential + panel_rows;
     if (term_rows < essential_rows) return renderTooSmall(&canvas, view, essential_rows);
 
-    // Vertical rhythm is decorative: keep it only when both gaps fit
-    // without stealing a row from the minimum chart.
+    // The blank rows must not cost the smallest chart a row.
     const rhythm_rows: usize = if (term_rows >= rhythm_min_rows and
         term_rows >= essential_rows + 2) 1 else 0;
     const fixed_rows = chrome_rows + 2 * rhythm_rows + stats_rows +
@@ -188,18 +157,11 @@ pub fn draw(snap: Snapshot, ui: *UiState, view: tui.Viewport, out: *std.Io.Write
     const chart_rows = @min(chart_budget, chart_cap);
     std.debug.assert(chart_rows >= chart_rows_min);
 
-    // Every placement now lives inside the hero band — `top` draws in
-    // the slack the left column already leaves above the number rather
-    // than as a band of its own, so nothing above needs reserving.
     const plate_rows: usize = if (credit) |c| c.rows() else 0;
 
-    // A plate beside the chart stretches the band to fit it, and the
-    // band is what has to stay inside `term_rows - fixed_rows`.
-    // Shrinking the chart cannot buy room here — once the plate is the
-    // taller of the two, the band is its height and the chart's no
-    // longer matters — so a plate that does not fit is dropped instead.
-    // `above` stacks rather than sitting beside, and `hero.measure`
-    // checks that against `band_max`.
+    // A plate beside the chart stretches the band to its own height, so one
+    // that does not fit is dropped. For one above the number, `hero.measure`
+    // checks `band_max`.
     const band_max = chart_budget + 1;
     const side: hero.PlateSide = if (credit == null) .off else switch (snap.credit_at) {
         .left => .left,
@@ -221,7 +183,6 @@ pub fn draw(snap: Snapshot, ui: *UiState, view: tui.Viewport, out: *std.Io.Write
         .plate_side = if (in_band) side else .off,
     });
 
-    // Top margin — the mock's card padding above the title.
     try canvas.blank();
     try title_bar.render(&canvas, snap.hello, snap.engine, snap.policyFor(0), ui, content_w);
     try canvas.rule(content_w);
@@ -258,9 +219,7 @@ pub fn draw(snap: Snapshot, ui: *UiState, view: tui.Viewport, out: *std.Io.Write
 
     if (snap.peers.len > 0) {
         try peer_band.renderHeading(&canvas);
-        // The primary device is 1, so peers are numbered from 2. A
-        // label for reading the window, not a keybind — no digit key
-        // is bound.
+        // The primary device is 1, so peers are numbered from 2.
         for (snap.peers, 0..) |*p, i| try peer_band.render(&canvas, p, i + 2, snap.policyFor(i + 1), content_w);
     }
 
@@ -275,14 +234,8 @@ pub fn draw(snap: Snapshot, ui: *UiState, view: tui.Viewport, out: *std.Io.Write
 /// title, a rule, a blank, then a blank, a rule and the footer.
 const race_chrome_rows: usize = 7;
 
-/// The race layout: chrome, then one column per device.
-///
-/// A separate path rather than a branch inside `draw` because it
-/// shares almost nothing with the band layout — no hero, no stats
-/// grid, no peer section — and threading two layouts through one
-/// vertical budget would make both harder to read than either is
-/// apart. What they do share is the chrome and the promise that the
-/// frame fits the terminal.
+/// The race layout: chrome, then one column per device. Like `draw` it fits
+/// the terminal.
 fn drawRace(snap: Snapshot, ui: *UiState, view: tui.Viewport, canvas: *tui.Canvas) !void {
     const content_w = view.content_w;
     const term_rows = view.rowsOr(24);
@@ -292,9 +245,8 @@ fn drawRace(snap: Snapshot, ui: *UiState, view: tui.Viewport, canvas: *tui.Canva
     entries[0].connected = snap.local_run_live or !ui.isDisconnected();
     if (ui.sort_race) std.sort.insertion(race.Entry, entries, {}, race.fasterFirst);
 
-    // The digit scale decides the grid's height, so it is settled
-    // before the viewport is judged big enough for it — and against the
-    // rows the grid will actually get, not the terminal's total.
+    // The digit scale decides the grid's height, so it comes before the check
+    // that the grid fits.
     const scale = race.digitScale(entries.len, content_w, term_rows -| race_chrome_rows);
     const needed = race_chrome_rows + race.rowsFor(scale);
     if (term_rows < needed) return renderTooSmall(canvas, view, needed);
@@ -313,19 +265,8 @@ fn drawRace(snap: Snapshot, ui: *UiState, view: tui.Viewport, canvas: *tui.Canva
     try canvas.finish();
 }
 
-/// Every device in the window as one flat list: the primary first,
-/// then the peers in the order they were given. The race layout has no
-/// primary device, so this is where that distinction is dropped.
-/// Whether every device in the window reports the same model.
-///
-/// Compared rather than assumed. The race header used to assert that
-/// the models matched, which nothing checked and which a peer started
-/// against a different `--model` quietly falsified — turning a header
-/// into a claim that made incomparable numbers look like a ranking.
-///
-/// A device that has not sent its `Hello` yet, or whose probe is
-/// telemetry-only and names no model, cannot disagree with anything, so
-/// it is skipped rather than counted as a mismatch.
+/// Whether every device in the window reports the same model. A device that
+/// has not sent its `Hello`, or that names no model, is passed over.
 fn modelAgreement(snap: Snapshot) title_bar.ModelAgreement {
     var reference: []const u8 = modelName(snap);
     var seen: usize = if (reference.len > 0) 1 else 0;
@@ -342,11 +283,11 @@ fn modelAgreement(snap: Snapshot) title_bar.ModelAgreement {
         if (!std.mem.eql(u8, reference, name)) return .differ;
         seen += 1;
     }
-    // One device that names a model agrees with nothing; it takes two
-    // to make the claim mean anything.
     return if (seen > 1) .same else .unknown;
 }
 
+/// Every device in the window, the primary first and then the peers in the
+/// order they were given. In `buf`, whose length is the most there can be.
 fn raceEntries(snap: Snapshot, buf: []race.Entry) []race.Entry {
     const p = snap.engine.progress;
     buf[0] = .{
@@ -517,24 +458,20 @@ fn peerName(peer: *const Peer) []const u8 {
     return peer.endpoint;
 }
 
-/// The model every column is running. Taken from the engine rather
-/// than a peer, since the header claims they all share it.
+/// The primary's model, or "" when nothing names one.
 fn modelName(snap: Snapshot) []const u8 {
     if (snap.engine.model.len > 0) return snap.engine.model;
     return proto.Hello.nameSlice(&snap.hello.model_name);
 }
 
-/// The same device and model controls remain available in split view.
 fn renderRaceFooter(canvas: *tui.Canvas, ui: *UiState, content_w: usize, needs_model: bool, busy: bool) !void {
     if (try renderExportNotice(canvas, ui, content_w)) return;
     var line_buf: [tui.scratch_len]u8 = undefined;
     var lw: std.Io.Writer = .fixed(&line_buf);
     try lw.print("{s} ", .{theme.margin_pad});
     if (needs_model) try lw.print("{s}[m]{s}{s}  ", .{ theme.accent, theme.sub, if (content_w >= 85) @as([]const u8, " choose model") else "odel" });
-    // Dimmed means the key is refused right now, and only a run in
-    // progress refuses these. A missing model does not: `r` opens the
-    // picker and starts once one is chosen, so it stays lit and `[m]`
-    // merely goes first.
+    // Dimmed means the key is refused right now, which only a run in progress
+    // does. Without a model `[m]` goes first, and `r` opens the same picker.
     const action_color = if (busy) theme.disabled else theme.accent;
     const action_label = if (busy) theme.disabled else theme.label;
     try lw.print("{s}[r]{s}un all  ", .{ action_color, action_label });
@@ -548,9 +485,8 @@ fn renderRaceFooter(canvas: *tui.Canvas, ui: *UiState, content_w: usize, needs_m
     try canvas.writeRaw(tui.cell.truncate(lw.buffered(), theme.margin + content_w));
 }
 
-/// The one message that has to render in a viewport too small for the
-/// dashboard — so it must fit a viewport too small for itself. Three
-/// forms, longest first, then a hard cut.
+/// The message for a viewport too small for the dashboard, in the longest of
+/// three forms that fits, cut when even the shortest does not.
 fn renderTooSmall(canvas: *tui.Canvas, view: tui.Viewport, min_rows: usize) !void {
     var line_buf: [tui.scratch_len]u8 = undefined;
     var lw: std.Io.Writer = .fixed(&line_buf);
@@ -566,9 +502,6 @@ fn renderTooSmall(canvas: *tui.Canvas, view: tui.Viewport, min_rows: usize) !voi
         var short_buf: [tui.scratch_len]u8 = undefined;
         var sw: std.Io.Writer = .fixed(&short_buf);
         try sw.print("need ≥{d}×{d}", .{ theme.limits.min_cols, min_rows });
-        // Even the short form loses on a truly tiny window; a cut
-        // message still beats one that wraps into a second row the
-        // caller was told would not be used.
         try canvas.writeRaw(tui.cell.truncate(sw.buffered(), cols));
         try canvas.finish();
         return;
@@ -589,9 +522,7 @@ fn renderFooter(canvas: *tui.Canvas, ui: *UiState, content_w: usize, needs_model
     var line_buf: [tui.scratch_len]u8 = undefined;
     var lw: std.Io.Writer = .fixed(&line_buf);
     try lw.print("{s} ", .{theme.margin_pad});
-    // Without a model `[m]` goes first, but `[r]` stays lit: it opens
-    // the same picker and then runs, so dimming it would advertise a
-    // working key as a dead one.
+    // Without a model `[m]` goes first, and `r` opens the same picker.
     if (needs_model) {
         try lw.print("{s}[m]{s}odel  {s}[r]{s}un  ", .{ theme.accent, theme.label, theme.accent, theme.label });
     } else {
@@ -604,9 +535,7 @@ fn renderFooter(canvas: *tui.Canvas, ui: *UiState, content_w: usize, needs_model
     });
 
     try writeFlash(&lw, ui, content_w);
-    // Clipped like the race footer: with `[o]utput` the key list alone
-    // outgrows the narrowest accepted layouts, and an overrunning
-    // footer breaks the shared gutter every other row keeps.
+    // With `[o]utput` the keys alone are wider than the narrowest layouts.
     try canvas.writeRaw(tui.cell.truncate(lw.buffered(), theme.margin + content_w));
 }
 
@@ -636,33 +565,15 @@ test "export confirmation keeps its saved path visible in both narrow footers" {
     }
 }
 
-/// The flash tail, shared by every footer.
-///
-/// Shared rather than copied because it was copied once and the copy
-/// forgot it: the race footer took a `*UiState` and discarded it, so
-/// `saved bench-….txt` and every engine failure went nowhere in race
-/// mode. A second implementation of this is a second chance to omit it.
-///
-/// The flash is the only part of the frame whose length the layout does
-/// not control — an engine's stderr line lands here verbatim. It takes
-/// whatever space is left after the keybinds and is cut to fit, because
-/// a footer that wraps costs a row the height budget already promised
-/// to the terminal.
-///
-/// The cut is against the layout's content boundary, not the terminal
-/// edge: `right_edge` is where rules stop and where the title bar's
-/// status chip ends, so the flash respects the same gutter as every
-/// other row. On a narrow terminal that can mean dropping a short
-/// message which the raw column count would have fit — deliberate,
-/// since the alternative is one element that ignores the margin.
+/// The message at the end of every footer, cut to what the keys leave of
+/// `content_w`. It can be any text, such as a line an engine wrote to stderr.
 fn writeFlash(lw: anytype, ui: *UiState, content_w: usize) !void {
     const msg = ui.currentFlash() orelse return;
     const right_edge = theme.margin + content_w;
     const used = tui.cell.width(lw.buffered());
     if (used + flash_decoration_w >= right_edge) return;
 
-    // Filtered before it is measured: an escape sequence would
-    // otherwise count as zero cells and defeat the cut.
+    // Filtered before it is measured: an escape counts as no cells.
     var safe_buf: [512]u8 = undefined;
     const safe = tui.sanitize.into(&safe_buf, msg);
     const room = right_edge - used - flash_decoration_w;
@@ -673,12 +584,9 @@ fn writeFlash(lw: anytype, ui: *UiState, content_w: usize) !void {
 
 // --- golden test ---------------------------------------------------
 //
-// The dashboard is the one place where a small refactor can silently
-// change hundreds of cells. `dashboard.golden` pins the exact bytes
-// for a fixed snapshot across five terminal sizes and six states.
-//
-// Regenerate deliberately, never just to make a red test go away —
-// read the diff first:
+// `dashboard.golden` pins the exact bytes of a fixed snapshot across five
+// terminal sizes and six states. Regenerate it only for a change you meant,
+// and read the diff:
 //
 //     zig build update-golden
 //     git diff tools/zzzbench/ui/testdata/dashboard.golden
@@ -687,26 +595,23 @@ fn writeFlash(lw: anytype, ui: *UiState, content_w: usize) !void {
 
 const golden = @embedFile("testdata/dashboard.golden");
 
-/// Room for every golden frame at once.
+/// Bytes that hold every golden frame at once.
 pub const golden_buf_size = 8 * frame_buf_size;
 
-/// Deterministic input for the golden: a sentinel telemetry frame,
-/// filled histories, and a mid-run engine. Nothing here reads a clock.
+/// Writes every golden frame to `out`, the same bytes each time: nothing here
+/// reads a clock.
 pub fn goldenFrames(out: *std.Io.Writer) !void {
     var hello = proto.Hello{};
     fillName(&hello.device_name, "PHONE01");
     fillName(&hello.soc_name, "SOC001");
-    // The race header reports whether the devices agree on a model, so
-    // the fixture has to name one for that half of the header to be
-    // pinned at all.
+    // For the race header, which says whether the devices agree on a model.
     fillName(&hello.model_name, "Sample-8B-Q4_0");
     hello.has_engine = 1;
 
     var tok = Series{ .floor = peer_mod.tok_floor };
     for (0..47) |i| tok.push(6.0 + @as(f32, @floatFromInt(i % 13)) * 0.9);
-    // The two lanes on one clock: load throughout, decode only for
-    // the second half, so the golden pins both a filled lane and one
-    // whose run has not reached the left edge yet.
+    // Load throughout and decode only for the second half, for a filled lane
+    // and one whose run has not reached the left edge yet.
     var tok_lane = Series{};
     var prime_lane = Series{};
     for (0..62) |i| {
@@ -724,29 +629,23 @@ pub fn goldenFrames(out: *std.Io.Writer) !void {
         .tokens_total = 60,
         .decode_tok_s = 12.34,
         .prefill_tok_s = 96.4,
-        // 30 tokens at 12.34 tok/s, so the elapsed time on screen
-        // divides back into the headline rate.
+        // 30 tokens at 12.34 tok/s.
         .elapsed_ns = 2_431_118_314,
     };
     var idle_engine = running_engine;
     idle_engine.progress.phase = engine_mod.phase_done;
     idle_engine.progress.token_index = 60;
     idle_engine.progress.elapsed_ns = 4_862_236_629;
-    // Nothing run yet. Pinned because this is the state where the
-    // header's colours regressed: the wordmark and model name were
-    // dimmed until a run had happened, so identity "switched on"
-    // partway through a session.
     const fresh_engine = engine_mod.Engine{ .name = "zzz", .tok_s = 0, .model = "Sample-8B-Q4_0" };
-    // A probe's synthesized terminator: phase 2, every measurement
-    // zero, because its engine exited without reporting one.
+    // What a probe sends when its engine exits without a report: the last
+    // phase, with every measurement 0.
     var crashed_engine = engine_mod.Engine{ .name = "zzz", .tok_s = 0, .model = "Sample-8B-Q4_0" };
     crashed_engine.progress = .{
         .have_report = true,
         .phase = engine_mod.phase_done,
         .elapsed_ns = 1_204_000_000,
     };
-    // A host-local engine killed mid-decode: it left a partial running
-    // average behind, which is exactly the number not to headline.
+    // An engine killed while decoding, whose partial average is no result.
     var killed_engine = running_engine;
     killed_engine.progress.markFailed();
     const compare = engine_mod.Engine{ .name = "llama.cpp", .tok_s = 25.0 };
@@ -782,11 +681,7 @@ pub fn goldenFrames(out: *std.Io.Writer) !void {
             }, &ui, view, out);
         }
 
-        // The same sizes again with peers attached. The peer section
-        // was outside the golden entirely until the one-line row became
-        // a three-row band — the most intricate block after the hero,
-        // pinned by nothing. One peer reporting a finished run, one
-        // telemetry-only, so both halves of the band are covered.
+        // With one peer that has finished a run and one with telemetry only.
         var ui = UiState{};
         try draw(.{
             .frame = &frame,
@@ -799,12 +694,8 @@ pub fn goldenFrames(out: *std.Io.Writer) !void {
             .peers = &golden_peers,
         }, &ui, view, out);
 
-        // With the OUTPUT panel open. Two frames, because the panel's
-        // two interesting states are structural rather than cosmetic:
-        // text long enough to wrap and be cut to the tail, and a run
-        // that has produced nothing yet. The second is the one that
-        // would otherwise go unpinned — an empty panel is easy to draw
-        // as a hole the wrong height.
+        // With the OUTPUT panel open: over text long enough to wrap and be cut
+        // to its tail, and over a run that has produced nothing yet.
         for ([_]output_panel.Panel{
             .{
                 .text = "A bonsai is not a small tree; it is a full tree held at a scale " ++
@@ -831,8 +722,7 @@ pub fn goldenFrames(out: *std.Io.Writer) !void {
             }, &out_ui, view, out);
         }
 
-        // And the same devices as a race, which shares none of the
-        // band layout's geometry and so needs its own frames.
+        // The same devices as a race.
         var race_ui = UiState{};
         try draw(.{
             .frame = &frame,
@@ -848,9 +738,7 @@ pub fn goldenFrames(out: *std.Io.Writer) !void {
     }
 }
 
-/// Two peers with fixed contents, for the golden. Deterministic by
-/// construction: no clock, no socket, and histories pushed from the
-/// same arithmetic the hero's lanes use.
+/// Two peers with fixed contents, for the golden.
 const golden_peers = blk: {
     @setEvalBranchQuota(20_000);
     var engine_peer = Peer{ .label = "Mac mini", .endpoint = "tcp:7780" };
@@ -872,8 +760,7 @@ const golden_peers = blk: {
         .elapsed_ns = 5_584_642_233,
     };
     for (0..40) |i| engine_peer.tok_series.push(50.0 + @as(f32, @floatFromInt(i % 9)));
-    // Prime history too, or the race column's lower lane draws empty
-    // and the fixture covers only half of what a column shows.
+    // For the race column's lower lane.
     for (0..40) |i| engine_peer.prime_series.push(@as(f32, @floatFromInt((i * 11) % 100)));
 
     var telemetry_peer = Peer{ .label = "pi-5", .endpoint = "tcp:7781" };
@@ -898,9 +785,8 @@ fn fillName(dst: []u8, s: []const u8) void {
 }
 
 test "probe-supplied text cannot inject terminal commands" {
-    // A hostile (or merely broken) probe controls every string in
-    // Hello, and an engine controls the stderr line that reaches the
-    // flash slot. None of it may reach the terminal as a command.
+    // A probe chooses every string in its Hello, and an engine the line of its
+    // stderr that is flashed. None may reach the terminal as a command.
     var hello = proto.Hello{};
     fillName(&hello.device_name, "Pixel\x1b[2J");
     fillName(&hello.soc_name, "\x1b]0;pwned\x07");
@@ -930,12 +816,10 @@ test "probe-supplied text cannot inject terminal commands" {
     ), &out);
     const text = out.buffered();
 
-    // The dashboard never emits erase-screen or OSC itself, so either
-    // appearing means injected bytes got through verbatim.
+    // The dashboard writes neither of these itself.
     try std.testing.expect(std.mem.indexOf(u8, text, "\x1b[2J") == null);
     try std.testing.expect(std.mem.indexOf(u8, text, "\x1b]") == null);
     try std.testing.expect(std.mem.indexOfScalar(u8, text, 0x07) == null);
-    // The payload still renders — filtered, not dropped.
     try std.testing.expect(std.mem.indexOf(u8, text, "Pixel?[2J") != null);
     try std.testing.expect(std.mem.indexOf(u8, text, "M?[31mQ4") != null);
     try std.testing.expect(std.mem.indexOf(u8, text, "engine: ?[2Jboom") != null);
@@ -958,14 +842,9 @@ test "short accepted viewports never draw past the terminal" {
         peers: []const Peer,
         min_required_rows: usize,
     }{
-        // The engines here are mid-run, but the required height counts
-        // the taller idle column: budgeting for the running state
-        // alone would let a viewport accept a run and then fall out to
-        // this message the moment the run finished.
+        // The least height is the same with a run in progress and without.
         .{ .cols = 60, .rows = 22, .peers = &.{}, .min_required_rows = 27 },
-        // A peer costs a three-row band plus the three-row section
-        // heading, so one peer raises the floor by six rows over the
-        // peerless case at this width.
+        // A peer's band and the section's heading take three rows each.
         .{
             .cols = 80,
             .rows = 24,
@@ -1131,18 +1010,12 @@ fn renderedRowCount(rendered: []const u8) usize {
     return std.mem.count(u8, rendered, "\n") + 1;
 }
 
-/// Assert a frame stays inside the viewport it was drawn for. A row
-/// wider than the terminal wraps, which costs a row and cascades; a
-/// frame taller than the terminal scrolls the header away, and the
-/// `[H`-only redraw never brings it back.
+/// Assert a frame stays inside the viewport it was drawn for. A row wider than
+/// the terminal wraps, and a frame taller than it scrolls the header away,
+/// which a redraw from `[H` never brings back.
 fn expectFits(rendered: []const u8, cols: u16, rows: u16, content_w: usize, label: []const u8) !void {
-    // Rows are held to the layout's content boundary, not the terminal
-    // edge. The distinction caught nothing for a long time and then
-    // mattered: a footer that measured exactly the terminal's width
-    // passed the edge check while overrunning the gutter every other
-    // row keeps. The too-small message is the one exception — it is
-    // drawn for viewports that have no gutters to honour, and clips to
-    // the raw terminal width on purpose.
+    // Rows end at the content's edge, which leaves the gutter free. Only the
+    // too-small message may use the whole width of the terminal.
     const too_small = std.mem.indexOf(u8, rendered, "too small") != null or
         std.mem.indexOf(u8, rendered, "need ≥") != null;
     const budget: usize = if (too_small) cols else @min(cols, theme.margin + content_w);
@@ -1230,8 +1103,7 @@ fn sweepViewport(viewport: usize, exhaustive: bool) !usize {
     const cols = sweep_widths[viewport / sweep_heights.len];
     const rows = sweep_heights[viewport % sweep_heights.len];
 
-    // Wide glyphs in the title bar too: `nameSlice` hands back
-    // whatever the probe sent, and a phone can be named in Chinese.
+    // Wide glyphs in the title bar: a phone can be named in Chinese.
     var hello = proto.Hello{};
     fillName(&hello.device_name, "小米手机");
     fillName(&hello.soc_name, "SOC001");
@@ -1242,16 +1114,13 @@ fn sweepViewport(viewport: usize, exhaustive: bool) !usize {
     var prime_lane = Series{};
     for (0..120) |i| {
         tok.push(6.0 + @as(f32, @floatFromInt(i % 13)) * 0.9);
-        // Half the decode lane empty, so the sweep covers a lane that
-        // is still filling as well as one that has wrapped.
+        // Half the decode lane empty, as while it is still filling.
         tok_lane.push(if (i < 60) 0 else 6.0 + @as(f32, @floatFromInt(i % 13)) * 0.9);
         prime_lane.push(@as(f32, @floatFromInt((i * 17) % 100)));
     }
 
-    // These two carried a sentinel frame and nothing else — NaN CPU,
-    // zero RAM, no engine report — so every band they produced took the
-    // shortest possible path and the sweep proved nothing about the
-    // widest one. One now reports an engine, the other real telemetry.
+    // One peer with an engine's report and one with real telemetry, which make
+    // the widest bands.
     var busy_frame = frame;
     busy_frame.cpu_util_pct[0] = 37;
     busy_frame.sys_used_mb = 2048;
@@ -1277,22 +1146,14 @@ fn sweepViewport(viewport: usize, exhaustive: bool) !usize {
         .{ .label = "pixel-2", .endpoint = "tcp:7772", .sock_opt = 0, .have_frame = true, .current = busy_frame },
     };
 
-    // Rates that exercise every `formatRate` branch, including the
-    // clamp, since the number's glyph count drives the left column.
+    // One for every branch of `formatRate`, the clamp included.
     const rates = [_]f32{ 0, 9.87, 12.34, 123.4, 1234, 999_999 };
 
-    // The flash is the one span the layout does not control — an
-    // engine's stderr line reaches it verbatim. A live 80×24 run
-    // overflowed on `« saved bench-….txt »` while this sweep was
-    // green, because the sweep only ever rendered an empty footer.
     const flashes = [_]?[]const u8{
         null,
         "saved bench-20260728-004212.txt",
         "engine: failed to mmap model: /very/long/path/to/a/model/Sample-8B-Q4_0.gguf: FileNotFound",
-        // Double-width glyphs: an engine that localises its errors, or
-        // a model file named in Chinese. Two cells each, so a bound
-        // that counts code points lets the row through at twice its
-        // measured width.
+        // Glyphs of two cells each, as in an engine's localised error.
         "engine: 模型文件找不到 — 请检查路径是否正确，然后重新运行基准测试",
     };
 
@@ -1307,13 +1168,8 @@ fn sweepViewport(viewport: usize, exhaustive: bool) !usize {
     };
     const compare = engine_mod.Engine{ .name = "llama.cpp", .tok_s = 25.0 };
 
-    // No plate, plus every placement. The bitmap mark is the expensive
-    // one to draw (two SGRs a cell) and the mask the cheap one, so both
-    // formats are represented.
-    // The output field rides the same axis: null (panel off), an empty
-    // panel (the notes), and a textful panel with the gap warning — so
-    // the sweep holds the panel's every row to the width budget at
-    // every size it visits.
+    // No plate and every placement of one, in both art formats. With them the
+    // output panel: off, empty, and full with the gap warning.
     const long_text = "The bonsai is not a small tree; it is a full tree held at a scale " ++
         "where every decision about a branch becomes visible.\n" ++
         "第二段落は中国語と日本語の文字で構成されています。改行も含まれます。";
@@ -1345,9 +1201,7 @@ fn sweepViewport(viewport: usize, exhaustive: bool) !usize {
             },
             .at = .left,
         },
-        // A wide synthetic plate, on the placement that puts
-        // it beside a full-width chart row — the case that overran the
-        // hero's row buffer when it was sized from the text cap.
+        // A wide plate beside a full-width chart, for the hero's row buffer.
         .{ .credit = .{
             .mark = test_marks.wide_bitmap,
             .model = "zzz",
@@ -1389,12 +1243,6 @@ fn sweepViewport(viewport: usize, exhaustive: bool) !usize {
 
                     var ui = UiState{};
                     if (flash) |text| ui.flash(text);
-                    // The plate is swept alongside everything
-                    // else rather than in a test of its own:
-                    // it takes width from the same budget the
-                    // chart and the number draw from, so the
-                    // interesting cases are the narrow
-                    // viewports these loops already visit.
                     for (plate_cases) |plate| for ([_]cli.Multi{ .bands, .race }) |multi| {
                         case_index += 1;
                         if (!exhaustive and (case_index + viewport + 1) % sweep_stride != 0) continue;
@@ -1439,11 +1287,6 @@ test "the rendered dashboard matches the golden frames" {
 }
 
 test "an above plate uses the slack over the number, not extra rows" {
-    // The `top` placement used to be a band of its own, which pushed the
-    // whole hero down and left a chasm between the mark and the digits
-    // it was crediting. It now drops into the gap the left column
-    // already leaves, so on a terminal with any slack it costs nothing:
-    // the frame is exactly as tall as it would be with no logo at all.
     var hello = proto.Hello{};
     const frame = proto.sentinelFrame(0);
     var tok = Series{};
@@ -1484,7 +1327,6 @@ test "an above plate uses the slack over the number, not extra rows" {
     try draw(snap, &ui_a, view, &with);
     try draw(base, &ui_b, view, &without);
 
-    // Same height, and the mark really is drawn.
     try std.testing.expectEqual(
         std.mem.count(u8, without.buffered(), "\n"),
         std.mem.count(u8, with.buffered(), "\n"),
@@ -1493,10 +1335,6 @@ test "an above plate uses the slack over the number, not extra rows" {
 }
 
 test "the race header reports model agreement rather than asserting it" {
-    // The header claimed `same model · same prompt` and checked
-    // neither. Two probes on different models made a ranking out of
-    // incomparable numbers, and the header was the thing vouching for
-    // it.
     var hello = proto.Hello{};
     fillName(&hello.model_name, "Neutrino-0.6B");
 
@@ -1530,8 +1368,8 @@ test "the race header reports model agreement rather than asserting it" {
     one.peers = &.{matching};
     try std.testing.expectEqual(title_bar.ModelAgreement.same, modelAgreement(one));
 
-    // A local runner selects a model without changing the telemetry-only
-    // host probe's Hello. Its configured model still participates.
+    // The model of the host's local runner counts, though its probe's Hello
+    // does not name it.
     var host_hello = proto.Hello{};
     var host = one;
     host.hello = &host_hello;
@@ -1542,12 +1380,10 @@ test "the race header reports model agreement rather than asserting it" {
     mixed.peers = &.{ matching, different };
     try std.testing.expectEqual(title_bar.ModelAgreement.differ, modelAgreement(mixed));
 
-    // One named model on its own agrees with nothing.
     var alone = base;
     alone.peers = &.{silent};
     try std.testing.expectEqual(title_bar.ModelAgreement.unknown, modelAgreement(alone));
 
-    // And the claim reaches the frame only when it holds.
     var buf: [frame_buf_size]u8 = undefined;
     const view = tui.Viewport.fromWinsize(
         .{ .col = 160, .row = 40, .xpixel = 0, .ypixel = 0 },
@@ -1565,14 +1401,12 @@ test "the race header reports model agreement rather than asserting it" {
         const text = out.buffered();
         try std.testing.expect(std.mem.indexOf(u8, text, case.want) != null);
         try std.testing.expect(std.mem.indexOf(u8, text, case.absent) == null);
-        // The claim that can never be checked is gone for good.
+        // Nothing on the wire says what a device was prompted with.
         try std.testing.expect(std.mem.indexOf(u8, text, "same prompt") == null);
     }
 }
 
 test "the race footer shows a flash, like every other footer" {
-    // It took a `*UiState` and discarded it, so an export confirmation
-    // or an engine failure went nowhere in race mode.
     var hello = proto.Hello{};
     const frame = proto.sentinelFrame(1);
     const series = Series{};
@@ -1626,8 +1460,6 @@ test "a dashboard without a model leads with model selection in both layouts" {
                     .needs_model = needs_model,
                 }, &ui, view, &out);
                 const rendered = out.buffered();
-                // `r` works either way — without a model it opens the
-                // picker and then runs — so it is never drawn as dead.
                 // The footer is the frame's last row, hence `last`.
                 const run_key = std.mem.lastIndexOf(u8, rendered, theme.accent ++ "[r]").?;
                 try std.testing.expect(std.mem.indexOf(u8, rendered, theme.disabled ++ "[r]") == null);

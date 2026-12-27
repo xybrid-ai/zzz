@@ -1,10 +1,5 @@
-//! The one place the bench decides how much sample history it keeps.
-//!
-//! Capacity bounds how far back `peak`/`avg` can see, and — because
-//! the hero chart draws one cell per sample — how much of a wide chart
-//! a filled history can cover. It is therefore never less than the
-//! widest screen the layout draws: short of that, a full history would
-//! still leave blank columns on the left of the chart forever.
+//! How much sample history a chart keeps: never less than the widest screen
+//! the layout draws, since a chart has one sample to a cell.
 
 const tui = @import("tuiz");
 

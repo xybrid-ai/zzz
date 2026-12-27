@@ -16,11 +16,9 @@
 //! and the SSH check's worker, whose stdout is a protocol
 //! (`ssh_check_worker`).
 //!
-//! Lives here rather than in the `tuiz` module on purpose: the toolkit
-//! renders into a caller-supplied writer and never picks an I/O
-//! backend, so the choice of `net_compat` (which restores the socket
-//! and EINTR-retrying `write` that Zig 0.16 removed from `std.posix`)
-//! stays an application concern.
+//! `tuiz` renders into a writer it is given and never writes to the terminal.
+//! What does here is `net_compat`'s `write`, which retries on EINTR and which
+//! `std.posix` no longer has in Zig 0.16.
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -32,10 +30,8 @@ pub fn write(bytes: []const u8) !void {
     try writeFd(std.posix.STDOUT_FILENO, bytes);
 }
 
-/// The same, to stderr. The device picker draws here rather than on
-/// stdout: it runs before the dashboard exists, and requiring stdout
-/// to be a terminal would break `zzzbench | tee`, which used to reach
-/// the picker fine.
+/// The same, to stderr. The device picker at startup draws here, so that
+/// `zzzbench | tee` works.
 pub fn writeErr(bytes: []const u8) !void {
     try writeFd(std.posix.STDERR_FILENO, bytes);
 }
@@ -52,8 +48,9 @@ fn streaming(file: std.Io.File, io: std.Io, buffer: []u8) std.Io.File.Writer {
     return file.writerStreaming(io, buffer);
 }
 
-/// Tests assert on state instead, so a passing run stays silent; one that
-/// reads the diagnostics themselves turns them on (`stand_in.Stderr`).
+/// Off in tests, so that a run that passes stays silent. `stand_in.Stderr`
+/// turns it on for a test that reads the diagnostics. Only the thread that
+/// runs the tests writes it, while no other thread reports.
 pub var diagnostics_in_tests = false;
 
 /// Say something on stderr: stdout is for what a command was asked for.

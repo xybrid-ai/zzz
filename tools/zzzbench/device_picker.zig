@@ -1,6 +1,6 @@
-//! Device-selection policy plus the small raw-ANSI picker used before
-//! the dashboard. Selection arithmetic is pure and unit-tested; only
-//! `interactive` owns terminal state.
+//! Choosing devices: by ID, all of them, or in the picker that startup and the
+//! dashboard's Compare share. `interactive` sets the terminal up and restores
+//! it; `compare` runs inside the dashboard's.
 
 const std = @import("std");
 const tui = @import("tuiz");
@@ -17,10 +17,8 @@ const workers = @import("discovery/workers.zig");
 
 pub const max_selected: usize = 5;
 
-/// Immediate feedback while the platform discovery commands run. It stays in
-/// the caller's normal terminal so Ctrl-C remains shell-safe while a child
-/// command is blocking; the interactive picker owns the alternate screen once
-/// candidates exist.
+/// The line on stderr while discovery runs. The terminal keeps its normal
+/// screen and mode, so Ctrl-C works while a command of discovery blocks.
 pub const SearchStatus = struct {
     active: bool = false,
 
@@ -35,6 +33,7 @@ pub const SearchStatus = struct {
 
     pub fn clear(self: *SearchStatus) void {
         if (!self.active) return;
+        // With stderr gone there is no line to clear.
         tty.writeErr("\r\x1b[2K") catch {};
         self.active = false;
     }
@@ -143,6 +142,7 @@ pub fn interactive(allocator: std.mem.Allocator, candidates: []device.Candidate,
     if (!raw.enabled) return error.InteractiveSelectionNeedsTty;
 
     try tty.writeErr("\x1b[?1049h\x1b[?25l");
+    // With stderr gone there is no screen to leave.
     defer tty.writeErr("\x1b[?25h\x1b[?1049l") catch {};
 
     var dirty = true;
@@ -253,7 +253,7 @@ pub const Picker = struct {
     note: ?[]const u8 = null,
     note_buf: [192]u8 = undefined,
 
-    pub const Config = struct {
+    const Config = struct {
         min_selected: usize = 1,
         expanded: bool = false,
         checks: ?*ssh_checks.Checks = null,
@@ -308,10 +308,11 @@ pub const Picker = struct {
 
     /// Startup's default: the first device that can be selected, picked —
     /// never a host from the SSH config group.
-    pub fn pickFirst(self: *Picker) void {
+    fn pickFirst(self: *Picker) void {
         for (self.lines[0..self.line_count], 0..) |line, at| switch (line) {
             .device => |index| if (self.candidates[index].selectable and self.candidates[index].source != .ssh_config) {
                 self.cursor = at;
+                // Fails only on a full selection, which then keeps its picks.
                 if (!self.selection.contains(index)) self.selection.append(index) catch {};
                 return;
             },
@@ -440,6 +441,7 @@ pub const Picker = struct {
             at -= 1;
             const index = self.selection.indices[at];
             if (self.candidates[index].selectable) continue;
+            // Only adding one can fail, and this one is in it.
             self.selection.toggle(index) catch {};
             dropped = index;
         }

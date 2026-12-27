@@ -1,18 +1,10 @@
 //! The credit plate: a provider mark over the model it is running.
 //!
-//! Two text rows under the art, in descending weight — the model, then
-//! who made it and at what precision. The hierarchy is the whole
-//! point: at a glance the plate answers "what model is this", and only
-//! on a second look "whose, and at what precision".
+//! Two rows of text go with the art: the model, then who made it and at what
+//! precision. The engine is not named here, since the title bar names it.
 //!
-//! The engine is deliberately not a third row. It is already named in
-//! the title bar, and the plate exists to credit the model's maker —
-//! a line saying who ran it pulls against that.
-//!
-//! Sized and drawn a row at a time rather than as a block, because the
-//! hero writes the frame row-major: every column on a row is emitted
-//! before the next row starts, so a widget that could only draw itself
-//! all at once could not sit beside the chart.
+//! Drawn a row at a time, as the hero is: every column of a row is written
+//! before the next row starts.
 
 const std = @import("std");
 const tui = @import("tuiz");
@@ -27,61 +19,49 @@ const text_rows: usize = 2;
 /// Blank row between the art and the text.
 const gap_rows: usize = 1;
 
-/// Longest a text line may be before it is cut. Model names off a
-/// model card are unbounded, and one long enough to widen the plate
-/// would take the width out of the chart.
-pub const text_w_max: usize = 28;
+/// Cells a text line is cut to. A model name has no limit of its own, and the
+/// width of the plate comes out of the chart.
+const text_w_max: usize = 28;
 
-/// Widest a plate can be, art included. The art is what sets this —
-/// `--logo zzz` puts a 56-cell bitmap on the plate, twice `text_w_max`
-/// — so any buffer sized for a plate row must be sized from here and
-/// not from the text cap.
+/// Cells of art a plate can hold, which is what the buffer for a row of it is
+/// sized from: art is wider than `text_w_max`, and its colours take far more
+/// bytes than text does.
 pub const max_plate_w: usize = mark_art.max_cells;
 
-/// Scratch for one filtered text line. `sanitize` never grows a
-/// string in bytes — each dangerous sequence collapses to one `?` —
-/// so `text_w_max` cells of 4-byte code points is a safe ceiling.
+/// Scratch for one text line: `tty.fitted` cuts to what the buffer holds, and
+/// a code point takes at most four bytes.
 const TextBuf = [4 * text_w_max]u8;
 
 /// How the art and its two text lines are arranged.
 pub const Layout = enum {
-    /// Art over the text, both centred. For a plate in its own narrow
-    /// column beside the chart, where width is what is scarce.
+    /// Art over the text, both centred: for a plate in a column of its own,
+    /// where width is scarce.
     stacked,
-    /// Art with the text beside it. For the plate sitting in the slack
-    /// above the number, where the scarce thing is rows and the mark
-    /// should hug the figure it credits rather than float two rows off
-    /// it.
+    /// Art with the text beside it: for a plate above the number, where rows
+    /// are scarce.
     beside,
 };
 
 /// Cells between the art and text set beside it.
 const beside_gap: usize = 2;
-/// Least text worth setting beside the art. Below this the layout is
-/// not a credit, it is a smear, and the caller should pick `stacked`
-/// or drop the plate.
+/// Least cells of text worth setting beside the art. With fewer the caller
+/// picks `stacked` or drops the plate.
 pub const beside_text_min: usize = 8;
 
 pub const Credit = struct {
     mark: Mark,
     layout: Layout = .stacked,
-    /// A smaller cut of the same mark, for when the headline digits are
-    /// at single size and `mark` would tower over them. Null for marks
-    /// with no legible smaller bake — they are dropped instead.
+    /// A smaller cut of the same mark, for when `mark` would tower over the
+    /// headline digits. Null for a mark with none, which is then dropped.
     mark_sm: ?Mark = null,
     /// `Neutrino-0.6B` — the headline, brightest row.
     model: []const u8,
     /// `Example · Q4_K_M` — who made it and at what precision.
     detail: []const u8,
 
-    /// The largest cut of this mark within `max_art_rows`, or null if
-    /// even the smallest is too tall.
-    ///
-    /// Shrinking beats dropping. The proportion rule exists so the logo
-    /// never overpowers the number, and on a terminal too narrow for
-    /// double-size digits that ceiling is only five rows — which the
-    /// preferred cut exceeds, so enforcing the rule by dropping alone
-    /// meant `--logo` drew nothing at all below 200 columns.
+    /// The largest cut of this mark within `max_art_rows`, or null if even
+    /// the smallest is too tall. Below 200 columns the digits are at single
+    /// size and allow five rows of art, less than most marks need.
     pub fn forDigits(self: Credit, max_art_rows: usize) ?Credit {
         if (self.mark.rows() <= max_art_rows) return self;
         const small = self.mark_sm orelse return null;
@@ -113,19 +93,14 @@ pub const Credit = struct {
     pub fn rows(self: Credit) usize {
         return switch (self.layout) {
             .stacked => self.mark.rows() + gap_rows + text_rows,
-            // The text is set inside the art's own height, so a beside
-            // plate is exactly as tall as its mark — three rows shorter
-            // than the stacked form, which is most of why it fits in
-            // the slack over the number.
             .beside => @max(self.mark.rows(), text_rows),
         };
     }
 };
 
-/// Write row `r` of the plate into `lw`, padded to exactly `plate_w`
-/// cells so whatever follows on the line still starts in column.
-/// Rows past the plate's height emit blanks, since the hero band is
-/// usually taller than the plate.
+/// Write row `r` of the plate into `lw`, padded to exactly `plate_w` cells so
+/// that whatever follows on the line starts in its column. A row past the
+/// plate's height is blank.
 pub fn writeRow(lw: anytype, c: Credit, plate_w: usize, r: usize) !void {
     const start = tui.cell.width(lw.buffered());
     if (c.layout == .beside) {
@@ -136,9 +111,6 @@ pub fn writeRow(lw: anytype, c: Credit, plate_w: usize, r: usize) !void {
 
     const art_rows = c.mark.rows();
     if (r < art_rows) {
-        // Art is centred over the text rather than flush left: a
-        // narrow mark hard against the chart edge reads as an
-        // accident, not a plate.
         try tui.padWidth(lw, centreOffset(c.mark.cols(), plate_w));
         try c.mark.writeRow(lw, r);
     } else if (r >= art_rows + gap_rows) {
@@ -150,14 +122,11 @@ pub fn writeRow(lw: anytype, c: Credit, plate_w: usize, r: usize) !void {
             const cut = tty.fitted(&text_buf, text, @min(plate_w, text_w_max));
             try tui.padWidth(lw, centreOffset(tui.cell.width(cut), plate_w));
             try lw.writeAll(color);
-            // Already filtered — writing it raw would double-escape.
             try lw.writeAll(cut);
             try lw.writeAll(theme.reset);
         }
     }
 
-    // Pad the plate out to its full width whatever it drew, including
-    // nothing at all.
     try tui.cell.padTo(lw, start + plate_w);
 }
 
@@ -170,8 +139,8 @@ fn writeBesideRow(lw: anytype, c: Credit, start: usize, plate_w: usize, r: usize
 
     const text_top = (art_rows -| text_rows) / 2;
     if (r < text_top or r - text_top >= text_rows) return;
-    // The column may be narrower than the plate asked for; cut the text
-    // rather than overrun, since the art is the part that cannot flex.
+    // The column may be narrower than the plate asked for. Only the text can
+    // be cut.
     const room = plate_w -| (art_w + beside_gap);
     if (room == 0) return;
 
@@ -180,7 +149,6 @@ fn writeBesideRow(lw: anytype, c: Credit, start: usize, plate_w: usize, r: usize
     const color = if (i == 0) theme.text else theme.sub;
     var text_buf: TextBuf = undefined;
     const cut = tty.fitted(&text_buf, text, @min(room, text_w_max));
-    // Absolute column: the plate does not necessarily begin at zero.
     try tui.cell.padTo(lw, start + art_w + beside_gap);
     try lw.writeAll(color);
     try lw.writeAll(cut);
@@ -215,8 +183,6 @@ test "the plate is as wide as its widest line, art included" {
 }
 
 test "every row is padded to the plate width, drawn or not" {
-    // The hero writes row-major, so a plate row that came up short
-    // would shift whatever is drawn after it on that line.
     const c = testCredit();
     const plate_w = c.width();
     var r: usize = 0;
@@ -229,8 +195,7 @@ test "every row is padded to the plate width, drawn or not" {
 }
 
 test "a plate row respects a caller's existing column" {
-    // `padTo` works in absolute columns, so the plate has to measure
-    // from wherever the line already is rather than from zero.
+    // `padTo` takes a column of the line, not of the plate.
     const c = testCredit();
     var buf: [4096]u8 = undefined;
     var w: std.Io.Writer = .fixed(&buf);
@@ -251,10 +216,8 @@ test "an overlong model name is cut rather than widening the plate" {
 }
 
 test "control bytes in credit text cannot widen the plate" {
-    // `cell.width` skips CSI sequences, but `sanitize.write` turns the
-    // ESC into a visible `?`. Measuring before filtering therefore
-    // under-counts, and the emitted row comes out wider than the plate
-    // it was centred in — which shifts every column after it.
+    // `cell.width` counts an escape as no cells, and sanitizing it leaves a
+    // `?` that takes one.
     var c = testCredit();
     c.model = "\x1b[31mowned\x1b[0m";
     c.detail = "\x1b]0;title\x07x";
@@ -270,10 +233,6 @@ test "control bytes in credit text cannot widen the plate" {
 }
 
 test "a mark too tall for the digits shrinks before it is dropped" {
-    // The regression this pins: enforcing the proportion rule by
-    // dropping alone meant `--logo` drew nothing below 200 columns,
-    // because that is where the headline digits fall to single size and
-    // the ceiling with them.
     const tall = Mark{ .bitmap = .{ .w = 4, .h = 14, .px = &(.{tui.logo.transparent} ** 56) } }; // 7 rows
     const small = Mark{ .bitmap = .{ .w = 4, .h = 10, .px = &(.{tui.logo.transparent} ** 40) } }; // 5 rows
 
@@ -290,8 +249,6 @@ test "a mark too tall for the digits shrinks before it is dropped" {
     // Tighter than even the small cut: nothing is drawn.
     try testing.expect(c.forDigits(4) == null);
 
-    // A mark with no small cut is dropped at the first ceiling it
-    // exceeds.
     var no_small = c;
     no_small.mark_sm = null;
     try testing.expect(no_small.forDigits(7) != null);
@@ -308,9 +265,7 @@ test "a beside plate sets its text next to the art, not under it" {
         c.width(),
     );
 
-    // Every row is padded to the plate width, from wherever the line
-    // already was — the art cannot flex, so a column that starts late
-    // must not shift it.
+    // Every row is padded to the plate width, from wherever the line was.
     const plate_w = c.width();
     for ([_]usize{ 0, 9 }) |indent| {
         var r: usize = 0;
@@ -325,8 +280,6 @@ test "a beside plate sets its text next to the art, not under it" {
 }
 
 test "a beside plate cuts its text when the column is short" {
-    // The art is fixed; the text is what gives. Overrunning here would
-    // push the chart column out of line on every row of the plate.
     var c = testCredit();
     c.layout = .beside;
     const narrow = c.mark.cols() + beside_gap + 4;

@@ -7,13 +7,10 @@ pub const Named = struct {
     /// What `--logo` matches on: lowercase, no spaces.
     id: []const u8,
     label: []const u8,
-    /// Plate size, for sitting beside the hero without competing with
-    /// the number. Null when the mark has no art small enough to sit
-    /// there at all.
+    /// The cut that goes beside headline digits of double size. Null when the
+    /// mark has none small enough, and `--logo` refuses it.
     plate: ?Mark,
-    /// A smaller cut still, for terminals too narrow for the
-    /// double-size headline digits, where `plate` would overpower a
-    /// five-row number. Null when no smaller rendition is available.
+    /// A smaller cut, for digits of single size. Null when there is none.
     plate_sm: ?Mark = null,
 };
 
@@ -27,9 +24,7 @@ pub fn byName(id: []const u8) ?Named {
     return null;
 }
 
-/// Comma-separated available identifiers for command-line diagnostics.
-/// Only ids that can actually be drawn on a plate, since that is the
-/// only thing `--logo` does.
+/// The ids `--logo` takes, separated by commas.
 pub fn writeIds(w: anytype) !void {
     var first = true;
     for (catalog) |n| {

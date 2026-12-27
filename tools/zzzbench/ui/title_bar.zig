@@ -1,18 +1,6 @@
-//! The single title row: `zzzbench · device / soc / model` on the
-//! left, a status chip and the run clock right-aligned. The three `z`s
-//! carry the icon's neon ramp — see `writeWordmark` for why that is
-//! text and not block art.
-//!
-//! The left half is identity — who is running what — and identity
-//! does not change when a run starts or stops, so its colours do not
-//! either. Only the chip and the clock on the right track state.
-//!
-//! This was state-dependent twice over and wrong both times: first
-//! the whole bar dimmed unless a run was actively decoding, which
-//! left a finished run — the frame that gets screenshotted — as the
-//! least legible one; then it dimmed only before the first run, which
-//! still meant the wordmark and model name "switched on" partway
-//! through a session.
+//! The single title row: `zzzbench · device / soc / model` on the left, a
+//! status chip and the run clock on the right. Only the right side follows the
+//! run; what is running on what keeps its colours whatever the run does.
 
 const std = @import("std");
 const proto = @import("proto");
@@ -40,8 +28,6 @@ pub fn render(
     try lw.print("{s} {s}", .{ theme.margin_pad, theme.bold });
     try writeWordmark(&lw);
     try lw.writeAll(theme.reset);
-    // Every name past this point came off the wire — filtered, never
-    // printed raw. See tui/sanitize.zig.
     if (device.len > 0) try writeSegment(&lw, "·", theme.sub, device);
     if (soc.len > 0) try writeSegment(&lw, "/", theme.sub, soc);
     if (engine.model.len > 0) try writeSegment(&lw, "/", theme.accent, engine.model);
@@ -56,13 +42,8 @@ pub fn render(
     const st_w = tui.cell.width(st);
     const right_edge = theme.margin + content_w;
 
-    // Configuration, not run state: it does not switch on when a run
-    // starts, so it belongs on the identity half of the bar. Measured
-    // before it is written — a title bar that overruns its width does
-    // not get clipped by the canvas, it *wraps*, which pushes every
-    // row below it past the height `draw` already promised.
-    // Sized for the text plus its SGR escapes, which are ~19 bytes
-    // apiece in truecolor.
+    // Left out when it does not fit beside the status. The buffer also holds
+    // the colours, about 19 bytes each.
     var policy_buf: [160]u8 = undefined;
     var pw: std.Io.Writer = .fixed(&policy_buf);
     if (policy) |p| {
@@ -84,38 +65,16 @@ pub fn render(
     try canvas.row(tui.cell.truncate(lw.buffered(), right_edge));
 }
 
-/// Whether the devices in a race are running the same model.
-///
-/// Only `same` licenses a claim of comparability, and only `differ`
-/// contradicts one. `unknown` is the common case early in a session,
-/// before every probe has sent its `Hello`.
+/// Whether the devices in a race are running the same model. `unknown` until
+/// every probe has sent its `Hello`.
 pub const ModelAgreement = enum { unknown, same, differ };
 
-/// The race variant: `zzzbench · 3 devices / model`, with what is
-/// actually known about the comparison where the single-device bar
-/// puts its clock.
+/// The race variant: `zzzbench · 3 devices / model`, and on the right whether
+/// the devices run the same model, which each probe's `Hello` tells. It claims
+/// nothing about the prompt: a probe does not say what it was given.
 ///
-/// The device name is gone because there is no primary device in this
-/// layout — naming one would contradict the point of it.
-///
-/// It said `same model · same prompt` before, and asserted both. It
-/// checked neither. Model agreement is now computed from the `Hello`
-/// each probe sends and reported as what it is, including `models
-/// differ` in orange when they do — a ranking of devices running
-/// different models is not a ranking, and the header is the only place
-/// that can say so. The prompt claim is gone entirely rather than
-/// softened: `RunRequest` carries no prompt, so each probe runs
-/// whatever it was configured with and nothing on the wire could
-/// establish they match. A condition that cannot be checked should not
-/// be printed beside a result.
-///
-/// `shown` is how many columns actually fit. When it is fewer than
-/// `devices` the bar says so: a race that quietly leaves a competitor
-/// out reads as a complete result that happens to be wrong, and the
-/// count in this very header is what makes the omission detectable.
-/// No `ui`, unlike the single-device bar: that one needs the session
-/// to know whether the probe is reconnecting, whereas here every column
-/// carries its own status chip and the bar has no state left to report.
+/// `shown` is how many of the `devices` have a column; the bar says when that
+/// is not all of them. Each column carries its own status chip.
 pub fn renderRace(
     canvas: *tui.Canvas,
     devices: usize,
@@ -153,19 +112,9 @@ pub fn renderRace(
     try canvas.row(tui.cell.truncate(lw.buffered(), right_edge));
 }
 
-/// `zzzbench` with the three `z`s carrying the icon's neon ramp.
-///
-/// The mark is text rather than block art on purpose. The zzz icon
-/// is a picture of the letters `ZZZ`, and one row of a title bar is two
-/// subpixels tall — the art renders as solid noise there, and needs
-/// about eleven rows before it reads at all. The terminal already draws
-/// letters perfectly at one row, so what is worth carrying up here is
-/// the colour ramp, which is the part of the mark that is actually its
-/// own.
-///
-/// Shared rather than private so every full-screen the bench owns —
-/// the dashboard, the device picker, the model picker, the sync
-/// screen — opens on the same ramp instead of reinventing a header.
+/// `zzzbench` with its three `z`s in the icon's colours, as every full screen
+/// opens. It is text because block art of the icon needs about eleven rows to
+/// be legible.
 pub fn writeWordmark(lw: anytype) !void {
     for (theme.logo) |colour| try lw.print("{s}z", .{colour});
     try lw.print("{s}bench", .{theme.accent});
@@ -177,12 +126,11 @@ fn writeSegment(lw: anytype, sep_glyph: []const u8, text_color: []const u8, text
     try tui.sanitize.write(lw, text);
 }
 
-/// `● prefill` / `● decoding` while a run is live, `✓ complete` once
-/// one has finished with a result, `✗ no result` when it ended
-/// without one, `○ idle` before any, or `○ reconnecting` while the
-/// primary probe is down — which outranks all of them, since a stale
-/// reading matters more than what produced it.
-pub fn writeStatusChip(lw: anytype, engine: engine_mod.Engine, ui: *UiState) !void {
+/// `● prefill` or `● decoding` while a run is live, `✓ complete` or
+/// `✗ no result` once it has ended, and `○ idle` before any. `○ reconnecting`
+/// replaces them all while the primary probe is down, since the readings
+/// beside it are then old.
+fn writeStatusChip(lw: anytype, engine: engine_mod.Engine, ui: *UiState) !void {
     if (ui.isDisconnected()) {
         try lw.print("{s}○ reconnecting{s}", .{ theme.red, theme.reset });
         return;
@@ -195,19 +143,12 @@ pub fn writeStatusChip(lw: anytype, engine: engine_mod.Engine, ui: *UiState) !vo
     }
 }
 
-/// Time to the right of the chip: how long the run has taken, or is
-/// taking. Before any run there is no duration to report, so the slot
-/// says what the bench is doing instead.
-///
-/// The clock is the engine's own decode elapsed, not the probe's
-/// uptime. It used to be the latter, which put a number beside the
-/// model name that had nothing to do with the run.
+/// How long the run has taken or is taking, by the engine's own count of its
+/// decode time, or `monitoring` before there is a duration to show.
 fn writeClock(lw: anytype, engine: engine_mod.Engine, ui: *UiState) !void {
     if (ui.isDisconnected()) return;
     switch (engine.progress.state()) {
         .never_ran => try lw.print("   {s}monitoring{s}", .{ theme.label, theme.reset }),
-        // A run that never started has no duration to report; one
-        // that died partway does, and it is worth seeing.
         .failed => if (engine.progress.elapsed_ns == 0) {
             try lw.print("   {s}monitoring{s}", .{ theme.label, theme.reset });
         } else {
@@ -249,16 +190,12 @@ test "the status chip distinguishes prefill from decode" {
 }
 
 test "a finished run is complete, not idle" {
-    // These were one state, and a capture of a finished run said
-    // `○ idle` beside numbers that had just been measured.
     var ui = UiState{};
     var buf: [128]u8 = undefined;
     const done = try chipFor(&buf, .{
         .have_report = true,
         .phase = engine_mod.phase_done,
-        // A completed run has tokens behind its rate — a report with a
-        // rate and no tokens is a division, not a measurement, and now
-        // reads as failed.
+        // A rate with no tokens behind it reads as a failed run.
         .token_index = 32,
         .decode_tok_s = 59.44,
     }, &ui);
@@ -305,7 +242,6 @@ test "the clock shows the run's own elapsed time, not the probe's" {
     try writeClock(&w, engine, &ui);
     try std.testing.expect(std.mem.indexOf(u8, w.buffered(), "41.6 s") != null);
 
-    // Nothing run yet: there is no duration to report.
     var buf2: [128]u8 = undefined;
     var w2: std.Io.Writer = .fixed(&buf2);
     try writeClock(&w2, .{ .name = "zzz", .tok_s = 0 }, &ui);
@@ -313,10 +249,6 @@ test "the clock shows the run's own elapsed time, not the probe's" {
 }
 
 test "identity is coloured the same in every run state" {
-    // The wordmark and the model name used to switch on partway
-    // through a session — dim until something had run, gold after.
-    // Identity does not depend on run state, so neither do its
-    // colours; only the chip and clock to the right move.
     var hello = proto.Hello{};
     const dev = "Pixel 8";
     @memcpy(hello.device_name[0..dev.len], dev);
@@ -341,8 +273,6 @@ test "identity is coloured the same in every run state" {
         try render(&canvas, &hello, engine, .{ .policy = .{} }, &ui, 120);
         const text = out.buffered();
 
-        // The wordmark's ramp is part of identity too, so it is fixed
-        // across states along with everything else on the left.
         inline for (theme.logo) |colour| {
             try std.testing.expect(std.mem.indexOf(u8, text, colour ++ "z") != null);
         }
@@ -354,23 +284,20 @@ test "identity is coloured the same in every run state" {
 }
 
 test "the wordmark still measures eight cells" {
-    // The ramp is three SGRs inside a word, and `cell.width` has to see
-    // through them: the bar right-aligns its chip against this
-    // measurement, so a wordmark that measured wide would push the
-    // clock off the edge.
+    // The chip is right-aligned against this width, which must not count the
+    // colours.
     var buf: [256]u8 = undefined;
     var w: std.Io.Writer = .fixed(&buf);
     try writeWordmark(&w);
     try std.testing.expectEqual(@as(usize, "zzzbench".len), tui.cell.width(w.buffered()));
 }
 
-test "the wordmark colours each z and neither of the others" {
+test "the wordmark colours each z, and the rest in the accent" {
     var buf: [256]u8 = undefined;
     var w: std.Io.Writer = .fixed(&buf);
     try writeWordmark(&w);
     inline for (theme.logo) |colour| {
         try std.testing.expect(std.mem.indexOf(u8, w.buffered(), colour) != null);
     }
-    // `bench` is the accent, as the whole word used to be.
     try std.testing.expect(std.mem.indexOf(u8, w.buffered(), theme.accent ++ "bench") != null);
 }

@@ -1,21 +1,12 @@
-//! Every full-screen frame the bench draws that is not the dashboard:
-//! the device list, the model list, and the sync screen that replaces
-//! the model list while a chosen model is hashed, uploaded, verified.
+//! The full screens that are neither the dashboard nor a comparison: the
+//! device list, the model list, the run parameters, and the sync screen that
+//! replaces the model list while a chosen model is hashed, uploaded and
+//! verified. Syncing blocks, for tens of seconds with a large model, so a
+//! frame is drawn before each of its phases and as an upload grows.
 //!
-//! All of them draw through the same canvas, gutter, and palette as
-//! the dashboard, so a picker does not drop the operator out of the
-//! bench's visual language into raw terminal output. That was the
-//! first cut and it looked like a different program.
-//!
-//! The sync screen exists because model sync blocks. A 500 MiB push
-//! plus an on-device SHA-256 is tens of seconds during which the
-//! picker used to sit frozen on screen with the cursor still on the
-//! row — indistinguishable from a hang. Every phase renders a frame
-//! before it starts work, and the upload polls the growing remote
-//! file so the bar actually moves.
-//!
-//! The embedded model and Compare screens use dashboard stdout. The
-//! startup device screen uses stderr so `zzzbench | tee` still works.
+//! The screens opened from the dashboard are drawn on stdout, as it is. The
+//! device screen at startup is drawn on stderr, so that `zzzbench | tee`
+//! works.
 
 const std = @import("std");
 const tui = @import("tuiz");
@@ -30,7 +21,7 @@ const tty = @import("../tty.zig");
 
 /// Rows the picker spends on chrome: title, blank, column header,
 /// rule, then the blank + selection explanation + legend under the list.
-pub const picker_chrome_rows: usize = 7;
+const picker_chrome_rows: usize = 7;
 
 const frame_buf_size: usize = 64 * 1024;
 
@@ -55,9 +46,7 @@ fn view() tui.Viewport {
     );
 }
 
-/// Model rows a terminal of this height can show at once. A Hugging
-/// Face cache holds more GGUFs than a terminal has lines, and a list
-/// that runs off the top takes the cursor with it.
+/// How many of `count` models a terminal of this height can show at once.
 pub fn visibleRows(count: usize) usize {
     const rows = view().rowsOr(24);
     if (rows <= picker_chrome_rows + 1) return 1;
@@ -66,14 +55,14 @@ pub fn visibleRows(count: usize) usize {
 
 /// First row of the window that keeps `cursor` on screen, scrolling
 /// only when the cursor would otherwise leave it.
-pub fn windowStart(cursor: usize, count: usize, visible: usize) usize {
+fn windowStart(cursor: usize, count: usize, visible: usize) usize {
     if (visible >= count) return 0;
     const half = visible / 2;
     if (cursor < half) return 0;
     return @min(cursor - half, count - visible);
 }
 
-pub fn drawPicker(
+fn drawPicker(
     models: []const catalog.Model,
     cursor: usize,
     visible: usize,
@@ -84,8 +73,7 @@ pub fn drawPicker(
     try canvas.home();
     try header(&canvas, "select model");
 
-    // The two leading spaces are the cursor marker's column, so the
-    // header sits over the fields rather than two cells left of them.
+    // The two leading spaces are the cursor marker's column.
     var lw: std.Io.Writer = .fixed(&canvas.scratch);
     try lw.print("{s}  {s}{s: <31}{s: <9}{s: <14}{s: >11}   {s}{s}", .{
         theme.margin_pad,
@@ -136,9 +124,6 @@ fn modelRow(canvas: *tui.Canvas, model: catalog.Model, on_cursor: bool, content_
     var arch_buf: [64]u8 = undefined;
     var lw: std.Io.Writer = .fixed(&canvas.scratch);
 
-    // The cursor row is the only place the accent appears in this
-    // frame, so the eye lands on it without a highlight bar fighting
-    // the dashboard's flat background.
     const unavailable = model.unavailableReason() != null;
     const name_color = if (unavailable) theme.disabled else if (on_cursor) theme.accent else theme.text;
     const rest_color = if (unavailable) theme.disabled else if (on_cursor) theme.sub else theme.mid;
@@ -164,9 +149,9 @@ fn modelRow(canvas: *tui.Canvas, model: catalog.Model, on_cursor: bool, content_
     try canvas.row(tui.cell.truncate(lw.buffered(), theme.margin + content_w));
 }
 
-/// Rows the device list spends on chrome. One more than the model
-/// list: unusable devices get a footnote under the legend.
-pub const device_chrome_rows: usize = 7;
+/// The same for the device list, whose explanation or footnote stands under
+/// the legend.
+const device_chrome_rows: usize = 7;
 
 /// One line of the device list: a device, or the header of the SSH config
 /// group, whose members follow it while it is open.
@@ -372,6 +357,7 @@ fn groupSummary(list: DeviceList, buf: []u8) []const u8 {
         queued += @intFromBool(std.mem.eql(u8, candidate.transport_state, device.state_queued));
         picked += @intFromBool(isPicked(list.picked, index));
     }
+    // What `buf` cannot hold is left out.
     var w: std.Io.Writer = .fixed(buf);
     w.print("{d} host{s}", .{ list.group_len, if (list.group_len == 1) "" else "s" }) catch {};
     if (ready > 0) w.print(" · {d} ready", .{ready}) catch {};
@@ -445,9 +431,6 @@ fn deviceFooter(canvas: *tui.Canvas, any_unusable: bool, explanation: ?[]const u
         var safe: [256]u8 = undefined;
         try note.print("{s}{s}{s}{s}", .{ theme.margin_pad, theme.sub, tui.sanitize.into(&safe, text), theme.reset });
     } else {
-        // Unusable rows stay on screen rather than being filtered out, so
-        // the phone on the desk is visible with its reason attached. Say
-        // what the dash means, or it reads as a rendering glitch.
         try note.print("{s}{s}dimmed rows cannot be selected — see STATE{s}", .{
             theme.margin_pad,
             theme.faint,
@@ -582,15 +565,11 @@ const param_col_w: usize = 13;
 /// Cells before the first column: the gutter and the cursor marker.
 const param_lead_w: usize = theme.margin + 2;
 
-/// Device columns that fit, ALL included. Five devices at 13 cells
-/// apiece plus the label column is 102 cells, which wraps on the
-/// 86-column fallback and on plenty of real terminals — and a wrapped
-/// row in the alternate screen corrupts every row below it.
-pub fn paramColumns(devices: usize, content_w: usize) usize {
+/// Device columns that fit, ALL included. Five devices and the label column
+/// need 102 cells.
+fn paramColumns(devices: usize, content_w: usize) usize {
     const room = (theme.margin + content_w) -| (param_lead_w + param_label_w);
     const fits = room / param_col_w;
-    // ALL is not optional: it is the column that writes to every
-    // device, and a grid without it cannot express the common case.
     if (fits <= 1) return 1;
     return @min(fits, devices + 1);
 }
@@ -613,19 +592,14 @@ pub fn renderParams(
     try tty.write(out.buffered());
 }
 
-/// The run-parameter grid: one row per field, one column per device,
-/// plus a leading ALL column that writes to every device at once.
-///
-/// ALL is first because it is the common case — the same thread count
-/// everywhere — and because it makes the *disagreement* visible: when
-/// devices differ on a field, ALL shows `—` rather than one device's
-/// value standing in for the set.
-pub fn drawParams(
+/// The run-parameter grid: one row per field, one column per device, and a
+/// leading ALL column that writes to every device at once. Where the devices
+/// differ on a field, ALL shows `—`.
+fn drawParams(
     labels: []const []const u8,
     policies: []const run_policy.RunPolicy,
-    /// Whether each device's policy actually reaches it. A probe still
-    /// using fixed-size `RunRequest` runs its own startup settings,
-    /// so its column is marked rather than presented as in force.
+    /// Whether each device's policy reaches it (`Session.policyManaged`). The
+    /// column of one it does not reach is drawn as not in force.
     managed: []const bool,
     field: usize,
     column: usize,
@@ -657,7 +631,6 @@ pub fn drawParams(
     }
 
     try canvas.blank();
-    // A selection may affect only part of the engine; keep the limitation visible.
     var any_pinned = false;
     for (policies[0..@min(shown_devices, policies.len)]) |policy| {
         if (policy.kernel != .auto) any_pinned = true;
@@ -686,8 +659,7 @@ pub fn drawParams(
         });
         try canvas.row(tui.cell.truncate(note.buffered(), budget));
     }
-    // Same rule the race header follows: a screen that quietly leaves
-    // a device out reads as the whole set.
+    // As in the race header, devices without a column are counted.
     if (shown_devices < policies.len) {
         var note: std.Io.Writer = .fixed(&canvas.scratch);
         try note.print("{s}{s}{d} of {d} devices shown — widen the terminal to edit the rest{s}", .{
@@ -737,9 +709,7 @@ fn paramRow(
     try padded(&lw, field.label(), param_label_w);
 
     var value_buf: [24]u8 = undefined;
-    // ALL: the shared value, or a dash when the devices disagree. A
-    // dash is the honest answer — printing the first device's number
-    // would claim a uniformity that is not there.
+    // ALL: the shared value, or a dash when the devices disagree.
     const shared: ?u32 = blk: {
         if (policies.len == 0) break :blk null;
         const first = policies[0].get(field);
@@ -762,16 +732,14 @@ fn paramRow(
 }
 
 fn writeCell(lw: *std.Io.Writer, text: []const u8, selected: bool, in_force: bool) !void {
-    // An unmanaged column keeps its value — the moment `m` points that
-    // device at a model the number becomes real — but it is drawn back
-    // so it cannot be read as what the device is running.
+    // An unmanaged column keeps its value, which takes effect once `m` gives
+    // the device a model. Until then it is drawn faint.
     const colour = if (!in_force) theme.faint else if (selected) theme.accent else theme.sub;
     try lw.writeAll(colour);
     try rightPadded(lw, text, param_col_w);
 }
 
-/// Right-align `text` inside `cells`, so a column of numbers lines up
-/// on its units digit.
+/// `text` right-aligned in `cells`.
 fn rightPadded(lw: *std.Io.Writer, text: []const u8, cells: usize) !void {
     const w = tui.cell.width(text);
     if (w + 1 < cells) try tui.padWidth(lw, cells - w - 1);
@@ -781,7 +749,7 @@ fn rightPadded(lw: *std.Io.Writer, text: []const u8, cells: usize) !void {
 
 const spinner = [_][]const u8{ "⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏" };
 
-pub fn drawSync(status: model_sync.Status, v: tui.Viewport, out: *std.Io.Writer) !void {
+fn drawSync(status: model_sync.Status, v: tui.Viewport, out: *std.Io.Writer) !void {
     var canvas = tui.Canvas.init(out, theme.margin, theme.canvas_style);
     try canvas.home();
     try header(&canvas, "syncing model");
@@ -826,16 +794,14 @@ pub fn drawSync(status: model_sync.Status, v: tui.Viewport, out: *std.Io.Writer)
             theme.reset,
         });
     } else if (status.total_bytes > 0) {
-        // Size known, progress not: an on-device hash is opaque until
-        // it returns. Say the size rather than draw a fake bar.
+        // The size is known but not the progress: a device says nothing of a
+        // hash until it is done.
         try bar.print("{s}{Bi:.2}{s}", .{ theme.faint, status.total_bytes, theme.reset });
     }
     try canvas.row(bar.buffered());
     try canvas.blank();
 
-    // No key legend here, and that is not an omission: sync blocks, so
-    // nothing is reading the keyboard. Promising a cancel key the
-    // screen cannot honour would be worse than saying nothing.
+    // No keys are listed: syncing blocks, and nothing reads the keyboard.
     var note: std.Io.Writer = .fixed(&canvas.scratch);
     try note.print("{s}{s}the dashboard comes back when this finishes{s}", .{
         theme.margin_pad,
@@ -867,9 +833,8 @@ fn writeKey(lw: anytype, key: []const u8, action: []const u8) !void {
     });
 }
 
-/// Write `text` and pad to `cells`, truncating nothing — an
-/// over-long name pushes the rest of the row rather than being cut,
-/// since a silently trimmed model name reads as a different model.
+/// Writes `text` padded to `cells`. A longer one pushes the rest of the row: a
+/// model name cut short reads as another model's.
 fn padded(lw: *std.Io.Writer, text: []const u8, cells: usize) !void {
     try lw.writeAll(text);
     const w = tui.cell.width(text);
@@ -877,7 +842,6 @@ fn padded(lw: *std.Io.Writer, text: []const u8, cells: usize) !void {
 }
 
 test "the window scrolls only once the cursor would leave it" {
-    // Everything fits: no scrolling, ever.
     try std.testing.expectEqual(@as(usize, 0), windowStart(0, 4, 10));
     try std.testing.expectEqual(@as(usize, 0), windowStart(3, 4, 10));
 
@@ -885,8 +849,7 @@ test "the window scrolls only once the cursor would leave it" {
     try std.testing.expectEqual(@as(usize, 0), windowStart(0, 40, 10));
     try std.testing.expectEqual(@as(usize, 0), windowStart(4, 40, 10));
     try std.testing.expectEqual(@as(usize, 15), windowStart(20, 40, 10));
-    // Wrapping to the last entry pins the window to the end rather
-    // than scrolling past it.
+    // The last entry, to which the cursor wraps.
     try std.testing.expectEqual(@as(usize, 30), windowStart(39, 40, 10));
 }
 
@@ -1115,12 +1078,9 @@ test "comparison picker frame scrolls without wrapping narrow or short terminals
 }
 
 test "the params grid never draws more columns than fit" {
-    // Five devices at 13 cells apiece plus the label column needs 102;
-    // the fallback viewport is 86 wide.
     try std.testing.expectEqual(@as(usize, 6), paramColumns(5, 200));
     try std.testing.expect(paramColumns(5, 86) < 6);
-    // ALL survives even a viewport that fits nothing else, because it
-    // is the column that writes to every device.
+    // ALL is there even when nothing else fits.
     try std.testing.expectEqual(@as(usize, 1), paramColumns(5, 10));
     // Never more columns than there are devices to fill them.
     try std.testing.expectEqual(@as(usize, 2), paramColumns(1, 200));
@@ -1143,10 +1103,7 @@ test "a params frame stays inside its viewport with five devices" {
     while (lines.next()) |line| {
         widest = @max(widest, tui.cell.width(line));
     }
-    // A row wider than the viewport wraps, and a wrapped row in the
-    // alternate screen corrupts every row under it.
     try std.testing.expect(widest <= theme.margin + v.content_w);
-    // And it says so rather than silently dropping the devices.
     try std.testing.expect(std.mem.indexOf(u8, out.buffered(), "devices shown") != null);
 }
 
@@ -1169,7 +1126,6 @@ test "the kernel row renders as a name, not a tag number" {
     try std.testing.expect(std.mem.indexOf(u8, frame, "sdot") != null);
     // A selection must carry the supplied-engine scope warning.
     try std.testing.expect(std.mem.indexOf(u8, frame, "Scope depends on the supplied engine") != null);
-    // The three numeric rows are still there beside it.
     try std.testing.expect(std.mem.indexOf(u8, frame, "threads") != null);
 }
 
