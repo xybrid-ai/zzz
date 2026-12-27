@@ -77,9 +77,20 @@ Tests use generated model headers, recorded output, fake transports, and local
 sockets. They never need engine or probe binaries, models, devices, or
 credentials — keep it that way.
 
-The repository checks also require every configuration key to have an exact
-row with a nonempty description in the environment table in
-`docs/installation.md`. Tidy recognizes literal reads on `env`, `environ`, and
+The same command runs the repository checks in `tools/tidy.zig`. Each failure
+names the file, the line, and what to do. Fix the cause, not the check. They cover:
+
+- **Reach** — every Zig file is imported from a build root, and every file with
+  tests is listed by a test root
+- **Documents** — build steps, repository paths, and relative links that exist, and
+  a [source map](docs/architecture.md#source-map) that covers all of
+  `tools/zzzbench/`
+- **Configuration** — every key has an exact row with a nonempty description in the
+  environment table in `docs/installation.md`
+- **Code** — terminal output, names, imports, pinned layouts, and unused `pub`, as
+  [Code Style](#code-style) describes
+
+For configuration, tidy recognizes literal reads on `env`, `environ`, and
 `environ_map` receivers and qualified standard-library environment APIs, plus
 all `ZZZBENCH_` and `XDG_` string keys, including keys passed through constants
 or helpers. Keep new keys literal: computed names and other receiver aliases
@@ -117,17 +128,90 @@ evidence when a change affects it.
 
 ## Code Style
 
-**Zig:** `zig fmt` formatting and standard library naming (`camelCase` functions,
-`snake_case` variables, `PascalCase` types). Tests live next to the code they
-cover; register new test files in `tools/zzzbench/tests.zig`.
+When goals conflict, safety comes first, performance second, and developer
+experience third. The rules marked *checked* fail `zig build test`; a reviewer looks
+for the rest. The places that still differ are listed under
+[Known Limits](docs/architecture.md#known-limits).
 
-**Parsers and protocols:** test invalid input and incomplete runs. A failed
-process must never become a successful benchmark sample.
+**Ownership**
 
-**UI:** screens render through `tuiz`. The dashboard snapshot in
-`tools/zzzbench/ui/testdata/dashboard.golden` pins the exact output — after an
-intended visual change, run `zig build update-golden` and review the diff before
-committing it.
+- Say in the doc comment who allocates, who frees, and, for a slice or pointer that
+  is borrowed, what makes it invalid.
+- Put `defer` beside a temporary and `errdefer` beside each acquisition that a later
+  failure must undo. Reserve room in a collection before handing it something owned.
+- Take the allocator as a parameter: an arena for what lives as long as the result,
+  a general-purpose one for what is freed on return.
+
+**Bounds**
+
+- Give every request, queue, buffer, retry, and wait a limit, and say what happens
+  there: an error with a name, or a gap that is shown. Never cut something short
+  silently.
+- Start child processes through `tools/zzzbench/process.zig`, which limits their time
+  and output and always ends them.
+
+**Validation**
+
+- Check lengths, enum values, offsets, and number conversions from outside before
+  using them. Malformed input is an error; an assertion is for what the code itself
+  guarantees.
+- Running out of memory or being canceled is neither malformed input nor "nothing
+  found". Return it as it is.
+- A failed process or an incomplete run must never become a successful benchmark
+  sample.
+
+**Representation**
+
+- Give wire values explicit widths, and pin the size of every `extern struct` in an
+  exported interface at comptime (*checked*). See [shared/AGENTS.md](shared/AGENTS.md)
+  before changing one.
+- Put the unit in the name: `timeout_ms`, `size_bytes`, `elapsed_ns`.
+
+**Costs**
+
+- Keep allocation and copying visible, reuse buffers in loops, and know the most
+  memory a function can hold.
+- Back a claim about speed with a measurement, and keep it apart from the argument
+  that the code is correct.
+
+**Names and imports**
+
+- `zig fmt` formatting, which `zig build ci` checks. `camelCase` functions,
+  `PascalCase` types and functions that return one (*checked*), and `snake_case` for
+  everything else.
+- Import a file as a namespace, or one of its types: `const store =
+  @import("store.zig")`, then `store.open()`. Do not pull a function or value out of
+  it (*checked*).
+- Make a function or value `pub` only when another file uses it (*checked*, by name).
+- Say which thread uses a variable declared outside any function.
+
+**Comments**
+
+- State what the code cannot: an invariant, an owner, an unusual constraint, the
+  reason an error is ignored. Leave out what the next line does and what it used
+  to do.
+
+**Terminal output**
+
+- Reach stdout and stderr only through `tools/zzzbench/tty.zig` (*checked*), which
+  writes exact output and filters diagnostics. Text from a device, engine, file, or
+  argument is untrusted: pass it through `tty.safe`.
+- Screens render through `tuiz`. The dashboard snapshot in
+  `tools/zzzbench/ui/testdata/dashboard.golden` pins the exact output — after an
+  intended visual change, run `zig build update-golden` and review the diff before
+  committing it.
+
+**Tests**
+
+- Tests live next to the code they cover; register new test files in
+  `tools/zzzbench/tests.zig` (*checked*).
+- Watch a regression test fail on the old code first.
+- Test the smallest valid input, the exact limit, and one past it. For parsers and
+  protocols, test invalid input and incomplete runs too.
+- Compare with an expected result that the code under test did not produce, such as
+  literal bytes, and not only with a round trip.
+- Test a failure halfway through whatever acquires several resources, with
+  `failing_allocator.zig` for memory and `failing_io.zig` for files and processes.
 
 ## Adding an Engine Adapter
 

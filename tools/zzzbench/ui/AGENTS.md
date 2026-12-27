@@ -1,7 +1,7 @@
 # Rendering
 
 Screens render into a caller-supplied writer through `tuiz`; only `tty.zig`
-writes to the terminal.
+writes to the terminal, which `zig build test` checks.
 
 - `testdata/dashboard.golden` pins the dashboard bytes across terminal sizes and
   states. After an intended visual change, run `zig build update-golden`, read

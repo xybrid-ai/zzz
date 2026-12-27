@@ -5,9 +5,9 @@ interface in [BINARY_CONTRACT.md](../BINARY_CONTRACT.md)) are exported modules.
 Probes and engines compile against them, so changes must remain compatible with
 separately supplied binaries.
 
-- Fixed-size frames are `extern struct`s with comptime `@sizeOf` checks. Changing
-  a layout requires bumping that frame's `version`; do not edit a size check to
-  make it pass.
+- Fixed-size frames are `extern struct`s with comptime `@sizeOf` checks, and
+  `zig build test` refuses one without. Changing a layout requires bumping that
+  frame's `version`; do not edit a size check to make it pass.
 - Add fields in reserved or padding bytes, gate new behaviour on a
   `*_min_version` constant compared with `Hello.proto_version`, and let readers
   ignore optional fields they do not understand. Never gate on
