@@ -1,33 +1,9 @@
-//! zzzbench — TUI bench client.
-//!
-//! Connects to one or more `zzzprobe` telemetry daemons, renders a
-//! live dashboard, and can ask each probe (or a host-local binary) to
-//! run a benchmark.
-//!
-//! This file is the process: what has to happen before anything else, then
-//! the command line and one switch over the command it asks for. A command
+//! The zzzbench process: what has to happen before anything else, then the
+//! command line and one switch over the command it asks for. A command
 //! returns the status the process ends with; none of them exits.
 //!
-//! Structure:
-//!   cli.zig            argument parsing
-//!   dashboard_command.zig  the dashboard, from the command line to a session
-//!   session/           a running dashboard (see session/session.zig)
-//!   compare_command.zig  headless `compare` and the dashboard's `--vs`
-//!   list_command.zig   `devices`, `models` and `engines`
-//!   open_devices.zig   the devices a command line names or discovers
-//!   host_engine.zig    the engine this computer runs
-//!   ssh_check.zig      `ssh check`, the SSH lifecycle check
-//!   probe_test.zig     --probe-test wire diagnostic
-//!   logos_preview.zig  --logos artwork availability
-//!   wire.zig           socket plumbing + frame extraction
-//!   discovery/         finding devices and setting up their probes
-//!   ui/                everything that draws (see ui/dashboard.zig)
-//!   tuiz package      the reusable terminal toolkit ui/ draws with
-//!
-//! Run:
-//!   # terminal A:
-//!   /absolute/path/to/zzzprobe /tmp/zzzprobe.sock
-//!   # terminal B:
+//! docs/architecture.md says which file holds what. To run it against a probe
+//! already listening on this computer:
 //!   zig build zzzbench -- /tmp/zzzprobe.sock
 
 const std = @import("std");
@@ -51,19 +27,17 @@ const Peer = @import("peer.zig").Peer;
 /// Exits with a `cli.ExitStatus` code. An error nothing below explains is
 /// returned for its trace, which Zig ends with exit 1: a failed run.
 pub fn main(init: std.process.Init) !u8 {
-    // A login's first step on its way to ssh (`ssh_login`), not a bench.
+    // This may be a login's first step on its way to ssh (`ssh_login`).
     ssh_login.terminalTrampoline(init.minimal.args.vector, init.minimal.environ.block.slice.ptr);
     // OpenSSH runs this executable as the askpass program of every ssh the
-    // bench starts (`ssh_askpass`). That run answers and exits before any
-    // of the bench's own setup.
+    // bench starts. That run answers and exits here.
     if (ssh_askpass.active(init.environ_map)) {
         const askpass_args = try init.minimal.args.toSlice(init.arena.allocator());
         ssh_askpass.run(init.environ_map, askpass_args);
     }
     ssh_transport.setIo(init.io);
     ssh_transport.setEnviron(sshEnviron(init));
-    // Last of all, after every session has been closed: each SSH session's
-    // ssh gets a few seconds to leave, so none stays behind on this machine.
+    // After every session is closed, so no ssh stays behind on this computer.
     defer ssh_transport.shutdownAll(ssh_transport.shutdown_wait_ns);
     return @intFromEnum(try bench(init));
 }
@@ -71,9 +45,7 @@ pub fn main(init: std.process.Init) !u8 {
 /// The command itself. Every way out returns a status or an error, never
 /// `std.process.exit`, so what each step opened is closed on the way.
 fn bench(init: std.process.Init) !cli.ExitStatus {
-    // Debug builds get the leak-checking allocator; release builds a fast one.
     const allocator = init.gpa;
-
     const args = try init.minimal.args.toSlice(allocator);
     defer allocator.free(args);
 
@@ -150,9 +122,9 @@ fn testProbes(init: std.process.Init, targets: cli.ProbeTest) !cli.ExitStatus {
     return if (passed) .success else .failed;
 }
 
-/// The one `ssh` every host is reached with, looked up once. False when the
-/// lookup itself failed, which it has reported; a missing or unusable client
-/// is reported by what needs it.
+/// Looks up the one `ssh` every host is reached with. False when the lookup
+/// itself failed, which it has reported; a missing or unusable client is
+/// reported by what needs it.
 fn findSsh(init: std.process.Init) bool {
     const client = ssh_client.Client.init(init.arena.allocator(), init.io, init.environ_map.get("PATH")) catch |err| {
         tty.diag("zzzbench: ssh lookup failed: {s}\n", .{@errorName(err)});
@@ -162,11 +134,11 @@ fn findSsh(init: std.process.Init) bool {
     return true;
 }
 
-/// The environment of every ssh but a login: this one's, with this
-/// executable as the askpass program that answers no question
-/// (`ssh_askpass`). Null when the bench cannot name its own path; ssh then
-/// inherits the environment as it is, and BatchMode still covers the ssh
-/// the bench starts, if not a ProxyJump's hop.
+/// The environment of every ssh but a login: this one's, with this executable
+/// as the askpass program that answers no question (`ssh_askpass`). It lives
+/// in the process arena. Null when the bench cannot name its own path or is
+/// out of memory; ssh then inherits the environment as it is, and BatchMode
+/// still covers the ssh the bench starts, if not a ProxyJump's hop.
 fn sshEnviron(init: std.process.Init) ?*const std.process.Environ.Map {
     var exe_buf: [std.fs.max_path_bytes]u8 = undefined;
     const len = std.process.executablePath(init.io, &exe_buf) catch return null;

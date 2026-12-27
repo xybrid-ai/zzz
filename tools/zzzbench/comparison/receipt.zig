@@ -1,14 +1,7 @@
-//! The audit receipt for one comparison.
-//!
-//! A published number is only worth as much as the evidence that it was
-//! produced the way it claims. Every comparison writes a directory
-//! holding the plan it committed to before the first warm-up, the exact
-//! bytes each process wrote, and the result computed from them — so a
-//! reviewer can re-derive the aggregate, or spot that one arm ran a
-//! different command than the other.
-//!
-//! This is diagnostic evidence, not a canonical benchmark fixture.
-//! Publishing a number still means reviewing the receipt first.
+//! The receipt of one comparison: a directory with the plan, written before
+//! the first warm-up, the exact bytes each process wrote, and the result
+//! computed from them. A reviewer can work out the numbers again from it, and
+//! see which command each engine ran.
 
 const std = @import("std");
 const proto = @import("proto");
@@ -136,8 +129,8 @@ pub const Receipt = struct {
             try writer.print("zzzbench compare: receipt at {f} is incomplete\n", .{root});
     }
 
-    /// Written before the first warm-up: the plan is immutable once a
-    /// measurement has started, and the file is the proof of that.
+    /// Call before the first warm-up: that the file is there by then shows the
+    /// plan was not changed to suit the numbers.
     pub fn writePlan(self: *Receipt, plan: plan_mod.Plan, sources: []const []const u8) error{Canceled}!void {
         try self.save(.plan, json.writePlan, .{ plan, sources });
     }
@@ -225,8 +218,7 @@ pub const Receipt = struct {
     }
 };
 
-/// `<engine>/<round>.stdout`, with the warm-up named as such so a
-/// reader never mistakes it for a measured round.
+/// `<engine>/<round>.stdout` or `.stderr`, with `warmup` for round 0.
 fn createStream(io: std.Io, dir: std.Io.Dir, engine_id: []const u8, round: u8, stream: proto.RawOutput.Stream) !std.Io.File {
     try dir.createDirPath(io, engine_id);
     var path_buf: [std.fs.max_path_bytes]u8 = undefined;
@@ -255,8 +247,7 @@ const testing = std.testing;
 const failing_io = @import("../failing_io.zig");
 const fixture = @import("fixture.zig");
 
-/// A transport that writes one line to each stream, so the receipt's
-/// files can be compared byte for byte.
+/// A transport that writes one line to each stream.
 const EchoTransport = struct {
     fn transport() run.Transport {
         return .{ .context = undefined, .execute = execute };
@@ -342,22 +333,17 @@ test "a comparison leaves a receipt that can be re-derived from" {
 
     const plan_text = try readReceiptFile(receipt.root, "plan.json");
     defer testing.allocator.free(plan_text);
-    // The order is committed to before the first warm-up, so a reviewer
-    // can check the rotation actually happened.
+    // The order of the runs.
     try testing.expect(std.mem.indexOf(u8, plan_text, "\"engine\": \"llamacpp\"") != null);
-    // So are the rules that can void a repetition.
+    // The rules that can void a repetition.
     try testing.expect(std.mem.indexOf(u8, plan_text, "\"conditions\": \"unjudged\"") != null);
     try testing.expect(std.mem.indexOf(u8, plan_text, "\"measured\": false") != null);
     try testing.expect(std.mem.indexOf(u8, plan_text, "hf_secret") == null);
     try testing.expect(std.mem.indexOf(u8, plan_text, "HF_TOKEN=<redacted>") != null);
-    // The safe entry survives in full, so the receipt still says what
-    // the run actually ran with.
     try testing.expect(std.mem.indexOf(u8, plan_text, "LD_LIBRARY_PATH=/lib") != null);
     try testing.expect(std.mem.indexOf(u8, plan_text, "\"binary_sha256\": \"cafe\"") != null);
     try testing.expect(std.mem.indexOf(u8, plan_text, "\"prefill\": \"prefill_tps\"") != null);
 
-    // Raw bytes, per engine, per round — including the warm-up, named so
-    // it cannot be read as a measured round.
     const warmup = try readReceiptFile(receipt.root, "zzz/warmup.stdout");
     defer testing.allocator.free(warmup);
     try testing.expectEqualStrings("{\"prefill_tps\": 100, \"decode_tps\": 10}", warmup);
@@ -561,7 +547,7 @@ test "a receipt never goes into a directory that is there already" {
         made += 1;
         name.* = receipt.root[root.len + 1 ..];
         var expected_buf: [64]u8 = undefined;
-        // The first has the name every receipt used to have.
+        // The first has no number.
         const expected = if (count == 1) "20260826-120000-2a" else try std.fmt.bufPrint(&expected_buf, "20260826-120000-2a-{d}", .{count});
         try testing.expectEqualStrings(expected, name.*);
         try testing.expect(receipt.complete());

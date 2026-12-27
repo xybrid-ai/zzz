@@ -1,12 +1,11 @@
-//! Device identities used when moving a live dashboard into split view.
+//! Which rows of a device list are the same device.
 const std = @import("std");
 const device = @import("discovery/device.zig");
 const picker = @import("device_picker.zig");
 const wire = @import("wire.zig");
 
-/// Keep connected devices first, including manually supplied endpoints.
-/// Discovery can find an already connected phone by its serial while its
-/// forwarded port changes; either the identity or endpoint makes it one row.
+/// The devices of `current`, then those of `discovered` that are not among
+/// them. The list is `arena`'s and borrows the strings of both.
 pub fn merge(arena: std.mem.Allocator, current: []const device.Candidate, discovered: []const device.Candidate) ![]device.Candidate {
     var result: std.ArrayList(device.Candidate) = .empty;
     for (current) |candidate| try result.append(arena, candidate);
@@ -16,6 +15,8 @@ pub fn merge(arena: std.mem.Allocator, current: []const device.Candidate, discov
     return result.toOwnedSlice(arena);
 }
 
+/// The index of the row that is the same device as `wanted`: the one with its
+/// ID, which a phone keeps while its forwarded port changes, or its endpoint.
 pub fn find(candidates: []const device.Candidate, wanted: device.Candidate) ?usize {
     for (candidates, 0..) |candidate, index| {
         if (candidate.platform == wanted.platform and std.mem.eql(u8, candidate.id, wanted.id)) return index;
@@ -38,8 +39,8 @@ pub fn isLoopback(host: ?[]const u8) bool {
     return std.mem.eql(u8, name, "127.0.0.1") or std.mem.eql(u8, name, "localhost") or std.mem.eql(u8, name, "::1");
 }
 
-/// The local runner feeds the primary slot. Race columns are equal, so put
-/// this Mac there regardless of selection order instead of dropping its run.
+/// `selected` with this Mac first, if it is in it: its local runner can run
+/// only as the primary, and the columns of a race are equal.
 pub fn hostFirst(candidates: []const device.Candidate, selected: picker.Selection) picker.Selection {
     var ordered = selected;
     for (selected.indices[0..selected.len], 0..) |index, position| {

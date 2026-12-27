@@ -20,7 +20,7 @@ const Peer = @import("../peer.zig").Peer;
 const Session = @import("session.zig").Session;
 
 pub const RunTest = struct {
-    pub const EngineFixture = struct {
+    const EngineFixture = struct {
         directory: std.testing.TmpDir,
         path: [:0]const u8,
         pub fn deinit(self: *EngineFixture) void {
@@ -47,8 +47,7 @@ pub const RunTest = struct {
         return .{ .directory = directory, .path = path };
     }
 
-    // Encode the public report as a shell printf argument so bench-run
-    // itself owns the pipes and exit status. No subprocess or model.
+    // What the scripted engines print, as an argument of the shell's `printf`.
     pub const final_report: proto.EngineReport = .{
         .phase = engine_mod.phase_done,
         .ts_ns = std.time.ns_per_s,

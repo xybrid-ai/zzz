@@ -10,9 +10,7 @@ const tui = @import("tuiz");
 const result_mod = @import("result.zig");
 const tty = @import("../tty.zig");
 
-/// Human-readable form of the same result. Ratios are printed only
-/// where both arms are complete, so a table can never show a number the
-/// JSON refuses to.
+/// `result` as a table. It has a rate or a ratio only where the JSON has one.
 pub fn write(writer: *std.Io.Writer, result: result_mod.Result) std.Io.Writer.Error!void {
     try writer.writeAll("device   ");
     try tui.sanitize.write(writer, result.device);
@@ -104,8 +102,7 @@ fn writeRate(writer: *std.Io.Writer, value: ?f64) std.Io.Writer.Error!void {
     if (value) |number| {
         try writer.print("{d: >13.2}", .{number});
     } else {
-        // An arm that lost a repetition prints nothing here rather than
-        // a number derived from the repetitions that survived.
+        // The arm lost a repetition, or none of them carried this rate.
         try writer.writeAll("            —");
     }
 }

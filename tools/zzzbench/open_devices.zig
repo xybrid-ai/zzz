@@ -54,9 +54,6 @@ pub fn open(
         };
     }
 
-    // Typed `ssh:` endpoints are set up the way discovery sets up the
-    // hosts it finds: `ssh:HOST` is staged first, and either form can take
-    // a model, since its host is in it.
     for (0..opened.peer_count + 1) |index| {
         const device_endpoint = if (index == 0) &opened.endpoint else &peer_buf[index - 1].endpoint;
         const target: ?*model_sync.Target = if (index < opened.model_target_count) &opened.model_targets[index] else null;
@@ -97,8 +94,8 @@ test "cancelling the device picker is not an error, failing to find a device is"
     }
 }
 
-/// A typed `ssh:` endpoint, set up as discovery sets up a host it finds.
-/// A target discovery already filled is left as it is.
+/// Sets up a typed `ssh:` endpoint as discovery sets up a host it finds. A
+/// target discovery already filled is left as it is.
 fn typedSsh(
     gpa: std.mem.Allocator,
     arena: std.mem.Allocator,

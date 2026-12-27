@@ -80,9 +80,7 @@ const ControlEscaper = struct {
     }
 };
 
-/// The `result.json` schema, shared by the receipt on disk and by
-/// `zzzbench compare --json`. One schema, so a scripted consumer and a
-/// stored receipt never drift apart.
+/// The `result.json` of a receipt, which `zzzbench compare --json` also prints.
 pub fn writeResult(writer: *std.Io.Writer, result: result_mod.Result) std.Io.Writer.Error!void {
     var escaper: ControlEscaper = .{ .out = writer };
     var json: std.json.Stringify = .{ .writer = &escaper.interface, .options = .{ .whitespace = .indent_2 } };
@@ -163,8 +161,7 @@ pub fn writeResult(writer: *std.Io.Writer, result: result_mod.Result) std.Io.Wri
                     repetition.telemetry.soc_temp_mc_max,
                 });
             } else {
-                // Not sampled is not zero — a probe with no readable
-                // thermal zone must not read as a cold device.
+                // Not sampled is not zero.
                 try json.write(null);
             }
             try json.objectField("power_mw");
@@ -220,8 +217,6 @@ pub fn writePlan(
     try json.write(plan.model_sha256);
     try json.objectField("policy");
     try json.write(plan.policy);
-    // Which device conditions void a repetition: part of the
-    // experiment, so committed before anything runs.
     try json.objectField("conditions");
     try json.write(plan.conditions.label());
     try json.objectField("manifest_sources");
@@ -267,9 +262,8 @@ pub fn writePlan(
         var redacted_buf: [256]u8 = undefined;
         for (arm.environment) |entry| try json.write(redact(entry, &redacted_buf));
         try json.endArray();
-        // A `json-object` adapter's numbers are only re-derivable
-        // from the raw bytes if the receipt also says which fields
-        // were read as prefill and decode.
+        // Without the fields a `json-object` adapter's rates were read from,
+        // its raw output does not tell them.
         try json.objectField("metrics");
         try json.beginObject();
         try json.objectField("prefill");
@@ -277,9 +271,7 @@ pub fn writePlan(
         try json.objectField("decode");
         try json.write(arm.metrics.decode);
         try json.endObject();
-        // What produced the numbers, when this host can tell. An
-        // engine rebuilt after the run would otherwise leave the
-        // receipt naming a path and nothing else.
+        // The path alone would not tell which build of the engine ran.
         try json.objectField("binary_sha256");
         try json.write(arm.binary_sha256);
         try json.endObject();
@@ -357,23 +349,14 @@ fn writeProcessMetrics(json: *std.json.Stringify, metrics: ?proto.ExecMetrics) s
     try json.endObject();
 }
 
-/// Decide by key name, and default to hiding: an adapter's environment
-/// is operator-supplied, a token pasted into a review is not
-/// recoverable, and the set of names a credential can hide behind is
-/// open-ended. The plan has `KEY=<redacted>` for anything not on
-/// `value_safe_environment`, so which variables were set stays
-/// auditable while their values do not leak.
-///
-/// Returns the entry to write. `out` holds the rewritten form when the
-/// value is redacted; it must outlive the returned slice.
+/// `entry`, or `KEY=<redacted>` in `out` when its name is not in
+/// `value_safe_environment`: a credential can have any name, and a receipt
+/// gets passed on. The result borrows from whichever it is.
 fn redact(entry: []const u8, out: []u8) []const u8 {
     const equals = std.mem.indexOfScalar(u8, entry, '=') orelse return redacted;
     const key = entry[0..equals];
     for (value_safe_environment) |safe| {
-        // Exact, not case-insensitive: Unix environment names are
-        // case-sensitive, so `path` and `PATH` are different variables
-        // and a credential parked in the former must not inherit the
-        // latter's exemption.
+        // Case counts: `path` is another variable than `PATH`.
         if (std.mem.eql(u8, key, safe)) return entry;
     }
     return std.fmt.bufPrint(out, "{s}={s}", .{ key, redacted }) catch redacted;
@@ -381,7 +364,6 @@ fn redact(entry: []const u8, out: []u8) []const u8 {
 
 test "secret-looking environment entries are redacted, ordinary ones are not" {
     var buf: [256]u8 = undefined;
-    // Paths and tuning knobs are part of the measurement.
     try std.testing.expectEqualStrings(
         "LD_LIBRARY_PATH=/data/local/tmp/lib",
         redact("LD_LIBRARY_PATH=/data/local/tmp/lib", &buf),
@@ -390,12 +372,10 @@ test "secret-looking environment entries are redacted, ordinary ones are not" {
         "OMP_NUM_THREADS=8",
         redact("OMP_NUM_THREADS=8", &buf),
     );
-    // Anything else keeps its name and loses its value — including the
-    // credential names no denylist would have thought of.
+    // Anything else keeps its name and loses its value.
     try std.testing.expectEqualStrings("HF_TOKEN=<redacted>", redact("HF_TOKEN=hf_secret", &buf));
     try std.testing.expectEqualStrings("GITHUB_PAT=<redacted>", redact("GITHUB_PAT=ghp_x", &buf));
     try std.testing.expectEqualStrings("NGC_CLI_ORG=<redacted>", redact("NGC_CLI_ORG=acme", &buf));
-    // A different variable that merely looks like an allowlisted one.
     try std.testing.expectEqualStrings("path=<redacted>", redact("path=/tmp/secret", &buf));
     try std.testing.expectEqualStrings("Ld_Preload=<redacted>", redact("Ld_Preload=x", &buf));
     try std.testing.expectEqualStrings(redacted, redact("no_equals_sign", &buf));

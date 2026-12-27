@@ -20,9 +20,7 @@ pub const phases = [_]Phase{ .prefill, .decode };
 /// values in `result.json`, so stored receipts depend on them.
 pub const Failure = enum {
     none,
-    /// The operator stopped the run before this repetition happened. It
-    /// is a hole in the sample, which is why it is a failure and not an
-    /// absence: the arm publishes no aggregate either way.
+    /// The operator stopped the comparison before this repetition.
     not_run,
     rejected,
     /// The run finished, but the device was in no state to measure:
@@ -34,9 +32,9 @@ pub const Failure = enum {
     nonzero_exit,
     no_result,
     malformed,
-    /// A chunk of the output went missing, came twice or came out of
-    /// order. What is left can still parse, into a number the engine
-    /// never printed, so none is recorded.
+    /// A chunk of the output went missing, came twice or came out of order. No
+    /// number is recorded, since what is left can parse into one the engine
+    /// never printed.
     incomplete_output,
     output_too_large,
     transport,
@@ -53,16 +51,13 @@ pub const Repetition = struct {
     measured: bool,
     sample: engine_parser.Sample = .{},
     failure: Failure = .none,
-    /// Probe-side reason, kept verbatim so a receipt says `disabled`
-    /// rather than "it did not work".
+    /// The probe's own words, such as `disabled`.
     reason: []const u8 = "none",
     exit_code: i32 = 0,
     elapsed_ns: u64 = 0,
     stdout_bytes: u64 = 0,
     stderr_bytes: u64 = 0,
-    /// Device conditions while this repetition ran. Two arms that
-    /// rotated across a thermal ramp are only comparable if the receipt
-    /// can show the ramp.
+    /// Device conditions while this repetition ran.
     telemetry: exec_client.Telemetry = .{},
 
     pub fn valid(self: Repetition) bool {
@@ -102,10 +97,8 @@ pub const ArmResult = struct {
     fidelity: engine_manifest.Fidelity,
     repetitions: []Repetition,
     metrics: Metrics = .initFill(.{}),
-    /// Every measured repetition produced a sample. A metric is
-    /// aggregated only if every one of them also carried *that* metric,
-    /// which is why an arm can be complete with a decode number and no
-    /// prefill number.
+    /// Every measured repetition produced a sample. A metric can still be
+    /// missing: it takes every one of them to carry it.
     complete: bool = false,
 };
 

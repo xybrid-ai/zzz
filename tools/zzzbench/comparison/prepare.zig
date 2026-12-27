@@ -31,10 +31,8 @@ const receipt_mod = @import("receipt.zig");
 /// The manifest compiled in for zzz itself.
 const builtin_zzz = "builtin:zzz.toml";
 
-/// Everything a comparison needs, resolved and connected. Shared by the
-/// headless `compare` and the dashboard's `--vs`, so the two front-ends
-/// differ only in what they draw — a second resolution path is a second
-/// set of numbers waiting to disagree.
+/// Everything a comparison needs, resolved and connected, for the headless
+/// `compare` and the dashboard's `--vs` alike.
 ///
 /// Owns the connection. The rest belongs to the arena it was prepared with or
 /// borrows from the options, and both must outlive it.
@@ -99,8 +97,7 @@ pub fn prepareComparison(
         },
     };
 
-    // `compare ssh:HOST` stages the probe and engine first, like the
-    // dashboard does for a discovered host.
+    // `ssh:HOST` is staged first, as the dashboard does.
     const endpoint = try discovery_setup.resolveSshEndpoint(gpa, arena, io, workspace_path, opts.endpoint);
     var hello_buf: [@sizeOf(proto.Hello)]u8 align(@alignOf(proto.Hello)) = undefined;
     const fd = wire.connectAndReadHello(endpoint, &hello_buf) catch |err| {
@@ -110,8 +107,7 @@ pub fn prepareComparison(
         );
         return error.ProbeUnavailable;
     };
-    // Handed to the caller, who owns closing it: the socket has to
-    // outlive this function for the run itself.
+    // The caller closes it, with what is returned.
     errdefer net.close(fd);
     var connection: exec_client.Connection = .{ .fd = fd };
     const hello: *const proto.Hello = @ptrCast(@alignCast(&hello_buf));
@@ -133,19 +129,16 @@ pub fn prepareComparison(
             "a bare ssh:HOST stages a current one\n", .{});
     }
 
-    // The probe reports its operating system, which says whether the
-    // manifests' android, linux or host paths apply.
+    // Which of a manifest's android, linux or host paths apply.
     const platform: engine_manifest.Platform = switch (wire.probePlatform(hello)) {
         .android => .android,
         .linux => .linux,
         .darwin, .unknown => .host,
     };
 
-    // A relative `--model` means one file to the bench (which hashes it)
-    // and another to the probe (which opens it in its own working
-    // directory). Resolve it once, here, so the digest and the engines
-    // are provably talking about the same bytes. Only on the host: an
-    // android path names a file this process cannot see.
+    // The probe opens the model in a working directory of its own, so a
+    // relative `--model` is made absolute here, and the file this process
+    // hashes is the one the engines read. A path on another device stays.
     var model_path_buf: [std.fs.max_path_bytes]u8 = undefined;
     const model_path = if (platform == .host) resolved: {
         const length = std.Io.Dir.cwd().realPathFile(io, opts.model, &model_path_buf) catch |err| {
@@ -171,7 +164,6 @@ pub fn prepareComparison(
         .host => workspace_path,
     };
 
-    // One policy for every arm; only the engine differs.
     const policy: plan_mod.Policy = .{
         .reps = opts.reps,
         .warmup = true,
@@ -183,9 +175,8 @@ pub fn prepareComparison(
     const arms = try arena.alloc(plan_mod.ArmPlan, 1 + opts.comparators.len);
     const sources = try arena.alloc([]const u8, arms.len);
     const engine_ids = try arena.alloc([]const u8, arms.len);
-    // The baseline is first by construction: every ratio is against it.
-    // `--vs` has already refused the baseline and duplicates at parse
-    // time, so every id here is a distinct comparator.
+    // Every ratio is against the first. `cli.parse` has refused the baseline
+    // and duplicates among the rest.
     engine_ids[0] = cli.baseline_engine_id;
     @memcpy(engine_ids[1..], opts.comparators.slice());
     for (arms, sources, engine_ids) |*arm, *source, id| {
@@ -209,11 +200,8 @@ pub fn prepareComparison(
         });
     }
 
-    // Duped, not borrowed: `hello_buf` and `model_path_buf` are locals
-    // of this function, and the plan outlives it — the run reads both
-    // while rendering and while writing the receipt. Borrowing them
-    // renders as mojibake in the device row, which is how this was
-    // caught.
+    // Copied, like the model's path: the plan outlives `hello_buf` and
+    // `model_path_buf`.
     const device_label = try arena.dupe(u8, proto.Hello.nameSlice(&hello.device_name));
     // Waiting for a busy device starts here, while the device hashes the
     // files; the comparison's runs share what is left of the limit.
@@ -299,10 +287,9 @@ test "engines that cannot be read are not invalid manifests, and a passing failu
     try std.testing.expectError(error.InvalidManifest, prepareWithoutProbe(arena_state.allocator(), std.testing.io, config_home));
 }
 
-/// Whether this comparison's repetitions can be voided by the device's
-/// state. A Linux device is judged on what its probe reports: firmware
-/// throttle bits and swap. Android's behaviour is unchanged, and a probe
-/// that predates the reports is left unjudged rather than passed as clean.
+/// Whether this comparison's repetitions can be voided by the device's state,
+/// which takes a Linux device whose probe reports it. One with an older probe
+/// is unjudged, not clean.
 fn conditionsFor(platform: engine_manifest.Platform, hello: *const proto.Hello) plan_mod.Conditions {
     if (platform != .linux) return .unjudged;
     if (hello.capabilities & proto.capability_device_conditions == 0) {
@@ -368,9 +355,8 @@ test "a local model that cannot be read for want of memory is not a path on the 
     try std.testing.expectEqualStrings(remote, try sshComparisonModel(gpa, arena_state.allocator(), io, &environ, "/workspace", "ssh:example-pi", remote));
 }
 
-/// Model sync for a headless `compare`: one stderr line per phase it
-/// actually goes through, so an upload of several hundred MiB is not a
-/// silent minute, and a model already in place does not claim one.
+/// One stderr line for each phase a headless `compare`'s model sync goes
+/// through.
 const SyncPhaseLog = struct {
     last: ?model_sync.Status.Phase = null,
 
@@ -512,8 +498,8 @@ pub fn planArm(
         engine_contract.check(arena, io, command.argv[0]) catch |err| return engineUnusable(command.argv[0], err);
     }
 
-    // What actually ran, when this host can see it. A receipt that names
-    // a path proves nothing once that path has been rebuilt.
+    // Only of a file on this host. The path alone would not tell which build
+    // of the engine ran.
     const digest_buf = try arena.create([64]u8);
     return .{
         .profile = if (options.prompt.len != 0 or !std.mem.eql(u8, options.kernel, "auto"))
@@ -555,10 +541,9 @@ test "a digest is unknown for a file that cannot be read, not for a failure of t
     }
 }
 
-/// Run IDs also name the receipt directory, and whole seconds are not
-/// enough to keep two scripted comparisons started in the same second
-/// from writing into each other's evidence. Mixing the monotonic clock
-/// in gives the sub-second entropy the wall clock does not have.
+/// An ID that names the receipt's directory and numbers the runs on the probe.
+/// The monotonic clock is in it because two scripted comparisons can start in
+/// the same second.
 fn comparisonRunId() u64 {
     const seconds: u64 = @bitCast(time_compat.realtimeSeconds());
     const monotonic: u64 = @truncate(@as(u128, @bitCast(time_compat.nanoTimestamp())));

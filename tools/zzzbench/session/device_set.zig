@@ -15,9 +15,8 @@ const ssh_transport = @import("../ssh_transport.zig");
 const Peer = @import("../peer.zig").Peer;
 const RunPolicy = run_policy.RunPolicy;
 
-/// How long `settlePeers` waits for peers to finish connecting. Long enough
-/// for an adb-forwarded probe to answer, short enough that a genuinely
-/// absent peer does not stall a scripted capture.
+/// How long `settlePeers` waits for peers to finish connecting: enough for an
+/// adb-forwarded probe to answer, and what an absent peer costs a script.
 const settle_deadline_ms: usize = 3000;
 const settle_step_ms: usize = 50;
 
@@ -37,13 +36,10 @@ pub const DeviceSet = struct {
     /// The file each remote device opens for the chosen model, or "". Borrowed
     /// from the session's `selection`, and reset whenever that is replaced.
     model_paths: [model_sync.max_targets][]const u8 = @splat(""),
-    /// What each device is asked to run. One per device on purpose — see
-    /// `run_policy.zig`.
+    /// What each device is asked to run; see `run_policy.zig`.
     policies: [model_sync.max_targets]RunPolicy,
-    /// Whether a device's thread count was chosen by the operator
-    /// (`--threads`, or the params grid) rather than left at the
-    /// default. A chosen value is never overwritten by what the device
-    /// reports about itself.
+    /// Whether the operator chose a device's thread count, with `--threads` or
+    /// in the params grid. What the device reports never overwrites a choice.
     threads_pinned: [model_sync.max_targets]bool,
     /// Owns `peers`, `targets` and every string they and `primary` hold.
     /// Null for the devices the session was launched with.
@@ -106,17 +102,10 @@ pub const DeviceSet = struct {
         return if (peer.label.len > 0) peer.label else peer.endpoint;
     }
 
-    /// Give peers a moment to finish connecting.
-    ///
-    /// `--model` plans its sinks from what each device says it can do,
-    /// and a peer that has not answered yet is refused — which would
-    /// turn a scripted capture into a silent no-op.
-    ///
-    /// The not-ready state is `sock_opt == null`, not "connected but
-    /// silent": `Peer.tryReconnect` publishes the socket only *after*
-    /// the whole Hello has been read, so a peer still dialling has no
-    /// socket at all. Waiting on the other condition returned immediately
-    /// and made this whole function a no-op.
+    /// Waits until every peer has connected, for `settle_deadline_ms` at most.
+    /// `--model` plans its sinks from what each device says it can do, and
+    /// refuses a peer that has not answered yet. A peer still dialling has no
+    /// socket: `Peer.tryReconnect` keeps one only once a whole Hello is read.
     pub fn settlePeers(self: *DeviceSet, io: std.Io) void {
         var waited_ms: usize = 0;
         while (waited_ms < settle_deadline_ms) : (waited_ms += settle_step_ms) {
@@ -135,9 +124,7 @@ pub const DeviceSet = struct {
         }
     }
 
-    /// Fold every connected peer's reported core count into its
-    /// policy. Cheap enough to run on any dirty frame: at most four
-    /// peers, each a couple of comparisons.
+    /// `adoptCoreCount` for every peer that has sent its Hello.
     pub fn adoptPeerCoreCounts(self: *DeviceSet) void {
         for (self.peers, 0..) |*peer, peer_index| {
             if (!peer.have_hello) continue;
@@ -145,10 +132,8 @@ pub const DeviceSet = struct {
         }
     }
 
-    /// Take the device's own performance-core count as this device's
-    /// thread default. Only while the operator has not chosen one, and
-    /// only when the probe reports it. Zero means unknown, including
-    /// on the synthetic macOS path.
+    /// Take the device's performance-core count as its thread count, unless
+    /// the operator chose one. Zero means the probe could not tell.
     pub fn adoptCoreCount(self: *DeviceSet, index: usize, hello: *const proto.Hello) void {
         if (index >= self.policies.len) return;
         if (self.threads_pinned[index]) return;
@@ -165,15 +150,13 @@ pub const DeviceSet = struct {
         return index < self.model_paths.len and self.model_paths[index].len > 0;
     }
 
-    /// Whether any probe would start on `r`. This is what decides
-    /// whether the local runner is the engine path at all — it only
-    /// runs as the fallback when nothing remote can.
+    /// Whether any probe would start on `r`. When none would, the host-local
+    /// runner may stand in for the primary.
     pub fn anyRemoteWillRun(self: *const DeviceSet) bool {
         for (0..@min(self.count(), self.policies.len)) |index| {
             const hello = self.helloFor(index) orelse continue;
             if (hello.has_engine != 1) continue;
-            // Either a model this bench selected, or one the probe was
-            // launched with — both make it runnable.
+            // A model this bench chose, or one the probe was launched with.
             if (index < self.model_paths.len and self.model_paths[index].len > 0) return true;
             if (proto.Hello.nameSlice(&hello.model_name).len > 0) return true;
         }
@@ -186,10 +169,8 @@ pub const DeviceSet = struct {
         return self.targets.len > 0 and self.targets[0].kind == .host;
     }
 
-    /// A host target sitting behind the primary. There is only ever one
-    /// local runner, and its output lands in the primary's state, so a
-    /// host peer is a target the dashboard has to decline rather than
-    /// quietly mix in.
+    /// Whether this Mac is a peer. The local runner cannot run it there: there
+    /// is only one, and its output goes into the primary's state.
     pub fn hasHostPeer(self: *const DeviceSet) bool {
         if (self.targets.len < 2) return false;
         for (self.targets[1..]) |target| {
@@ -198,20 +179,17 @@ pub const DeviceSet = struct {
         return false;
     }
 
-    /// A device already in the comparison keeps its endpoint — unless it
-    /// is an Android one that has dropped off. After a replug its `adb
-    /// forward` is gone, discovery folds the phone back into this same
-    /// row, and the old endpoint is a dead port: reselecting the phone
-    /// then retried it for the rest of the session, with no gesture left
-    /// that could repair it. Its settings are kept either way.
+    /// Whether a device selected again needs a new endpoint. A connected one
+    /// keeps its own. An Android device that dropped off does not: replugging
+    /// it removes its `adb forward`, and the old endpoint is a dead port. Its
+    /// settings are kept either way.
     pub fn needsPreparing(self: *const DeviceSet, index: usize) bool {
         if (self.socketFor(index) != null) return false;
         const target = self.targetFor(index);
-        // So does an SSH host that setup staged, found by discovery or
-        // typed as `ssh:HOST` (its target names it `ssh:HOST`): a staged
-        // directory removed or damaged since would otherwise be
-        // reconnected to forever. A typed `ssh:HOST:DIR` names its own
-        // directory and is only reconnected.
+        // An SSH host that setup staged, found by discovery or typed as
+        // `ssh:HOST`, has `ssh:HOST` as its target's id. It is staged again, in
+        // case its directory is gone or damaged. A typed `ssh:HOST:DIR` names
+        // its own directory and is only reconnected.
         return target.kind == .android or std.mem.startsWith(u8, target.id, ssh_transport.prefix);
     }
 
@@ -233,9 +211,8 @@ pub const DeviceSet = struct {
     }
 };
 
-/// Some targets can be handed a model and some cannot. Pushing to
-/// the subset that can would leave the rest benching something
-/// else, which is worse than refusing.
+/// Whether some targets can be handed a model and some cannot. Giving it to
+/// those that can would leave the rest measuring something else.
 pub fn mixesModelSupport(targets: []const model_sync.Target) bool {
     var known: usize = 0;
     for (targets) |target| {

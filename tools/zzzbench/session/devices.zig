@@ -67,16 +67,14 @@ pub fn change(session: *Session) void {
         if (err == error.SelectionCancelled) {
             session.ui.flash("device selection cancelled");
         } else if (err == error.IncompatibleProbeRunning) {
-            // The pid and kill command went to stderr, which this
-            // screen has already drawn over, so the flash has to
-            // carry the way out on its own.
+            // The dashboard has drawn over what was said on stderr, the pid
+            // and the command to stop it.
             session.ui.flash(if (session.launchDiscovery().replace_probe)
                 "another probe still holds the Android port — stop it on the device and retry"
             else
                 "another workspace's probe holds the Android port — relaunch with --replace-probe to stop it");
         } else if (host_probe.flash(err)) |message| {
-            // This Mac's probe: the same, for the processes and the
-            // log that went to stderr.
+            // The same for this Mac's probe.
             session.ui.flash(message);
         } else {
             session.ui.flashFmt("device comparison setup failed: {s}", .{@errorName(err)});
@@ -86,15 +84,13 @@ pub fn change(session: *Session) void {
 
 fn choose(session: *Session) !void {
     try device_picker.searching();
-    // The candidate lists are needed until the selection is
-    // installed or cancelled, and no longer.
+    // Holds the candidate lists until the selection is installed or cancelled.
     var scratch_state = std.heap.ArenaAllocator.init(session.allocator);
     defer scratch_state.deinit();
     const scratch = scratch_state.allocator();
     const current = try currentCandidates(session, scratch);
-    // The platforms this session was launched to look at. Devices
-    // already on screen are merged in ahead of the scan, so the
-    // filter narrows what can be added, never what is kept.
+    // The platforms this session was launched to look at. It narrows what can
+    // be added: the devices on screen are in the list whatever they are.
     const filter = discovery_setup.catalogFilter(session.launchDiscovery().platform);
     const ssh_hosts = try ssh_discovery.configuredHosts(session.allocator, scratch, session.io, session.home, session.config_home);
     const config_hosts = try ssh_config.hosts(session.allocator, scratch, session.io, session.home, session.config_home, ssh_hosts);
@@ -128,9 +124,8 @@ fn currentCandidates(session: *const Session, arena: std.mem.Allocator) ![]devic
             .linux => .linux,
             .darwin, .unknown => .host,
         } else if (ssh_transport.isSsh(endpoint))
-            // Still an SSH host while it reconnects: classified as this
-            // Mac, it would no longer match its discovered row, and the
-            // picker would offer the same machine twice.
+            // Also without a Hello, while it reconnects, so that it matches
+            // the row discovery finds for it.
             .linux
         else
             .host;
@@ -139,7 +134,7 @@ fn currentCandidates(session: *const Session, arena: std.mem.Allocator) ![]devic
         candidate.* = .{
             .platform = platform,
             .id = if (local_runner) "localhost" else if (target.id.len > 0) target.id else device_set.deviceId(endpoint),
-            // Hello labels point into buffers replaced at the transition.
+            // The label can point into a Hello, which the change replaces.
             .name = try arena.dupe(u8, session.devices.labelFor(index)),
             .soc = if (hello) |h| try arena.dupe(u8, proto.Hello.nameSlice(&h.soc_name)) else "",
             .transport = if (local_runner)
@@ -165,13 +160,9 @@ fn install(
     candidates: []const device.Candidate,
     selected: device_picker.Selection,
 ) !void {
-    // Prepare additions before closing live connections. Cancel or setup
-    // failure leaves the original dashboard and its model intact.
     var set = try prepare(session, current, candidates, selected);
-    // The selected model has to reach every device, and `planSinks`
-    // will refuse this set. Finding that out after the swap traded
-    // a working session for one where `r` and `m` both repeat the
-    // refusal, with no way out but removing the device again.
+    // `planSinks` would refuse this set, and `r` and `m` with it, so it is
+    // refused while the session still has its devices.
     if (session.selection.current() != null and device_set.mixesModelSupport(set.targets)) {
         set.deinit();
         session.ui.flash("devices unchanged — a manual or iOS device cannot take the selected model");
@@ -208,19 +199,14 @@ fn prepare(
     candidates: []const device.Candidate,
     selected: device_picker.Selection,
 ) !device_set.DeviceSet {
-    // Each device set gets an arena of its own, released when the
-    // next one replaces it.
     var arena_state: std.heap.ArenaAllocator = .init(session.allocator);
     errdefer arena_state.deinit();
     const arena = arena_state.allocator();
 
-    // A device new to the comparison shares its token counts and
-    // kernel, so the columns stay comparable — but not the primary's
-    // thread count. That is the primary's own core count, or the
-    // operator's choice for it, and seeding a phone with it (pinned,
-    // if the Mac's was edited) kept the phone from ever adopting its
-    // own: a four-core device benched at t12 under a label saying
-    // someone had asked for that. Only `--threads` pins everything.
+    // A new device takes the primary's token counts and kernel, so that the
+    // columns stay comparable, but not its thread count, which is the
+    // primary's own core count or was chosen for it. Only `--threads` is for
+    // every device.
     var seed = session.devices.policyFor(0);
     seed.threads = session.launch_options.workload.policy().threads;
     const targets = try arena.alloc(model_sync.Target, selected.len);
@@ -251,13 +237,11 @@ fn prepare(
             session.workspace_path,
             candidate,
             &bootstrapped,
-            // The dashboard owns the terminal, so there is no prompt
-            // to ask a foreign probe's question in.
+            // Never a prompt: the dashboard has the terminal.
             if (session.launchDiscovery().replace_probe) .replace else .refuse,
         );
-        // Copied, not borrowed: `candidate` lives in the caller's
-        // scratch arena, and a kept device's strings in the set
-        // this one is about to replace.
+        // Copied: `candidate` is in the caller's scratch arena, and a kept
+        // device's strings are in the set this one replaces.
         targets[index] = .{ .kind = prepared.model.kind, .id = try arena.dupe(u8, prepared.model.id) };
         const label = try arena.dupe(u8, prepared.label);
         const endpoint = try arena.dupe(u8, prepared.endpoint);
@@ -288,8 +272,7 @@ fn replace(session: *Session, set: device_set.DeviceSet) void {
     // `set.model_paths` and `engine_model` may point into the selection, so
     // it is moved past `deinit` rather than copied.
     const selection = session.selection.take();
-    // No live object is copied: close the old sockets and construct fresh
-    // state in place, then connect only after its buffers are stable.
+    // Built in place, since a session must not move once it is connected.
     session.deinit();
     session.* = Session.init(options, set.peers, set.targets, session.allocator, session.io, session.workspace_path, session.cache_root, session.environ);
     session.devices = set;
@@ -377,14 +360,13 @@ test "a device added to a comparison is not seeded with the primary's thread cou
     var set = try prepare(&session, current, current, both);
     defer set.deinit();
 
-    // Devices already in the comparison keep what they had...
+    // Devices already in the comparison keep what they had.
     try std.testing.expectEqual(@as(u32, 12), set.policies[0].threads);
     try std.testing.expect(set.threads_pinned[0]);
     try std.testing.expectEqual(@as(u32, 6), set.policies[1].threads);
     try std.testing.expect(!set.threads_pinned[1]);
-    // ...and a slot a new device would take starts from the launch
-    // defaults, unpinned, so it can adopt its own core count — while
-    // still sharing the token counts that make the columns comparable.
+    // A new device's place has the threads of the launch, not pinned, and the
+    // token counts of the comparison.
     try std.testing.expectEqual((cli.Workload{}).policy().threads, set.policies[2].threads);
     try std.testing.expect(!set.threads_pinned[2]);
     try std.testing.expectEqual(@as(u32, 128), set.policies[2].n_generate);
