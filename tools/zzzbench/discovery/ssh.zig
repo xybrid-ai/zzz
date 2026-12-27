@@ -59,8 +59,8 @@ pub fn configuredHosts(
     };
     // Counted, never echoed: a rejected entry may hold control bytes.
     if (parsed.skipped > 0) tty.diag(
-        "zzzbench: config.toml: skipped {d} ssh_hosts entr{s} — a host may not be empty, start with '-', start or end with '@', or hold ':', whitespace, control characters or invalid UTF-8\n",
-        .{ parsed.skipped, if (parsed.skipped == 1) "y" else "ies" },
+        "zzzbench: config.toml: skipped {d} ssh_hosts entr{s} — {s}\n",
+        .{ parsed.skipped, if (parsed.skipped == 1) "y" else "ies", ssh_transport.host_rule },
     );
     return parsed.hosts;
 }

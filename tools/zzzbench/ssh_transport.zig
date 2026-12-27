@@ -665,6 +665,9 @@ pub fn validHost(host: []const u8) bool {
     return true;
 }
 
+/// What `validHost` asks of a host, for a message about one it refused.
+pub const host_rule = "a host may not be empty, start with '-', start or end with '@', or hold ':', whitespace, control characters or invalid UTF-8";
+
 pub const RunOptions = struct {
     /// Budget for the remote command's output once its input is sent,
     /// connection included; on expiry `run` ends ssh and returns
