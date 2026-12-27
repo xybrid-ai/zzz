@@ -79,6 +79,21 @@ test "every file with tests is listed by a test root" {
     if (unlisted > 0) return error.UnlistedTests;
 }
 
+test "every engine manifest is built in" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const registry = "tools/zzzbench/engine_registry.zig";
+    const text = try readText(arena, registry);
+    var report: Report = .{ .arena = arena };
+    for (try listFiles(arena, &.{"tools/zzzbench/engines"}, &.{".toml"})) |path| {
+        const embedded = try std.fmt.allocPrint(arena, "@embedFile(\"{s}\")", .{path["tools/zzzbench/".len..]});
+        if (std.mem.indexOf(u8, text, embedded) == null) try report.add(path, 1, "nothing loads this manifest; add it to builtin_files in {s}", .{registry});
+    }
+    try report.expectEmpty();
+}
+
 test "tidy follows an import, and not one in a comment or a string" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();

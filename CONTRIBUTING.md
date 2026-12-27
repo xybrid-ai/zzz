@@ -81,8 +81,9 @@ The same command runs the repository checks in `tools/tidy.zig`. Each failure
 names the file, the line where there is one, and what to do. Fix the cause, not
 the check. They cover:
 
-- **Reach** — every Zig file is imported from a build root, and every file with
-  tests is listed by a test root
+- **Reach** — every Zig file is imported from a build root, every file with tests
+  is listed by a test root, and every manifest in `tools/zzzbench/engines/` is
+  built in
 - **Documents** — build steps, repository paths, and relative links that exist, and
   a [source map](docs/architecture.md#source-map) that covers all of
   `tools/zzzbench/`
@@ -227,7 +228,10 @@ for the rest. The places that still differ are listed under
    output format is new, with tests in `engine_parser.zig`.
 4. **Run a comparison** against your engine with `--vs your-adapter-id`.
 
-An adapter using an existing output format needs no code. See
+An adapter using an existing output format needs no code. To ship one with
+zzzbench, put its manifest in `tools/zzzbench/engines/`, add it to `builtin_files`
+in `tools/zzzbench/engine_registry.zig`, and update the tests there and the list
+in [docs/adapters.md](docs/adapters.md#discovery-and-overrides). See
 [Engine adapters](docs/adapters.md) for the full reference.
 
 ## Dependencies

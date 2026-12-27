@@ -176,6 +176,8 @@ Document tokenization, context depth, warmup behavior, threads, and what time th
 executable includes in its rate. The shared comparison policy cannot infer those
 semantics from a field called tokens-per-second.
 
+To ship an adapter with zzzbench, see
+[Adding an Engine Adapter](../CONTRIBUTING.md#adding-an-engine-adapter).
 When adding a parser, place synthetic output under `tools/zzzbench/testdata/` and test
 incremental input, invalid output, and nonzero exits in `engine_parser.zig`. Use the
 fake transport in `comparison/run.zig` to check integration without a real engine.
