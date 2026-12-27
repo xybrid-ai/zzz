@@ -44,10 +44,8 @@ pub const Options = struct {
     telemetry_available: bool = true,
 };
 
-/// Where a run's bytes go. One callback rather than two writers because
-/// every caller so far wants to do two things with stdout (parse it and
-/// record it) and exactly one thing with stderr. `bytes` are valid only until
-/// `write` returns.
+/// Where a run's bytes go, both streams in the order they came. `bytes` are
+/// valid only until `write` returns.
 pub const Sink = struct {
     context: *anyopaque,
     write: *const fn (context: *anyopaque, stream: proto.RawOutput.Stream, bytes: []const u8) void,
@@ -59,6 +57,7 @@ pub const Sink = struct {
 
 /// A sink for a caller that keeps none of the run's output.
 pub const discard: Sink = .{ .context = &discard_context, .write = ignoreOutput };
+/// Something for `discard` to point to, which nobody reads or writes.
 var discard_context: u8 = 0;
 
 fn ignoreOutput(_: *anyopaque, _: proto.RawOutput.Stream, _: []const u8) void {}

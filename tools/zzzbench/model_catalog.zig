@@ -198,7 +198,7 @@ pub fn describeError(buf: []u8, err: anyerror) []const u8 {
 
 /// `model_dirs`, with `~` standing for `home`. The list and its paths are
 /// `arena`'s.
-pub fn parseModelDirs(arena: std.mem.Allocator, text: []const u8, home: ?[]const u8) ![][]const u8 {
+fn parseModelDirs(arena: std.mem.Allocator, text: []const u8, home: ?[]const u8) ![][]const u8 {
     const paths = try config_file.stringArray(arena, text, "model_dirs");
     errdefer {
         for (paths) |path| arena.free(path);
@@ -233,7 +233,7 @@ pub const Match = union(enum) {
 /// Example builds in the cache must not silently bench whichever
 /// sorted first — a capture that picked the wrong model looks exactly
 /// like one that picked the right one.
-pub fn match(models: []const Model, wanted: []const u8) Match {
+fn match(models: []const Model, wanted: []const u8) Match {
     for (models) |model| {
         if (std.mem.eql(u8, model.path, wanted)) return .{ .found = model };
     }

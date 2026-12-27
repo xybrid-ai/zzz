@@ -52,11 +52,15 @@ pub const Endpoint = struct {
 
 pub const prefix = "ssh:";
 
-/// The application's Io, set once by `main`. Spawning needs an Io that owns
-/// an allocator (process spawn builds its argv and environment in an arena)
-/// and carries the real environment, so ssh still finds SSH_AUTH_SOCK and
-/// agent-held keys. A bare single-threaded Io has neither.
+/// The application's Io. Spawning needs one that owns an allocator (process
+/// spawn builds its argv and environment in an arena) and carries the real
+/// environment, so ssh still finds SSH_AUTH_SOCK and agent-held keys. A bare
+/// single-threaded Io has neither.
+///
+/// This and the two below are set at startup, before any session or check;
+/// every thread only reads them from then on.
 var app_io: ?std.Io = null;
+/// The ssh every host is reached with.
 var app_client: ssh_client.Client = .{};
 /// The environment of every ssh the bench starts, but a login: the bench's
 /// own plus the askpass route (`ssh_askpass.guarded`), so no ssh in the
@@ -80,6 +84,7 @@ pub fn appIo() ?std.Io {
     return app_io;
 }
 
+/// `map` is borrowed from then on.
 pub fn setEnviron(map: ?*const std.process.Environ.Map) void {
     app_environ = map;
 }
@@ -496,7 +501,7 @@ fn recvNow(fd: net.fd_t, buf: []u8) error{ WouldBlock, ReadFailed }!usize {
 }
 
 // The live sessions, so the bench can arm one after its Hello and end them
-// all when it exits.
+// all when it exits. `registry_mutex` guards all but their count.
 const max_sessions = 32;
 var registry_mutex: std.Io.Mutex = .init;
 var registry: [max_sessions]?*Supervisor = @splat(null);
@@ -677,8 +682,8 @@ pub const RunOptions = struct {
     limits: Limits = .{},
 };
 
-/// Optional command-wide limits, including upload time. Ordinary model uploads
-/// retain their existing per-stall budget; diagnostics opt into an absolute cap.
+/// Limits on a whole command, its upload included. A model upload sets none, and
+/// has only `Input.stall_ms`; the SSH check sets a deadline.
 pub const Limits = process.Limits;
 
 pub const Input = struct {
@@ -838,7 +843,7 @@ pub const Failure = enum {
     no_answer,
     other,
 
-    /// A device row's transport state.
+    /// A device row's transport state. Static.
     pub fn state(self: Failure) []const u8 {
         return switch (self) {
             .auth => "auth-failed",
@@ -851,6 +856,7 @@ pub const Failure = enum {
         };
     }
 
+    /// What a person can do about it. Static.
     pub fn hint(self: Failure) []const u8 {
         return switch (self) {
             .auth => "authorize this machine's key on it (ssh-copy-id), or add the key to the agent (ssh-add)",

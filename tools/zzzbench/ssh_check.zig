@@ -209,12 +209,15 @@ fn perform(ctx: Context, env: *const std.process.Environ.Map, report: *reports.R
         var row: reports.Case = .{ .id = spec.id, .status = .inconclusive, .deadline_ms = spec.bound_ms };
         const case_dir = try std.fmt.allocPrint(ctx.arena, "{s}/{s}", .{ dir, spec.id });
         _ = try ctx.control(.prepare, dir, &.{ spec.id, @tagName(spec.mode) });
-        var prerequisite: ?anyerror = null;
+        var prerequisite: ?error{ HeartbeatUnsupported, ExecUnsupported } = null;
         scenario(ctx, case_dir, spec, report, &row) catch |err| {
             if (row.detail.len == 0) row.detail = @errorName(err);
             row.status = .inconclusive;
             // Without heartbeats or exec, no later case can complete either.
-            if (err == error.HeartbeatUnsupported or err == error.ExecUnsupported) prerequisite = err;
+            switch (err) {
+                error.HeartbeatUnsupported, error.ExecUnsupported => |e| prerequisite = e,
+                else => {},
+            }
         };
         const cleanup_started = process.now();
         row.remote_cleanup_verified = if (ctx.control(.cleanup, case_dir, &.{})) |_| true else |_| false;
@@ -231,7 +234,7 @@ fn perform(ctx: Context, env: *const std.process.Environ.Map, report: *reports.R
     }
 }
 
-pub fn validDirectory(dir: []const u8) bool {
+fn validDirectory(dir: []const u8) bool {
     if (dir.len == 0 or dir[0] != '/' or dir.len > 2048 or std.mem.indexOf(u8, dir, "/../") != null) return false;
     for (dir) |c| if (c < ' ' or c == 127) return false;
     const base = std.fs.path.basename(dir);
@@ -249,7 +252,7 @@ fn stage(ctx: Context, env: *const std.process.Environ.Map, report: *reports.Rep
     const limits: transport.Limits = .{ .deadline_ns = @min(ctx.end_ns, process.now() + 60 * std.time.ns_per_s), .interrupted = &stop.interrupted };
     try store.stage(ctx.gpa, ctx.io, ctx.host, report.directory, "probe.bin", probe, digest, .executable, null, limits);
     // `stage` uploads from a file, so the embedded fixtures pass through a
-    // private local directory on their way.
+    // private local directory on their way, which holds nothing else.
     const local = try std.fmt.allocPrint(ctx.arena, "{s}/zzzbench-ssh-check.local.{s}", .{ env.get("TMPDIR") orelse "/tmp", ctx.token });
     try std.Io.Dir.cwd().createDir(ctx.io, local, .fromMode(0o700));
     defer std.Io.Dir.cwd().deleteTree(ctx.io, local) catch {};

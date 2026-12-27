@@ -40,7 +40,7 @@ const max_depth = 16;
 /// Where reading stops, far past any config a person keeps: includes that
 /// fan out, or a glob over the wrong directory, end here. Each limit leaves
 /// out only what is past it.
-pub const Limits = struct {
+const Limits = struct {
     /// Files read. Those past it are skipped.
     files: usize = 1024,
     /// Bytes of one file. A longer one is skipped whole: a host cut out of
@@ -59,7 +59,7 @@ pub const Limits = struct {
     aliases: usize = 1024,
 };
 
-pub const Limit = std.meta.FieldEnum(Limits);
+const Limit = std.meta.FieldEnum(Limits);
 
 /// `ssh -G` reads config only, but a `Match exec` line runs a command.
 const resolve_timeout_ms = 2000;
@@ -184,7 +184,7 @@ fn isForge(name: []const u8) bool {
 }
 
 /// What to read. Its strings are lent until `readAliases` returns.
-pub const Sources = struct {
+const Sources = struct {
     home: ?[]const u8,
     /// `~/.ssh/config`; null reads only the system file.
     user_config: ?[]const u8,
@@ -197,7 +197,7 @@ pub const Sources = struct {
 };
 
 /// The concrete aliases found; `readAliases` says whose they are.
-pub const Aliases = struct {
+const Aliases = struct {
     names: []const []const u8,
     /// The first limit something was left out for; null when nothing was.
     exceeded: ?Limit = null,
@@ -205,7 +205,7 @@ pub const Aliases = struct {
 
 /// Every concrete alias, in file order, each once. The names are left to
 /// `arena`; everything else read is freed before this returns.
-pub fn readAliases(gpa: std.mem.Allocator, arena: std.mem.Allocator, io: std.Io, sources: Sources) Error!Aliases {
+fn readAliases(gpa: std.mem.Allocator, arena: std.mem.Allocator, io: std.Io, sources: Sources) Error!Aliases {
     var scratch = std.heap.ArenaAllocator.init(gpa);
     defer scratch.deinit();
     var reader: Reader = .{ .gpa = gpa, .arena = arena, .scratch = scratch.allocator(), .io = io, .sources = sources, .paths_left = sources.limits.paths };
@@ -523,7 +523,7 @@ fn exists(io: std.Io, path: []const u8) error{Canceled}!bool {
 
 /// fnmatch(3) without flags: `*`, `?`, and `[...]` with ranges and `!` or `^`
 /// negation.
-pub fn globMatch(pattern: []const u8, name: []const u8) bool {
+fn globMatch(pattern: []const u8, name: []const u8) bool {
     var p: usize = 0;
     var n: usize = 0;
     var star_p: ?usize = null;

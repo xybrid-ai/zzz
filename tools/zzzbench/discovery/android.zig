@@ -16,10 +16,9 @@ const tty = @import("../tty.zig");
 const StandIn = stand_in.StandIn;
 const TimeoutReport = stand_in.TimeoutReport;
 
-/// On-device port the probe is expected to listen on. Matches
-/// zzzprobe's default. A per-device override would be a flag if
-/// anyone needed one; discovery assumes the probe was started here.
-pub const device_port: u16 = 7779;
+/// On-device port the probe is expected to listen on: zzzprobe's default,
+/// and the one `bootstrap_android` starts it on.
+const device_port: u16 = 7779;
 
 /// How adb is run. Tests shorten the limits, and put a stand-in for adb on a
 /// `PATH` of their own.
@@ -38,8 +37,8 @@ pub const Adb = struct {
 };
 
 /// One adb command to its exit; the caller frees the output. `AdbTimeout`,
-/// which `adb.on_timeout` is told of first, says the device or adb itself has stopped answering, which
-/// is not the device saying no.
+/// which `adb.on_timeout` is told of first, says the device or adb itself has
+/// stopped answering, which is not the device saying no.
 pub fn run(
     gpa: std.mem.Allocator,
     io: std.Io,

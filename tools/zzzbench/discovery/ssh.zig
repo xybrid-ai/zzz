@@ -21,7 +21,7 @@ const workers = @import("workers.zig");
 
 /// Long enough for a first connection over Wi-Fi with mDNS resolution;
 /// a host still silent after it is reported unreachable.
-pub const scan_timeout_s = 8;
+const scan_timeout_s = 8;
 
 const marker = ssh_store.marker;
 
@@ -67,14 +67,14 @@ pub fn configuredHosts(
     return parsed.hosts;
 }
 
-pub const Hosts = struct {
+const Hosts = struct {
     hosts: []const []const u8,
     /// Entries ssh would misread.
     skipped: usize,
 };
 
 /// The usable entries of `ssh_hosts`, in order, each once, in `arena`.
-pub fn parseHosts(arena: std.mem.Allocator, text: []const u8) !Hosts {
+fn parseHosts(arena: std.mem.Allocator, text: []const u8) !Hosts {
     const hosts = try config_file.stringArray(arena, text, "ssh_hosts");
     var kept: usize = 0;
     var skipped: usize = 0;
@@ -281,7 +281,7 @@ fn upperDupe(arena: std.mem.Allocator, text: []const u8) ![]const u8 {
 }
 
 /// A host's own words, straight from the reply that was parsed.
-pub const Identity = struct {
+const Identity = struct {
     /// Device-tree model ("Raspberry Pi 5 Model B Rev 1.1"); empty off
     /// device-tree machines.
     model: []const u8,
@@ -294,7 +294,7 @@ pub const Identity = struct {
 };
 
 /// The answer to `identity_command`. Borrows `stdout`.
-pub fn parseIdentity(stdout: []const u8) !Identity {
+fn parseIdentity(stdout: []const u8) !Identity {
     ssh_store.expectQuietShell(stdout) catch |err| switch (err) {
         error.SshMarkerMissing => return error.SshIdentityMalformed,
         error.SshShellOutput => return error.SshShellOutput,

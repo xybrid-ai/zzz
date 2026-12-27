@@ -35,6 +35,7 @@ pub fn spawnAfter(comptime stand_ins: []const []const u8, comptime failure: std.
     return replacing("processSpawn", Launches.launch);
 }
 
+/// For `lastCommand`, which only a test with one launch at a time can use.
 var command_buf: [512]u8 = undefined;
 var command_len: usize = 0;
 

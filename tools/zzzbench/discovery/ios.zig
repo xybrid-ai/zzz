@@ -18,7 +18,7 @@ const TimeoutReport = stand_in.TimeoutReport;
 
 /// On-device port the iOS probe app is expected to listen on.
 /// Deliberately matches zzzprobe's default and Android's device port.
-pub const device_port: u16 = 7779;
+const device_port: u16 = 7779;
 
 const Device = struct {
     label: []const u8,
@@ -219,16 +219,16 @@ fn listDevicesJson(gpa: std.mem.Allocator, io: std.Io, query: process.Query) ![]
     }
 
     // Bounded, so that a large JSON dump cannot flood the screen.
-    const relayed_max = 512;
+    const relayed_bytes_max = 512;
     const stderr = if (last_stderr) |s| std.mem.trim(u8, s, " \t\r\n") else "";
     const stdout = if (last_stdout) |s| std.mem.trim(u8, s, " \t\r\n") else "";
     if (stderr.len > 0) {
         tty.diag("zzzbench: `xcrun devicectl list devices` failed after {d} attempts (stderr: {f})\n", .{
-            max_attempts, tty.quoted(stderr, relayed_max),
+            max_attempts, tty.quoted(stderr, relayed_bytes_max),
         });
     } else if (stdout.len > 0) {
         tty.diag("zzzbench: `xcrun devicectl list devices` failed after {d} attempts (stdout: {f})\n", .{
-            max_attempts, tty.quoted(stdout, relayed_max),
+            max_attempts, tty.quoted(stdout, relayed_bytes_max),
         });
     } else {
         tty.diag("zzzbench: `xcrun devicectl list devices` failed after {d} attempts with no stdout/stderr\n", .{max_attempts});

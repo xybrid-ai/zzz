@@ -59,7 +59,7 @@ pub fn guarded(
 /// What the prompt asks. Everything but a host key is a secret: OpenSSH's
 /// password and passphrase prompts, and whatever a server's
 /// keyboard-interactive login says.
-pub fn classify(prompt: []const u8) Asked {
+fn classify(prompt: []const u8) Asked {
     if (std.ascii.findIgnoreCase(prompt, "authenticity of host") != null or
         std.ascii.findIgnoreCase(prompt, "continue connecting") != null) return .host_key;
     return .secret;

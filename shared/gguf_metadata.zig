@@ -16,6 +16,7 @@ const architecture_bytes_max: usize = 128;
 const Cursor = struct {
     data: []const u8,
     pos: usize = 0,
+    /// Metadata values that may still be skipped, those inside arrays included.
     budget: usize = 4 * 1024 * 1024,
 
     fn take(self: *Cursor, n: u64) ![]const u8 {
@@ -33,7 +34,8 @@ const Cursor = struct {
         return self.take(try self.int(u64));
     }
 
-    fn skip(self: *Cursor, tag: u32, depth: u8) anyerror!void {
+    /// Its errors are named because it calls itself.
+    fn skip(self: *Cursor, tag: u32, depth: u8) error{ TruncatedMetadata, MetadataTooLarge, InvalidValueType }!void {
         if (depth > 8 or self.budget == 0) return error.MetadataTooLarge;
         self.budget -= 1;
         switch (tag) {

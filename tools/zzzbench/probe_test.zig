@@ -1,10 +1,9 @@
 //! `--probe-test`: a wire diagnostic that bypasses the TUI entirely.
 //!
 //! Connects to the primary endpoint and each peer, reads Hello, reads
-//! N telemetry frames within a deadline, and prints structured PASS/FAIL.
-//! Replaces the manual `nc 127.0.0.1 PORT | xxd` + `cat /proc/net/tcp`
-//! dance when setup friction shows up (adb forward stuck, wrong port, dead
-//! probe).
+//! N telemetry frames within a deadline, and prints structured PASS/FAIL:
+//! for a setup that does not connect, as with a stuck adb forward, a wrong
+//! port or a dead probe.
 //!
 //! The report goes to stderr and is all this command is for, so a line that
 //! cannot be written ends it.
@@ -75,6 +74,7 @@ fn testOne(endpoint: []const u8) ReportError!bool {
         try tty.report("  cores      INFO probe reports no core counts — threads stays at the bench default\n", .{});
     }
 
+    // Its answer is optional, and a lost connection fails the frames below.
     wire.requestHardwareInfo(fd) catch {};
 
     const t_telem = time_compat.nanoTimestamp();

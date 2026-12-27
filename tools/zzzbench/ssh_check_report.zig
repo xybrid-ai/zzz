@@ -19,7 +19,7 @@ pub const Case = struct {
     processes_at_assertion: []const u8 = "",
 };
 
-pub const limits = [_][]const u8{
+const limits = [_][]const u8{
     "Heartbeats establish supervisor liveness, not main-thread progress.",
     "A hard probe crash protects direct children, not arbitrary forked descendants.",
     "Android parent-death protection is outside this Linux SSH check.",

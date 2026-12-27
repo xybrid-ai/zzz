@@ -20,6 +20,8 @@ pub const query_timeout_ms: u32 = 10 * std.time.ms_per_s;
 /// whole of it takes has no limit: that depends on the file and the link.
 pub const transfer_idle_ms: u32 = 5 * std.time.ms_per_min;
 
+/// Set, by whichever thread owned it, once a child could not be ended, and
+/// never cleared. The SSH check claims no clean exit after that.
 pub var cleanup_unverified: std.atomic.Value(bool) = .init(false);
 
 pub fn now() i128 {
@@ -144,7 +146,7 @@ pub const Output = struct {
 };
 
 /// What is kept of a stream unless its reader says otherwise.
-const default_output_limit = 64 * 1024;
+const default_output_bytes = 64 * 1024;
 
 /// What becomes of output past its limit.
 pub const Overflow = enum {
@@ -174,8 +176,8 @@ pub const RunOptions = struct {
     idle_ms: ?u32 = null,
     watch: ?Watch = null,
     interrupted: ?*const std.atomic.Value(bool) = null,
-    stdout_limit: usize = default_output_limit,
-    stderr_limit: usize = default_output_limit,
+    stdout_limit: usize = default_output_bytes,
+    stderr_limit: usize = default_output_bytes,
     overflow: Overflow = .fail,
     /// Null inherits the bench's environment. Its `PATH` finds the program.
     environ_map: ?*const std.process.Environ.Map = null,
@@ -302,7 +304,7 @@ const Collecting = struct {
     idle_ms: ?u32 = null,
     watch: ?Watch = null,
     stdout_limit: usize,
-    stderr_limit: usize = default_output_limit,
+    stderr_limit: usize = default_output_bytes,
     overflow: Overflow = .fail,
     answer_bytes: ?usize = null,
     /// How long a gone child's pipes are read for what it left in them, which

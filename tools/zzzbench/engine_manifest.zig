@@ -1,9 +1,10 @@
-//! Declarative engine manifests and command resolution.
+//! Declarative engine manifests: what one holds, and the parser that reads it.
+//! `engine_command` makes a command of one.
 
 const std = @import("std");
 const proto = @import("proto");
 
-pub const schema_version: u32 = 1;
+const schema_version: u32 = 1;
 pub const manifest_bytes_max: usize = 64 * 1024;
 
 /// A command travels in one `proto.ExecRequest`, which sets these limits.

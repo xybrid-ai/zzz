@@ -1,9 +1,9 @@
 //! `~/.config/zzzbench/config.toml` (or `$XDG_CONFIG_HOME/zzzbench/config.toml`).
 //!
-//! Only the shape the README documents is read: top-level keys whose value
-//! is an array of plain strings (`model_dirs`, `ssh_hosts`). That keeps the
-//! bench free of a TOML dependency, and anything outside the shape is
-//! refused rather than guessed at.
+//! Only the shape docs/usage.md documents is read: top-level keys whose value
+//! is an array of plain strings (`model_dirs`, `ssh_hosts`,
+//! `ssh_config_exclude`). That keeps the bench free of a TOML dependency, and
+//! anything outside the shape is refused rather than guessed at.
 
 const std = @import("std");
 

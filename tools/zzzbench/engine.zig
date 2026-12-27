@@ -5,6 +5,7 @@
 const std = @import("std");
 const contract = @import("engine_contract");
 const proto = @import("proto");
+const time_compat = @import("time_compat");
 const bundle = @import("bundle.zig");
 const process = @import("process.zig");
 const StandIn = @import("stand_in.zig").StandIn;
@@ -24,10 +25,9 @@ pub const phase_prefill: u8 = 0;
 pub const phase_decode: u8 = 1;
 pub const phase_done: u8 = 2;
 
-/// What the dashboard is looking at. These were two states — running
-/// and not — until the header began reporting them differently. A
-/// finished run is a result worth reading; an empty session and a
-/// crashed one are not, and they are not each other either.
+/// What the dashboard is looking at. A finished run is a result worth
+/// reading; an empty session and a crashed one are not, and they are not
+/// each other either.
 pub const State = enum { never_ran, running, complete, failed };
 
 pub const Progress = struct {
@@ -110,14 +110,12 @@ pub const Progress = struct {
         return true;
     }
 
-    /// A report is proof of life, so it outranks `failed`. A probe whose
+    /// A report is proof of life, so it clears `failed`. A probe whose
     /// socket dropped mid-run is marked failed because nothing more may
-    /// ever arrive; when it reconnects and the run turns out to have
-    /// survived, the reports that follow are the run, and leaving the
-    /// flag set would caption a finished benchmark `NO RESULT` with its
-    /// rate sitting right beside it. A dead host-local engine cannot get
-    /// here: its pipe is closed before the flag is set. Callers holding a
-    /// live stream go through `take`, which knows about abandoned runs.
+    /// ever arrive; if it reconnects and the run has survived, the reports
+    /// that follow are that run. A dead host-local engine cannot get here:
+    /// its pipe is closed before the flag is set. Callers holding a live
+    /// stream go through `take`, which knows about abandoned runs.
     pub fn update(self: *Progress, rep: proto.EngineReport) void {
         self.failed = false;
         self.have_report = true;
@@ -142,10 +140,8 @@ pub const Progress = struct {
         if (self.failed or self.abandoned) return .failed;
         if (!self.have_report) return if (self.requested) .running else .never_ran;
         if (self.phase <= phase_decode) return .running;
-        // Zero tokens is not a result whatever rate came with it. An
-        // engine that decoded nothing and reported a rate anyway is
-        // reporting a division, not a measurement — that is exactly how
-        // a 9999 tok/s headline reached the dashboard.
+        // Zero tokens is not a result whatever rate came with it: that
+        // rate is a division, not a measurement.
         if (self.producedTokens() == 0) return .failed;
         return if (validTokS(self.decode_tok_s)) .complete else .failed;
     }
@@ -212,8 +208,7 @@ pub fn parseSpec(spec: []const u8) ?Engine {
 /// the broadcast path.
 pub const Runner = struct {
     allocator: std.mem.Allocator,
-    /// Io used to spawn/kill the engine child (0.16 routes process
-    /// control through the Io interface).
+    /// What the engine is started and ended with.
     io: std.Io,
     child: ?std.process.Child = null,
     // The run owns its pipes even after waitpid reaps the child. Buffered
@@ -270,7 +265,7 @@ pub const Runner = struct {
         self.child = c;
         self.term = null;
         self.terminal = null;
-        self.deadline_ns = @import("time_compat").nanoTimestamp() + idle_ns;
+        self.deadline_ns = time_compat.nanoTimestamp() + idle_ns;
         self.stdout_fd = if (c.stdout) |f| f.handle else null;
         self.stderr_fd = if (c.stderr) |f| f.handle else null;
         self.stderr_len = 0;
@@ -791,8 +786,7 @@ test "no banner yet reads as unknown rather than as a fast build" {
 test "a run that decoded nothing is a failure, whatever rate it reports" {
     // What a harness produces when the model emits EOS at the first
     // step and the rate is computed anyway: zero tokens, essentially
-    // zero elapsed, and a division between them. The dashboard drew
-    // that as `9999 tok/s` for LFM2.5-350M before this gate existed.
+    // zero elapsed, and a division between them.
     var p = Progress{};
     p.update(.{
         .phase = phase_done,

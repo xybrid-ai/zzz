@@ -12,6 +12,8 @@ const std = @import("std");
 const builtin = @import("builtin");
 
 const tty = @import("tty.zig");
+
+// `build.zig` exports both paths to the packages that assemble bundles.
 pub const android_dir = "share/zzzbench/v1/aarch64-linux-android";
 pub const macos_dir = "share/zzzbench/v1/aarch64-macos";
 pub const Artifact = enum { probe, engine };
@@ -80,7 +82,7 @@ pub fn engineTier(allocator: std.mem.Allocator, info: []const u8) !?Tier {
 
 /// The absolute path of `override`, else of the artifact in the bundle that
 /// `executable` is part of. Caller owns it.
-pub fn resolve(
+fn resolve(
     allocator: std.mem.Allocator,
     io: std.Io,
     executable: []const u8,
@@ -213,7 +215,7 @@ pub fn supplied(
 }
 
 /// ELF64, little-endian, EM_AARCH64.
-pub fn isAarch64Elf(header: []const u8) bool {
+fn isAarch64Elf(header: []const u8) bool {
     return header.len >= 20 and std.mem.eql(u8, header[0..4], "\x7fELF") and
         header[4] == 2 and header[5] == 1 and
         std.mem.readInt(u16, header[18..20], .little) == 183;

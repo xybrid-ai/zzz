@@ -1,19 +1,11 @@
 //! Socket operations used by zzzprobe and zzzbench.
 //!
-//! Zig 0.16 removed `socket`, `bind`, `listen`, `accept`, `connect`,
-//! `getsockopt`, `fcntl`, `write`, and `close` from `std.posix`, and
-//! deleted `std.net` entirely, in favor of the `std.Io.net` vtable
-//! interface. The tools run a single-client `poll()` event loop: the probe
-//! streams 10 Hz telemetry to one bench viewer over one socket.
-//!
-//! This module provides the required calls, routing
-//! to raw `std.os.linux` syscalls on Linux/Android (where zzzprobe
-//! ships, often without libc) and to libc on Darwin (where zzzbench, the
-//! host TUI, runs and already links libc for `ioctl`/`TIOCGWINSZ`).
-//!
-//! Functions that survived the 0.16 cull — `setsockopt`, `poll`, `read`
-//! — are still called as `std.posix.*` directly at the use sites; only
-//! the removed ones are re-exported here.
+//! The tools run a single-client `poll()` loop of their own, on descriptors.
+//! Zig 0.16 has its networking behind an `Io`, in `std.Io.net`, and
+//! `std.posix` has no `socket`, `bind`, `listen`, `accept`, `connect`,
+//! `getsockopt`, `fcntl`, `write` or `close`. They are here: raw system calls
+//! on Linux and Android, where zzzprobe often runs without libc, and libc on
+//! Darwin. `setsockopt`, `poll` and `read` are called in `std.posix`.
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -164,22 +156,14 @@ pub fn getsockopt(fd: fd_t, level: i32, optname: u32, opt: []u8) Error!void {
     if (libcErr(std.c.getsockopt(fd, level, optname, opt.ptr, &len))) |e| return e;
 }
 
-/// Write all-or-some. Returns bytes written (> 0) or one of
-/// `WouldBlock` / `BrokenPipe` / `ConnectionResetByPeer`, matching the
-/// errors the tool write loops already branch on.
+/// Write as much of `bytes` as `fd` takes, and return how much that was.
 ///
-/// `EINTR` is retried internally (bounded) rather than surfaced — a
-/// signal arriving mid-write (e.g. SIGWINCH while zzzbench is painting
-/// the TUI to stdout, which now routes through this shim) must not
-/// collapse to a fatal `SocketError` and tear down the render loop.
-/// Retrying `EINTR` keeps interrupted writes from failing the render loop.
+/// An interrupted write is retried, up to `retries_max` times: the dashboard
+/// is drawn through here, and a SIGWINCH meanwhile must not end it.
 pub fn write(fd: fd_t, bytes: []const u8) Error!usize {
     var retries: u32 = 0;
     const retries_max: u32 = 256;
     while (true) {
-        // Intercept EINTR for the retry, then delegate every other
-        // outcome to the shared errno helpers — keeps each backend block
-        // straightforward and consistent with the rest of the file.
         if (is_linux) {
             const rc = linux.write(fd, bytes.ptr, bytes.len);
             if (linux.errno(rc) == .INTR) {
@@ -226,10 +210,9 @@ pub fn setNonBlocking(fd: fd_t) Error!void {
     if (libcErr(std.c.fcntl(fd, std.posix.F.SETFL, flags_u | nonblock_bit))) |e| return e;
 }
 
-/// Drop-in for the removed `std.net.Address`, scoped to the two address
-/// families the tools use: IPv4 loopback (TCP) and Unix-domain (path or
-/// abstract). Holds the platform `sockaddr` inline so `ptr()`/`len()`
-/// hand a stable pointer to `bind`/`connect`.
+/// An address of the two families the tools use: IPv4 (TCP) and Unix-domain
+/// (path or abstract). Holds the platform `sockaddr` inline, so what `ptr()`
+/// returns is valid for as long as the address stays where it is.
 pub const Address = union(enum) {
     in: sockaddr.in,
     un: struct { sa: sockaddr.un, len: socklen_t },
