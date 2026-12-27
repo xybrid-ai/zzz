@@ -66,7 +66,7 @@ pub const Recorder = struct {
     /// Asked before each repetition. Stopping leaves the repetitions
     /// that did not happen marked `not_run`, so the arm publishes no
     /// aggregate rather than a shorter one.
-    stopRequested: *const fn (context: *anyopaque) bool = noopStop,
+    stop_requested: *const fn (context: *anyopaque) bool = noopStop,
 
     fn noopStarted(_: *anyopaque, _: Invocation) void {}
     fn noopProgress(_: *anyopaque, _: Invocation, _: engine_parser.Progress) void {}
@@ -138,7 +138,7 @@ pub fn execute(
                 .timeout_ms = plan.policy.timeout_ms,
             };
             if (recorder) |watch| {
-                if (watch.stopRequested(watch.context)) break :rounds;
+                if (watch.stop_requested(watch.context)) break :rounds;
                 watch.started(watch.context, invocation);
             }
             const repetition = try runOnce(gpa, arena, parse_buffer, plan, arm, invocation, transport, recorder);
@@ -790,7 +790,7 @@ const Stopper = struct {
     started_count: usize = 0,
 
     fn recorder(self: *Stopper) Recorder {
-        return .{ .context = self, .started = started, .stopRequested = stopRequested };
+        return .{ .context = self, .started = started, .stop_requested = stopRequested };
     }
 
     fn started(context: *anyopaque, _: Invocation) void {

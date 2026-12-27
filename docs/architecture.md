@@ -127,15 +127,18 @@ under [Known Limits](#known-limits).
 
 | Work | Limit | At the limit |
 |---|---|---|
-| A question to `adb`, `devicectl`, or another local tool | 10 s, and 64 KiB of each stream unless the caller sets another size | The child is ended and the question fails |
-| A question to an SSH host | 15 s; 8 s for the check of who it is | The same; the listing gives the reason |
+| A question to `adb`, `devicectl`, or another local tool | 10 s, or 2 s for what `ssh` says of itself and its configuration; 64 KiB of each stream unless the caller sets another size | The child is ended and the question fails |
+| A question to an SSH host | 15 s; 8 s for the check of who it is, 25 s for what its engine is | The same; the listing gives the reason |
+| Asking an engine on this computer or a phone what it is | 10 s, and 16 KiB of each stream | It is killed and not used |
 | An upload over `adb` or SSH | 5 minutes without progress | The transfer fails |
 | Checksums on a device | 10 minutes | The model is not used; a receipt records no digest |
 | Ending a child process | 200 ms after `SIGTERM`, 1 s after `SIGKILL` | It is left behind; a command says so on stderr |
+| Ending the dashboard's host engine | The same, with no time after `SIGTERM` | The same |
+| Ending an SSH session or login | 2 s after its input ends, 2 s after `SIGTERM` | It is killed |
 | Asking SSH hosts at once | 8 workers | The other hosts wait their turn |
 | SSH sessions and logins open at once | 32 and 16 | The next is refused |
 | A login someone types | 10 minutes | It is ended |
-| Connecting to a probe | 250 ms, then about 1 s for its Hello; 8 s over SSH | The attempt fails; the next follows after 250 ms, then twice as long each time, up to 4 s |
+| Connecting to a probe | 250 ms once its address is known, then about 1 s for its Hello; 8 s over SSH | The attempt fails; the next follows after 250 ms, then twice as long each time, up to 4 s |
 | A frame from a probe | `proto.max_frame_bytes` | A longer length is a desync: the connection is dropped |
 | An SSH session gone quiet | 20 s | It is closed and connected again |
 | A run of the host engine | 5 minutes between reports, 5 s to finish after the last | The engine is killed and the run has no result |
@@ -150,7 +153,9 @@ under [Known Limits](#known-limits).
 
 The dashboard's event loop waits at most 100 ms at a time, and nothing it calls
 between two polls may wait long. The exceptions are what the operator asked for and
-watches (a picker, a model on its way, a login) and connecting to a lost probe.
+watches (a picker, a model on its way, a login), connecting to a lost probe, and
+asking the host engine what it is before each run: one that never answers holds
+the dashboard for the limit above.
 
 ## Memory
 
@@ -220,6 +225,8 @@ this section says otherwise. Remove an entry with the change that makes it untru
   limit on that, since a shortened stream could not be checked again.
 - A lost probe that accepts a connection and says nothing holds the dashboard for
   the time its Hello is given, on every attempt.
+- Looking up a probe's host name, as every iOS device has one, takes as long as
+  macOS does to answer, on every attempt to connect. The dashboard waits for it.
 - An SSH session's own thread waits for as long as it takes the system to give up a
   killed `ssh`. The bench does not wait for that thread longer than 5 s when it
   exits.
@@ -237,6 +244,13 @@ this section says otherwise. Remove an entry with the change that makes it untru
 
 - `stdout_limit` and `stderr_limit` count bytes without saying so. They are named
   after the fields of `std.process.RunOptions` they stand in for.
+
+**Names**
+
+- `DevicectlList` in `tools/zzzbench/discovery/ios.zig` has fields in `camelCase`:
+  they are the keys of the JSON it is read from.
+- The repository checks read the names of functions and types. That everything else
+  is in `snake_case` is for a reviewer to see.
 
 **Failure Paths**
 

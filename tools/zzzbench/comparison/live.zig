@@ -80,7 +80,7 @@ pub const LiveComparison = struct {
             .output = output,
             .finished = finished,
             .progress = progress,
-            .stopRequested = stopRequested,
+            .stop_requested = stopRequested,
         };
     }
 

@@ -3,10 +3,14 @@
 //!
 //! It is one thread, and nothing it calls between two polls may wait long. The
 //! exceptions are what the operator asked for and watches — a picker, a model
-//! on its way to a device, a login — and a lost probe being connected again:
-//! one that accepts and says nothing holds the loop for the time
-//! `wire.connectAndReadHello` gives its Hello, about a second, or
-//! `ssh_transport.hello_timeout_ns` over SSH.
+//! on its way to a device, a login — and two more:
+//!
+//! - A lost probe being connected again. One that accepts and says nothing
+//!   holds the loop for the time `wire.connectAndReadHello` gives its Hello,
+//!   about a second, or `ssh_transport.hello_timeout_ns` over SSH; a host name
+//!   is looked up first, for as long as the system takes.
+//! - This Mac's engine being asked what it is before a run. One that does not
+//!   answer holds the loop for `engine_contract.info_timeout_s`.
 
 const builtin = @import("builtin");
 const std = @import("std");

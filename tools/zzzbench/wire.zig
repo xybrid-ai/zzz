@@ -205,7 +205,8 @@ test "probe platform comes from Hello.platform, else the legacy source inference
 
 // --- connecting ---------------------------------------------------
 
-/// Cap on the time spent in a single connect attempt. Picked short so
+/// Cap on the time spent in a single connect attempt, but for looking a host
+/// name up, which takes as long as the system does. Picked short so
 /// a peer at a network-unreachable address (`--probe pixel:tcp:
 /// 192.0.2.50:7779` after the wifi drops) doesn't stall the render
 /// loop on the OS-level TCP SYN timeout (20–75 s on Linux/macOS).
@@ -236,7 +237,8 @@ pub fn parseTcpEndpoint(endpoint: []const u8) !TcpEndpoint {
     };
 }
 
-/// Connect to the probe with a bounded latency. The socket is created
+/// Connect to the probe with a latency bounded by `connect_timeout_ms`, plus
+/// the lookup of a host name if there is one. The socket is created
 /// `SOCK_NONBLOCK` so `connect()` returns immediately with
 /// `EINPROGRESS`; we then poll() up to `connect_timeout_ms` for
 /// POLL.OUT and check SO_ERROR to confirm the connect actually

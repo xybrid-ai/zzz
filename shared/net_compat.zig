@@ -231,7 +231,8 @@ pub const Address = union(enum) {
 
     /// Build an IPv4 TCP address from either a dotted-quad literal or,
     /// on Darwin hosts, a DNS/mDNS hostname. zzzbench uses this for
-    /// non-Android device probes such as `tcp:iphone.local:7779`.
+    /// non-Android device probes such as `tcp:iphone.local:7779`. A
+    /// name is looked up on the calling thread, without a limit.
     pub fn initIp4Host(host: []const u8, port: u16) Error!Address {
         if (parseIp4Bytes(host)) |bytes| return initIp4(bytes, port);
 
