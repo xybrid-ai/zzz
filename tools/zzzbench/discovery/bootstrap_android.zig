@@ -269,12 +269,28 @@ fn killProbeTree(gpa: std.mem.Allocator, io: std.Io, adb: android.Adb, serial: [
         tree_buf[0] = pid;
         break :blk tree_buf[0..1];
     };
-    // Pids are digits only (`isPid`), so one unquoted command is safe.
-    var command_buf: [16 + max_tree * 11]u8 = undefined;
-    var command: std.Io.Writer = .fixed(&command_buf);
+    var command_buf: [kill_command_max]u8 = undefined;
+    try adbChecked(gpa, io, adb, &.{ "adb", "-s", serial, "shell", killCommand(&command_buf, tree) });
+}
+
+const kill_command_max = "kill -9".len + max_tree * (1 + pid_digits_max);
+
+/// The command that kills `tree`, in `buf`. Its pids are digits only and at
+/// most `pid_digits_max` of them (`isPid`): safe unquoted, and never too long.
+fn killCommand(buf: *[kill_command_max]u8, tree: []const []const u8) []const u8 {
+    std.debug.assert(tree.len <= max_tree);
+    var command: std.Io.Writer = .fixed(buf);
     command.writeAll("kill -9") catch unreachable;
-    for (tree) |member| command.print(" {s}", .{member}) catch unreachable;
-    try adbChecked(gpa, io, adb, &.{ "adb", "-s", serial, "shell", command.buffered() });
+    for (tree) |pid| command.print(" {s}", .{pid}) catch unreachable;
+    return command.buffered();
+}
+
+test "the kill command holds a full tree of the longest pids" {
+    const longest = "4194304000";
+    try std.testing.expect(isPid(longest) and !isPid(longest ++ "0"));
+    var buf: [kill_command_max]u8 = undefined;
+    const tree: [max_tree][]const u8 = @splat(longest);
+    try std.testing.expectEqualStrings("kill -9" ++ (" " ++ longest) ** max_tree, killCommand(&buf, &tree));
 }
 
 /// `root` and every process descended from it, read from
@@ -598,7 +614,7 @@ fn reuseDecisionFor(
 pub const ProbeBuffers = struct {
     path: [256]u8 = undefined,
     engine: [256]u8 = undefined,
-    pid: [32]u8 = undefined,
+    pid: [pid_digits_max]u8 = undefined,
 };
 
 /// Ask the device which probe is running. Null when none is, or when
@@ -731,10 +747,12 @@ const ProbeLines = struct {
     }
 };
 
-/// Bounded as well as numeric, so every pid fits `ProbeBuffers.pid`;
 /// Linux tops out at 4194304.
+const pid_digits_max = 10;
+
+/// Bounded as well as numeric, so every pid fits `ProbeBuffers.pid`.
 fn isPid(field: []const u8) bool {
-    if (field.len == 0 or field.len > 10) return false;
+    if (field.len == 0 or field.len > pid_digits_max) return false;
     for (field) |c| if (!std.ascii.isDigit(c)) return false;
     return true;
 }
@@ -836,6 +854,7 @@ pub fn remoteWorkspacePath(workspace_path: []const u8, out: *[96]u8) []const u8 
     var digest: [std.crypto.hash.sha2.Sha256.digest_length]u8 = undefined;
     std.crypto.hash.sha2.Sha256.hash(workspace_path, &digest, .{});
     const hex = std.fmt.bytesToHex(digest, .lower);
+    // The same 32 bytes long for every workspace.
     return std.fmt.bufPrint(out, "/data/local/tmp/zzz-{s}", .{hex[0..12]}) catch unreachable;
 }
 
