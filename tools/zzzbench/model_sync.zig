@@ -514,6 +514,11 @@ fn upsertCache(
 /// Replace the cache file at `path`, creating its directory. The new text is
 /// on disk under a temporary name before it takes the old one's place, so an
 /// interrupted write leaves the previous cache whole.
+///
+/// Nothing locks it between `loadCache` and here, so of two benches at once
+/// the later can drop what the other recorded, which costs a checksum on the
+/// device. An entry it brings back is still true: the start of a model's
+/// digest is in its path, so the file there does not become another model.
 fn writeCache(gpa: std.mem.Allocator, io: std.Io, path: []const u8, entries: []const CacheEntry) !void {
     var output: std.Io.Writer.Allocating = .init(gpa);
     defer output.deinit();
