@@ -111,7 +111,7 @@ fn queryInfoWithin(allocator: std.mem.Allocator, io: std.Io, argv: []const []con
     // a trickling child writes.
     const deadline = limit.toDeadline(io);
     var child = try std.process.spawn(io, .{ .argv = argv, .stdin = .ignore, .stdout = .pipe, .stderr = .pipe });
-    defer child.kill(io);
+    defer kill(&child, io);
 
     var streams_buf: std.Io.File.MultiReader.Buffer(2) = undefined;
     var streams: std.Io.File.MultiReader = undefined;
@@ -131,6 +131,13 @@ fn queryInfoWithin(allocator: std.mem.Allocator, io: std.Io, argv: []const []con
     const term = try waitUntil(&child, io, deadline.deadline);
     if (term != .exited or term.exited != 0) return error.EngineInfoFailed;
     return streams.toOwnedSlice(0);
+}
+
+/// End `child`, if it has not. `Child.kill` asks with SIGTERM, which a program
+/// may ignore, and then waits for as long as it runs.
+fn kill(child: *std.process.Child, io: std.Io) void {
+    if (builtin.os.tag != .windows) if (child.id) |pid| std.posix.kill(pid, .KILL) catch {};
+    child.kill(io);
 }
 
 /// Reap `child`, whose output has ended. That does not mean it has: a process
@@ -226,6 +233,8 @@ test "a bench-info query that never exits is killed at the deadline" {
         "#!/bin/sh\nexec sleep 30\n",
         // Its output ends at once, and it does not.
         "#!/bin/sh\nexec >&- 2>&-\nexec sleep 30\n",
+        // Asked to end, it stays.
+        "#!/bin/sh\ntrap '' TERM\nexec sleep 30\n",
     }) |script| {
         const started = std.Io.Clock.awake.now(io);
         try std.testing.expectError(error.EngineInfoTimeout, queryScript(script, 200));
