@@ -116,6 +116,17 @@ pub fn openDir(comptime failure: std.Io.Dir.OpenError) std.Io {
     }.fail);
 }
 
+/// Opening the directory `name` in another one fails with `failure`; every
+/// other open is real.
+pub fn openDirNamed(comptime name: []const u8, comptime failure: std.Io.Dir.OpenError) std.Io {
+    return replacing("dirOpenDir", struct {
+        fn open(userdata: ?*anyopaque, dir: std.Io.Dir, path: []const u8, options: std.Io.Dir.OpenOptions) std.Io.Dir.OpenError!std.Io.Dir {
+            if (std.mem.eql(u8, std.fs.path.basename(path), name)) return failure;
+            return std.testing.io.vtable.dirOpenDir(userdata, dir, path, options);
+        }
+    }.open);
+}
+
 /// Every access check fails with `failure`, whatever the path.
 pub fn access(comptime failure: std.Io.Dir.AccessError) std.Io {
     return replacing("dirAccess", struct {

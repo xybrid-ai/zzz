@@ -20,7 +20,8 @@ pub const LoadOptions = struct {
 
 /// The built-in manifests, the user's, then those in `engine_dirs`, sorted by id;
 /// of two with the same id the later one counts. The list, its strings and the
-/// text of a `diagnostic` are `arena`'s.
+/// text of a `diagnostic` are `arena`'s. On an error the `diagnostic` names the
+/// directory or the file it was met in, if it was in one.
 pub fn load(
     gpa: std.mem.Allocator,
     arena: std.mem.Allocator,
@@ -46,8 +47,8 @@ pub fn load(
 /// Say on stderr why `load` failed, with the `diagnostic` it filled in.
 pub fn reportError(err: anyerror, diagnostic: manifest_mod.Diagnostic) void {
     if (err != error.InvalidManifest) {
-        tty.diag("zzzbench: engine discovery failed: {s}\n", .{@errorName(err)});
-        return;
+        if (diagnostic.source.len == 0) return tty.diag("zzzbench: engine discovery failed: {s}\n", .{@errorName(err)});
+        return tty.diag("zzzbench: cannot read engine manifests from {f}: {s}\n", .{ tty.safe(diagnostic.source), @errorName(err) });
     }
     const problem: std.fmt.Alt(manifest_mod.Diagnostic, writeManifestProblem) = .{ .data = diagnostic };
     tty.diag("zzzbench: invalid engine manifest {f}\n", .{problem});
@@ -77,6 +78,8 @@ pub fn loadBuiltins(
     return manifests.toOwnedSlice(arena);
 }
 
+/// The manifests in the directory at `path`, which has to be there if it is
+/// `required`.
 fn loadDirectory(
     gpa: std.mem.Allocator,
     arena: std.mem.Allocator,
@@ -86,14 +89,9 @@ fn loadDirectory(
     manifests: *std.ArrayListUnmanaged(Manifest),
     diagnostic: *manifest_mod.Diagnostic,
 ) !void {
-    var directory = std.Io.Dir.cwd().openDir(io, path, .{ .iterate = true }) catch |err| {
-        if (!required) {
-            switch (err) {
-                error.FileNotFound, error.NotDir, error.AccessDenied => return,
-                else => {},
-            }
-        }
-        return err;
+    var directory = std.Io.Dir.cwd().openDir(io, path, .{ .iterate = true }) catch |err| switch (err) {
+        error.FileNotFound, error.NotDir => return if (required) unreadable(arena, diagnostic, path, err) else {},
+        else => return unreadable(arena, diagnostic, path, err),
     };
     defer directory.close(io);
 
@@ -103,7 +101,7 @@ fn loadDirectory(
         names.deinit(gpa);
     }
     var iterator = directory.iterate();
-    while (try iterator.next(io)) |entry| {
+    while (iterator.next(io) catch |err| return unreadable(arena, diagnostic, path, err)) |entry| {
         if (entry.kind != .file and entry.kind != .sym_link) continue;
         if (!std.mem.endsWith(u8, entry.name, ".toml")) continue;
         const name = try gpa.dupe(u8, entry.name);
@@ -129,12 +127,18 @@ fn loadDirectory(
                 };
                 return error.InvalidManifest;
             },
-            else => return err,
+            else => return unreadable(arena, diagnostic, source, err),
         };
         defer gpa.free(text);
         const parsed = try manifest_mod.parse(arena, source, text, diagnostic);
         try put(arena, manifests, parsed);
     }
+}
+
+/// `err`, once `diagnostic` names the `source` it was met in.
+fn unreadable(arena: std.mem.Allocator, diagnostic: *manifest_mod.Diagnostic, source: []const u8, err: anyerror) anyerror {
+    diagnostic.* = .{ .source = try arena.dupe(u8, source) };
+    return err;
 }
 
 fn defaultDirectory(
@@ -393,6 +397,51 @@ test "a failed file keeps its source and field diagnostic alive" {
         diagnostic.source,
         "invalid-engine.toml",
     ));
+}
+
+test "a directory or manifest that cannot be read is named; only the user's default one may be missing" {
+    const failing_io = @import("failing_io.zig");
+    const Stderr = @import("stand_in.zig").Stderr;
+    const gpa = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "extra.toml", .data = "" });
+    const dir = try tmp.dir.realPathFileAlloc(std.testing.io, ".", arena);
+    const default: LoadOptions = .{ .config_home = "/config" };
+    const Case = struct { io: std.Io, options: LoadOptions, failure: anyerror, said: []const u8 };
+    for ([_]Case{
+        .{
+            .io = std.testing.io,
+            .options = .{ .engine_dirs = &.{"/no-such\x1b[2J"} },
+            .failure = error.FileNotFound,
+            .said = "zzzbench: cannot read engine manifests from /no-such?[2J: FileNotFound\n",
+        },
+        .{
+            .io = failing_io.openDir(error.AccessDenied),
+            .options = default,
+            .failure = error.AccessDenied,
+            .said = "zzzbench: cannot read engine manifests from /config/zzzbench/engines: AccessDenied\n",
+        },
+        .{
+            .io = failing_io.openFile(error.AccessDenied),
+            .options = .{ .engine_dirs = &.{dir} },
+            .failure = error.AccessDenied,
+            .said = try std.fmt.allocPrint(arena, "zzzbench: cannot read engine manifests from {s}/extra.toml: AccessDenied\n", .{dir}),
+        },
+    }) |case| {
+        var diagnostic: manifest_mod.Diagnostic = .{};
+        try std.testing.expectError(case.failure, load(gpa, arena, case.io, case.options, &diagnostic));
+        var stderr: Stderr = try .begin();
+        defer stderr.deinit();
+        reportError(case.failure, diagnostic);
+        try std.testing.expectEqualStrings(case.said, try stderr.take());
+    }
+    var diagnostic: manifest_mod.Diagnostic = .{};
+    const manifests = try load(gpa, arena, failing_io.openDir(error.FileNotFound), default, &diagnostic);
+    try std.testing.expectEqual(builtin_files.len, manifests.len);
 }
 
 fn loadFrom(gpa: std.mem.Allocator, path: []const u8) !void {

@@ -19,7 +19,8 @@ whole earlier manifest:
 3. Each `--engine-dir DIR`, in command-line order.
 
 Within a directory, `.toml` files load in filename order. A missing default config
-directory is allowed; an explicit `--engine-dir` must exist. Unknown fields,
+directory is allowed; an explicit `--engine-dir` must exist. A directory or file
+that cannot be read is an error, which names it. Unknown fields,
 duplicate fields, and invalid manifests fail with source and field diagnostics.
 An override must be a complete manifest, not a partial configuration patch.
 

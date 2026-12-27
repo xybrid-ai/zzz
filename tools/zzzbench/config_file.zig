@@ -17,6 +17,7 @@ const max_array_values = 256;
 pub fn describe(err: anyerror) []const u8 {
     return switch (err) {
         error.ConfigTooLarge => std.fmt.comptimePrint("larger than {d} KiB", .{max_file_bytes / 1024}),
+        error.ConfigAccessDenied => "access denied",
         error.ConfigListTooLong => std.fmt.comptimePrint("more than {d} entries", .{max_array_values}),
         error.InvalidConfig => "not a list of plain strings",
         else => @errorName(err),
@@ -39,7 +40,8 @@ pub fn read(
     // A read that reaches its limit fails, so one more byte is allowed for a
     // file of exactly the largest size.
     return std.Io.Dir.cwd().readFileAlloc(io, path, gpa, .limited(max_file_bytes + 1)) catch |err| switch (err) {
-        error.FileNotFound, error.AccessDenied => null,
+        error.FileNotFound => null,
+        error.AccessDenied, error.PermissionDenied => error.ConfigAccessDenied,
         error.StreamTooLong => error.ConfigTooLarge,
         else => |e| e,
     };
@@ -233,6 +235,16 @@ test "a config or list at its limit is read; one past it is refused by name" {
     try std.testing.expectEqualStrings("more than 256 entries", describe(error.ConfigListTooLong));
     try std.testing.expectEqualStrings("not a list of plain strings", describe(error.InvalidConfig));
     try std.testing.expectEqualStrings("IsDir", describe(error.IsDir));
+}
+
+test "a config that may not be read is not an absent one" {
+    const failing_io = @import("failing_io.zig");
+    const gpa = std.testing.allocator;
+    inline for (.{ error.AccessDenied, error.PermissionDenied }) |failure| {
+        try std.testing.expectError(error.ConfigAccessDenied, read(gpa, failing_io.openFile(failure), "/home/bench", null));
+    }
+    try std.testing.expectEqual(null, try read(gpa, failing_io.openFile(error.FileNotFound), "/home/bench", null));
+    try std.testing.expectEqualStrings("access denied", describe(error.ConfigAccessDenied));
 }
 
 fn readHosts(gpa: std.mem.Allocator, config_home: []const u8) !void {

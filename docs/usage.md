@@ -196,7 +196,9 @@ model_dirs = ["/absolute/path/to/models"]
 
 Each list in `config.toml` holds up to 256 entries. A longer `ssh_hosts` or
 `ssh_config_exclude` is ignored, and with a longer `model_dirs` no models are
-listed; the message names the list.
+listed; the message names the list. The same goes for a `config.toml` you may not
+read. A directory of models you may not read is named on stderr, and the models
+elsewhere are listed.
 
 ```sh
 zig build zzzbench -Doptimize=ReleaseFast -- models --json   # list what zzzbench found
@@ -408,6 +410,8 @@ saying so, or shown as it came:
 | DEL and the characters U+0080 to U+009F in `result.json`, `plan.json`, and the `--json` of `compare`, `devices`, `models`, `engines`, and `ssh check` | Written as they came | Written as `\u` escapes, which a JSON reader turns back into the same characters |
 | `devices` with a host such as `@pi` or `pi@` in `~/.ssh/config` or `ssh_hosts` | Listed, though ssh cannot reach it | Left out, and stderr says how many were |
 | `engines` and `compare` with a manifest that has a NUL byte in a string or an empty `bin.*` path | Took the manifest | Exits with `2`, and names the file and line |
+| A `config.toml`, a directory of models, or `~/.config/zzzbench/engines/` that you may not read | Taken for a missing one | Reported on stderr. `models` exits with `2` for the first, `engines` and `compare` for the last |
+| `engines` and `compare` with an `--engine-dir` or a manifest that cannot be read | The name of an error, as in `engine discovery failed: FileNotFound` | Names the directory or file |
 | What the device picker says of a host with a very long name | Nothing | Shortens the name |
 | The live comparison, and the progress of a model upload | Long names and narrow terminals wrapped their rows | Names are cut to the row; on a narrow terminal the comparison closes up its columns and leaves out words, never part of a number |
 

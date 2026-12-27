@@ -52,8 +52,9 @@ pub const ScanOptions = struct {
 };
 
 /// Every model under the workspace, the Hugging Face cache and the configured
-/// directories, by name. A file that cannot be read or is no GGUF is left out;
-/// running out of memory or descriptors is an error. `arena` owns the list and
+/// directories, by name. A file that cannot be read or is no GGUF is left out,
+/// and so is a directory that may not be read, which stderr names; running out
+/// of memory or descriptors is an error. `arena` owns the list and
 /// its strings; the work of finding them comes from `gpa` and is freed.
 pub fn scan(
     gpa: std.mem.Allocator,
@@ -108,13 +109,23 @@ fn scanRoot(
     seen: *std.StringHashMapUnmanaged(void),
 ) !void {
     var dir = std.Io.Dir.cwd().openDir(io, root, .{ .iterate = true }) catch |err| switch (err) {
-        error.FileNotFound, error.NotDir, error.AccessDenied => return,
+        error.FileNotFound, error.NotDir => return,
+        error.AccessDenied, error.PermissionDenied => return reportUnreadable(root, "", err),
         else => return err,
     };
     defer dir.close(io);
-    var walker = try dir.walk(gpa);
+    var walker = try dir.walkSelectively(gpa);
     defer walker.deinit();
+    // The walker leaves the directories it is in open.
+    defer while (walker.stack.items.len > 0) walker.leave(io);
     while (try walker.next(io)) |entry| {
+        if (entry.kind == .directory) {
+            walker.enter(io, entry) catch |err| switch (err) {
+                error.AccessDenied, error.PermissionDenied => reportUnreadable(root, entry.path, err),
+                else => return err,
+            };
+            continue;
+        }
         if (entry.kind != .file and entry.kind != .sym_link) continue;
         if (!endsWithGguf(entry.basename)) continue;
         const joined = try std.fs.path.join(gpa, &.{ root, entry.path });
@@ -151,6 +162,16 @@ fn scanRoot(
         seen.putAssumeCapacityNoClobber(try gpa.dupe(u8, canonical), {});
         models.appendAssumeCapacity(model);
     }
+}
+
+/// `path` is under `root`, or empty for `root` itself.
+fn reportUnreadable(root: []const u8, path: []const u8, err: anyerror) void {
+    tty.diag("zzzbench: models in {f}{s}{f} are not listed: {s}\n", .{
+        tty.safe(root),
+        if (path.len > 0) "/" else "",
+        tty.safe(path),
+        @errorName(err),
+    });
 }
 
 fn endsWithGguf(path: []const u8) bool {
@@ -201,6 +222,7 @@ pub fn describeError(buf: []u8, err: anyerror) []const u8 {
     const problem = config_file.describe(err);
     return switch (err) {
         error.ConfigTooLarge => std.fmt.bufPrint(buf, "config.toml is {s}", .{problem}),
+        error.ConfigAccessDenied => std.fmt.bufPrint(buf, "config.toml cannot be read: {s}", .{problem}),
         error.ConfigListTooLong, error.InvalidConfig => std.fmt.bufPrint(buf, "model_dirs in config.toml: {s}", .{problem}),
         else => problem,
     } catch problem;
@@ -744,6 +766,7 @@ test "a model_dirs or config.toml past its limit is refused by name" {
     try tmp.dir.writeFile(io, .{ .sub_path = "zzzbench/config.toml", .data = "model_dirs = [" ++ entry ** 256 ++ "]\n" });
     try std.testing.expectEqual(@as(usize, 0), (try scan(gpa, arena_state.allocator(), io, options)).len);
     try std.testing.expectEqualStrings("SystemResources", describeError(&buf, error.SystemResources));
+    try std.testing.expectEqualStrings("config.toml cannot be read: access denied", describeError(&buf, error.ConfigAccessDenied));
 }
 
 /// The smallest GGUF: version 3, no tensors, no metadata.
@@ -800,6 +823,38 @@ test "a scan this machine has no room to finish fails rather than list fewer mod
     }
     // A file that is only unreadable is left out, as one that is no model.
     try std.testing.expectEqual(0, (try scan(std.testing.allocator, arena, failing_io.realPath(error.AccessDenied), options)).len);
+}
+
+test "a directory that may not be read is named, and the models beside it are listed" {
+    const failing_io = @import("failing_io.zig");
+    const stand_in = @import("stand_in.zig");
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "fixtures/models/shared/private");
+    try tmp.dir.writeFile(io, .{ .sub_path = "fixtures/models/shared/private/Demo-1B-Q4_0.gguf", .data = empty_gguf });
+    try tmp.dir.writeFile(io, .{ .sub_path = "fixtures/models/shared/Demo-2B-Q4_0.gguf", .data = empty_gguf });
+    const root = try tmp.dir.realPathFileAlloc(io, ".", std.testing.allocator);
+    defer std.testing.allocator.free(root);
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const options: ScanOptions = .{ .workspace_path = root };
+
+    inline for (.{ .{ "private", "/shared/private", 1 }, .{ "models", "", 0 } }) |case| {
+        const name, const under, const listed = case;
+        var stderr: stand_in.Stderr = try .begin();
+        defer stderr.deinit();
+        const models = try scan(std.testing.allocator, arena, failing_io.openDirNamed(name, error.AccessDenied), options);
+        const expected = try std.fmt.allocPrint(arena, "zzzbench: models in {s}/fixtures/models{s} are not listed: AccessDenied\n", .{ root, under });
+        try std.testing.expectEqualStrings(expected, try stderr.take());
+        try std.testing.expectEqual(@as(usize, listed), models.len);
+    }
+
+    // A scan that ends two directories down closes them.
+    const descriptors = try stand_in.openDescriptors();
+    try std.testing.expectError(error.SystemResources, scan(std.testing.allocator, arena, failing_io.openDirNamed("private", error.SystemResources), options));
+    try std.testing.expectEqual(descriptors, try stand_in.openDescriptors());
 }
 
 fn selectByPath(gpa: std.mem.Allocator, dir: std.Io.Dir, models: []const Model) !void {
