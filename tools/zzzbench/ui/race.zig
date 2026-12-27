@@ -79,7 +79,7 @@ pub const Entry = struct {
 
 /// Index of the fastest entry, the earlier one in a tie, or null when nothing
 /// has a rate yet.
-pub fn leader(entries: []const Entry) ?usize {
+fn leader(entries: []const Entry) ?usize {
     var best: ?usize = null;
     for (entries, 0..) |e, i| {
         if (!engine_mod.validTokS(e.rate)) continue;

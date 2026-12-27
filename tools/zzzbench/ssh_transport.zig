@@ -146,7 +146,7 @@ pub fn writeQuoted(writer: *std.Io.Writer, arg: []const u8) !void {
 }
 
 /// What starts the probe of `dir` on the host. Written to `buf`, and borrows it.
-pub fn remoteCommand(buf: []u8, dir: []const u8) ![]const u8 {
+fn remoteCommand(buf: []u8, dir: []const u8) ![]const u8 {
     var writer: std.Io.Writer = .fixed(buf);
     try writeQuoted(&writer, dir);
     try writer.writeAll("/zzzprobe --stdio --allow-exec --engine ");

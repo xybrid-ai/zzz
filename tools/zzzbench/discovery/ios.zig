@@ -61,10 +61,10 @@ const DevicectlList = struct {
     result: Result = .{},
 
     const Result = struct {
-        devices: []Device_ = &.{},
+        devices: []Entry = &.{},
     };
 
-    const Device_ = struct {
+    const Entry = struct {
         identifier: []const u8 = "",
         connectionProperties: ConnectionProperties = .{},
         deviceProperties: DeviceProperties = .{},

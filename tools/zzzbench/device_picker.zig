@@ -367,7 +367,7 @@ pub const Picker = struct {
         };
     }
 
-    pub fn press(self: *Picker, key: keys.Key) Action {
+    fn press(self: *Picker, key: keys.Key) Action {
         if (!self.pending_launch) self.note = null;
         if (key == .cancel) return .cancel;
         if (self.line_count == 0) return .none;
