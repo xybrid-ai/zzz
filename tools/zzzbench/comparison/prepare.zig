@@ -322,10 +322,7 @@ fn sshComparisonModel(
     endpoint: []const u8,
     wanted: []const u8,
 ) ![]const u8 {
-    const model = model_catalog.inspect(arena, wanted, .config) catch |err| switch (err) {
-        error.OutOfMemory, error.Canceled => |e| return e,
-        else => return wanted,
-    };
+    const model = model_catalog.inspect(arena, wanted, .config) catch |err| return ownFailure(err) orelse wanted;
     const cache_root = try model_sync.cacheRoot(arena, workspace_path, environ);
     const targets = [_]model_sync.Target{.{ .kind = .ssh, .endpoint = endpoint }};
     var log: SyncPhaseLog = .{};
@@ -333,7 +330,7 @@ fn sshComparisonModel(
     return prepared.paths[0];
 }
 
-test "a local model that cannot be read for want of memory is not a path on the device" {
+test "a local model this computer has no room to read is not a path on the device" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
@@ -350,6 +347,14 @@ test "a local model that cannot be read for want of memory is not a path on the 
     for (0..4) |fail_index| {
         var no_memory = std.testing.FailingAllocator.init(arena_state.allocator(), .{ .fail_index = fail_index });
         try std.testing.expectError(error.OutOfMemory, sshComparisonModel(gpa, no_memory.allocator(), io, &environ, "/workspace", "ssh:example-pi", path));
+    }
+    {
+        // Nor is one there was no descriptor to open it with.
+        const limits = try std.posix.getrlimit(.NOFILE);
+        try std.posix.setrlimit(.NOFILE, .{ .cur = 0, .max = limits.max });
+        const result = sshComparisonModel(gpa, arena_state.allocator(), io, &environ, "/workspace", "ssh:example-pi", path);
+        try std.posix.setrlimit(.NOFILE, limits);
+        try std.testing.expectError(error.ProcessFdQuotaExceeded, result);
     }
     const remote = "/srv/models/Demo-1B-Q4_0.gguf";
     try std.testing.expectEqualStrings(remote, try sshComparisonModel(gpa, arena_state.allocator(), io, &environ, "/workspace", "ssh:example-pi", remote));
@@ -457,20 +462,32 @@ pub fn findManifest(
     return manifest;
 }
 
+/// Failures of this computer.
+const OwnFailure = error{ OutOfMemory, Canceled, SystemResources, ProcessFdQuotaExceeded, SystemFdQuotaExceeded };
+
+/// `err`, if it is this computer's: then it says nothing about the file it was
+/// met with. Null for any other.
+fn ownFailure(err: anyerror) ?OwnFailure {
+    return switch (err) {
+        error.OutOfMemory,
+        error.Canceled,
+        error.SystemResources,
+        error.ProcessFdQuotaExceeded,
+        error.SystemFdQuotaExceeded,
+        => |e| e,
+        else => null,
+    };
+}
+
 /// What `err`, met with the zzz engine at `path`, ends the comparison with.
-/// Says on stderr which engine it was, unless this machine is to blame.
-fn engineUnusable(path: []const u8, err: anyerror) error{ OutOfMemory, Canceled, EngineUnusable } {
-    switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        error.Canceled => return error.Canceled,
-        else => {
-            tty.diag(
-                "zzzbench compare: engine '{f}' cannot be used: {s}; check --engine-bin or ZZZBENCH_ENGINE_BIN\n",
-                .{ tty.safe(path), @errorName(err) },
-            );
-            return error.EngineUnusable;
-        },
-    }
+/// Says on stderr which engine it was, unless this computer is to blame.
+fn engineUnusable(path: []const u8, err: anyerror) (OwnFailure || error{EngineUnusable}) {
+    if (ownFailure(err)) |own| return own;
+    tty.diag(
+        "zzzbench compare: engine '{f}' cannot be used: {s}; check --engine-bin or ZZZBENCH_ENGINE_BIN\n",
+        .{ tty.safe(path), @errorName(err) },
+    );
+    return error.EngineUnusable;
 }
 
 /// How the engine of `manifest` runs with `options`. What is new is the
@@ -541,6 +558,23 @@ test "a digest is unknown for a file that cannot be read, not for a failure of t
     }
 }
 
+test "an engine is not blamed for a failure of this computer" {
+    const failing_io = @import("../failing_io.zig");
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var diagnostic: engine_manifest.Diagnostic = .{};
+    const manifest = try findManifest(try engine_registry.loadBuiltins(arena, &diagnostic), "zzz", .host);
+    const options: engine_command.ResolveOptions = .{ .platform = .host, .binary = "/bench/zzz", .model = "model.gguf" };
+    inline for (.{ error.Canceled, error.SystemResources }) |failure| {
+        try std.testing.expectError(failure, planArm(arena, failing_io.access(failure), manifest, options));
+    }
+    for ([_]anyerror{ error.ProcessFdQuotaExceeded, error.SystemFdQuotaExceeded }) |failure| {
+        try std.testing.expectEqual(failure, @as(anyerror, engineUnusable("/bench/zzz", failure)));
+    }
+    try std.testing.expectError(error.EngineUnusable, planArm(arena, failing_io.access(error.AccessDenied), manifest, options));
+}
+
 /// An ID that names the receipt's directory and numbers the runs on the probe.
 /// The monotonic clock is in it because two scripted comparisons can start in
 /// the same second.
@@ -552,17 +586,9 @@ fn comparisonRunId() u64 {
 
 /// Digest of a file on this computer, empty if it cannot be read: unknown,
 /// not the digest of something else. The files of a phone or a Linux host
-/// are hashed there, by `deviceDigests`. An error is this computer's, and
-/// says nothing about the file.
+/// are hashed there, by `deviceDigests`.
 fn hostFileSha256(io: std.Io, path: []const u8, out: *[64]u8) ![]const u8 {
-    const digest = bundle.sha256File(io, path) catch |err| switch (err) {
-        error.Canceled,
-        error.SystemResources,
-        error.ProcessFdQuotaExceeded,
-        error.SystemFdQuotaExceeded,
-        => |e| return e,
-        else => return "",
-    };
+    const digest = bundle.sha256File(io, path) catch |err| return ownFailure(err) orelse "";
     out.* = std.fmt.bytesToHex(digest, .lower);
     return out;
 }
