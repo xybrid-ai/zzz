@@ -10,6 +10,7 @@
 //! M1 and M2, and `macos_dir` holds one with i8mm for M3 and later.
 const std = @import("std");
 const builtin = @import("builtin");
+const contract = @import("engine_contract");
 
 const tty = @import("tty.zig");
 
@@ -78,6 +79,35 @@ pub fn engineTier(allocator: std.mem.Allocator, info: []const u8) !?Tier {
     if (dotprod != .bool or i8mm != .bool) return error.InvalidEngineInfo;
     if (i8mm.bool and !dotprod.bool) return error.EngineTierUnknown;
     return if (i8mm.bool) .i8mm else if (dotprod.bool) .dotprod else .baseline;
+}
+
+/// `contract.queryInfo` for an engine that must run on `expected`. Returns what
+/// it said, owned by the caller, once `checkInfo` has accepted it.
+pub fn queryInfo(allocator: std.mem.Allocator, io: std.Io, argv: []const []const u8, expected: contract.Platform) ![]u8 {
+    const info = contract.queryInfo(allocator, io, argv) catch |err| return infoError(err);
+    errdefer allocator.free(info);
+    try checkInfo(allocator, info, expected);
+    return info;
+}
+
+/// `contract.validateInfo`, where what is no JSON is as little a zzz engine's
+/// answer as JSON without the fields.
+pub fn checkInfo(allocator: std.mem.Allocator, info: []const u8, expected: contract.Platform) !void {
+    contract.validateInfo(allocator, info, expected) catch |err| switch (err) {
+        error.OutOfMemory,
+        error.InvalidEngineInfo,
+        error.IncompatibleEngineProtocol,
+        error.EngineTargetMismatch,
+        => |e| return e,
+        // The JSON parser's.
+        else => return error.InvalidEngineInfo,
+    };
+}
+
+/// `err` from asking an engine for its `bench-info`: one that says more than
+/// that can be is no zzz engine.
+pub fn infoError(err: anyerror) anyerror {
+    return if (err == error.StreamTooLong) error.InvalidEngineInfo else err;
 }
 
 /// The absolute path of `override`, else of the artifact in the bundle that
@@ -195,8 +225,8 @@ pub fn supplied(
         .engine => overrides.engine,
     };
     const override = if (std.c.getenv(name)) |raw| std.mem.span(raw) else null;
-    const path = resolve(gpa, io, executable, artifact, override, tier) catch |err| switch (err) {
-        error.OutOfMemory, error.Canceled => |e| return e,
+    return forDevice(gpa, io, executable, artifact, override, tier) catch |err| switch (err) {
+        error.OutOfMemory, error.Canceled, error.WrongDeviceTarget => |e| return e,
         else => |e| {
             tty.diag(
                 "zzzbench: {s} {s} unavailable ({s}); install the full zzzbench bundle or set {s}\n",
@@ -205,6 +235,18 @@ pub fn supplied(
             return e;
         },
     };
+}
+
+/// `resolve`, for a file that can be read and is an aarch64 executable.
+fn forDevice(
+    gpa: std.mem.Allocator,
+    io: std.Io,
+    executable: []const u8,
+    artifact: Artifact,
+    override: ?[]const u8,
+    tier: Tier,
+) ![:0]const u8 {
+    const path = try resolve(gpa, io, executable, artifact, override, tier);
     errdefer gpa.free(path);
     const file = try std.Io.Dir.cwd().openFile(io, path, .{});
     defer file.close(io);
@@ -367,6 +409,48 @@ test "only aarch64 ELF is staged on a device" {
     try std.testing.expect(!isAarch64Elf(&x86));
     try std.testing.expect(!isAarch64Elf("\xcf\xfa\xed\xfe" ++ "\x00" ** 16));
     try std.testing.expect(!isAarch64Elf(arm[0..10]));
+}
+
+test "an engine to upload that cannot be read is reported with what to set" {
+    const Stderr = @import("stand_in.zig").Stderr;
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, android_dir ++ "/baseline/zzz");
+    const root = try tmp.dir.realPathFileAlloc(io, ".", allocator);
+    defer allocator.free(root);
+    const executable = try std.fs.path.join(allocator, &.{ root, "bin", "zzzbench" });
+    defer allocator.free(executable);
+    const overrides: Overrides = .{ .label = "Linux", .probe = "NO_SUCH_PROBE", .engine = "NO_SUCH_ENGINE" };
+    var stderr: Stderr = try .begin();
+    defer stderr.deinit();
+    const refused = supplied(allocator, io, executable, .engine, .baseline, overrides);
+    const said = try stderr.take();
+    try std.testing.expectError(error.IsDir, refused);
+    try std.testing.expectEqualStrings(
+        "zzzbench: Linux engine unavailable (IsDir); install the full zzzbench bundle or set NO_SUCH_ENGINE\n",
+        said,
+    );
+}
+
+test "a program that does not answer as an engine does is not one, whatever it says" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    // Says what it is asked to.
+    try tmp.dir.writeFile(io, .{ .sub_path = "engine", .data = "#!/bin/sh\neval \"$1\"\n", .flags = .{ .permissions = .fromMode(0o755) } });
+    const path = try tmp.dir.realPathFileAlloc(io, "engine", allocator);
+    defer allocator.free(path);
+    for ([_][]const u8{ "", "echo 'usage: zzz'", "echo '{'", "echo '[]'", "echo '{}'", "head -c 20000 /dev/zero" }) |script| {
+        try std.testing.expectError(error.InvalidEngineInfo, queryInfo(allocator, io, &.{ path, script }, .native));
+    }
+    const answer = "{\"engine\":\"zzz\",\"benchmark_protocol\":1,\"command\":\"bench-run\",\"backend\":\"cpu\",\"target\":\"" ++ contract.native_target ++ "\"}";
+    const info = try queryInfo(allocator, io, &.{ path, "printf '%s' '" ++ answer ++ "'" }, .native);
+    defer allocator.free(info);
+    try std.testing.expectEqualStrings(answer, info);
+    try std.testing.expectError(error.EngineInfoFailed, queryInfo(allocator, io, &.{ path, "exit 1" }, .native));
 }
 
 fn resolveFallback(gpa: std.mem.Allocator, executable: []const u8) !void {

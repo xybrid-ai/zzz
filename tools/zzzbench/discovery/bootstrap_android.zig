@@ -3,7 +3,6 @@
 //! verify workspace-scoped artifacts before the dashboard starts.
 
 const std = @import("std");
-const contract = @import("engine_contract");
 const proto = @import("proto");
 
 const android = @import("android.zig");
@@ -93,9 +92,7 @@ pub fn prepare(
     try pushVerified(gpa, io, adb, serial, probe_path, remote_probe);
     try pushVerified(gpa, io, adb, serial, engine_path, remote_engine);
     // Query on the target before launching a probe configured with this engine.
-    const info = try contract.queryInfo(gpa, io, &.{ "adb", "-s", serial, "shell", remote_engine, "bench-info" });
-    defer gpa.free(info);
-    try contract.validateInfo(gpa, info, .android);
+    gpa.free(try bundle.queryInfo(gpa, io, &.{ "adb", "-s", serial, "shell", remote_engine, "bench-info" }, .android));
     try startProbe(gpa, io, adb, serial, remote_probe, remote_engine, remote_root);
 
     var attempt: usize = 0;

@@ -207,10 +207,11 @@ fn checkEngine(gpa: std.mem.Allocator, io: std.Io, host: []const u8, dir: []cons
     try writer.writeByte('/');
     try ssh_transport.writeQuoted(&writer, name);
     try writer.writeAll(" bench-info");
-    const result = try ssh_store.runReported(gpa, io, host, writer.buffered(), .{ .timeout_s = contract.info_timeout_s + ssh_store.query_timeout_s });
+    const result = ssh_store.runReported(gpa, io, host, writer.buffered(), .{ .timeout_s = contract.info_timeout_s + ssh_store.query_timeout_s }) catch |err|
+        return bundle.infoError(err);
     defer result.deinit(gpa);
     if (!result.succeeded()) return ssh_store.remoteFailure(host, "querying the engine", result);
-    try contract.validateInfo(gpa, result.stdout, .linux_aarch64);
+    try bundle.checkInfo(gpa, result.stdout, .linux_aarch64);
     const built = bundle.engineTier(gpa, result.stdout) catch |err| {
         if (err == error.EngineTierUnknown) tty.diag(
             "zzzbench: {f}: the engine is built with i8mm but not dotprod, which matches no CPU tier, and its feature guard " ++

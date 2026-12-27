@@ -394,9 +394,8 @@ pub const TierMismatch = struct {
 /// not say.
 pub fn hostMismatch(allocator: std.mem.Allocator, io: std.Io, bin: []const u8) !?TierMismatch {
     try std.Io.Dir.cwd().access(io, bin, .{ .execute = true });
-    const info = try contract.queryInfo(allocator, io, &.{ bin, "bench-info" });
+    const info = try bundle.queryInfo(allocator, io, &.{ bin, "bench-info" }, .native);
     defer allocator.free(info);
-    try contract.validateInfo(allocator, info, .native);
     return mismatch(try bundle.engineTier(allocator, info), bundle.hostTier());
 }
 
