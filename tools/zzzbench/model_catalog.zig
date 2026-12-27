@@ -634,7 +634,8 @@ pub fn writeTable(writer: *std.Io.Writer, models: []const Model) !void {
 }
 
 pub fn writeJson(writer: *std.Io.Writer, models: []const Model) !void {
-    var json: std.json.Stringify = .{ .writer = writer, .options = .{} };
+    var escaper: tty.JsonEscaper = .{ .out = writer };
+    var json: std.json.Stringify = .{ .writer = &escaper.interface, .options = .{} };
     try json.beginArray();
     for (models) |model| {
         try json.write(model);
@@ -931,7 +932,7 @@ test "one blob linked from two roots is listed under the first root's name, not 
     );
 }
 
-test "a file name cannot drive the terminal from the model table, nor bend it" {
+test "a file name cannot drive the terminal from a model listing, nor bend the table" {
     const model: Model = .{
         .path = "/models/Demo\x1b[2J\nDemo.gguf",
         .name = "Demo\x1b[2J\nDemo",
@@ -950,4 +951,7 @@ test "a file name cannot drive the terminal from the model table, nor bend it" {
         \\  /models/Demo?[2J?Demo.gguf
         \\
     , writer.buffered());
+    writer.end = 0;
+    try writeJson(&writer, &.{model});
+    try std.testing.expect(std.mem.indexOf(u8, writer.buffered(), "\"architecture\":\"ll\\u009bama\"") != null);
 }

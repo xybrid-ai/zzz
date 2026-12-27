@@ -206,7 +206,8 @@ pub fn writeJson(writer: *std.Io.Writer, manifests: []const Manifest) !void {
         linux: bool,
         source: []const u8,
     };
-    var json: std.json.Stringify = .{ .writer = writer, .options = .{} };
+    var escaper: tty.JsonEscaper = .{ .out = writer };
+    var json: std.json.Stringify = .{ .writer = &escaper.interface, .options = .{} };
     try json.beginArray();
     for (manifests) |manifest| {
         try json.write(Listing{
@@ -272,7 +273,7 @@ test "a later manifest replaces an earlier id without changing sort order" {
     try std.testing.expectEqualStrings("/override/zzz.toml", manifests.items[manifests.items.len - 1].source);
 }
 
-test "a manifest's label and path cannot drive the terminal from the table, nor bend it" {
+test "a manifest's label and path cannot drive the terminal from a listing, nor bend the table" {
     const text = "schema = 1\nid = \"extra\"\nlabel = \"\u{9b}2JExtra\\nzzz\"\n" ++
         \\parser = "zzz-binary"
         \\fidelity = "streaming"
@@ -291,6 +292,9 @@ test "a manifest's label and path cannot drive the terminal from the table, nor 
         \\extra           ?2JExtra?zzz      zzz-binary          streaming  yes   no       no     /engines/?[31mextra.toml
         \\
     , writer.buffered());
+    writer.end = 0;
+    try writeJson(&writer, &.{manifest});
+    try std.testing.expect(std.mem.indexOf(u8, writer.buffered(), "\"label\":\"\\u009b2JExtra\\nzzz\"") != null);
 }
 
 test "JSON listing exposes parser platform availability and source" {

@@ -135,7 +135,8 @@ fn sourceLabel(source: device.Source) []const u8 {
 }
 
 pub fn writeJson(writer: *std.Io.Writer, candidates: []const device.Candidate) !void {
-    var json: std.json.Stringify = .{ .writer = writer, .options = .{} };
+    var escaper: tty.JsonEscaper = .{ .out = writer };
+    var json: std.json.Stringify = .{ .writer = &escaper.interface, .options = .{} };
     try json.beginArray();
     for (candidates) |candidate| {
         try json.beginObject();
@@ -182,7 +183,7 @@ test "device JSON is stable and scriptable" {
     );
 }
 
-test "an SSH host's name cannot drive the terminal from the device table, nor bend it" {
+test "an SSH host's name cannot drive the terminal from a device listing, nor bend the table" {
     const candidates = [_]device.Candidate{
         .{ .platform = .linux, .id = "ssh:pi\u{9b}2J", .name = "pi\u{9b}2J", .transport = "ssh", .transport_state = "ready", .source = .ssh_config },
         .{ .platform = .ios, .id = "phone", .name = "Zoë's phone", .transport = "coredevice" },
@@ -196,6 +197,9 @@ test "an SSH host's name cannot drive the terminal from the device table, nor be
         \\phone                    ios       coredevice  ready         unknown   Zoë's phone                             discovered
         \\
     , writer.buffered());
+    writer.end = 0;
+    try writeJson(&writer, candidates[0..1]);
+    try std.testing.expect(std.mem.indexOf(u8, writer.buffered(), "\"name\":\"pi\\u009b2J\"") != null);
 }
 
 test "filtered discovery propagates its scanner failure" {

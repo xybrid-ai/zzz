@@ -6,6 +6,7 @@ const proto = @import("proto");
 
 const exec_client = @import("../exec_client.zig");
 const plan_mod = @import("plan.zig");
+const tty = @import("../tty.zig");
 const result_mod = @import("result.zig");
 
 /// Value placeholder for an environment entry whose name is not on the
@@ -43,46 +44,9 @@ const value_safe_environment = [_][]const u8{
     "ZZZ_THREADS",
 };
 
-/// Passes JSON on to `out` with DEL and U+0080 to U+009F as `\u` escapes: a
-/// terminal may act on them, and `std.json` leaves them as they are. JSON has
-/// them only inside strings, where a reader takes the escape for the character.
-///
-/// Unbuffered, so each write arrives whole, and `std.json` never ends one
-/// inside a character: it breaks a string only at the ASCII it escapes.
-const ControlEscaper = struct {
-    interface: std.Io.Writer = .{
-        .vtable = &.{ .drain = drain, .rebase = std.Io.Writer.failingRebase },
-        .buffer = &.{},
-    },
-    out: *std.Io.Writer,
-
-    fn drain(interface: *std.Io.Writer, data: []const []const u8, splat: usize) std.Io.Writer.Error!usize {
-        const self: *ControlEscaper = @alignCast(@fieldParentPtr("interface", interface));
-        for (data[0 .. data.len - 1]) |text| try self.pass(text);
-        for (0..splat) |_| try self.pass(data[data.len - 1]);
-        return std.Io.Writer.countSplat(data, splat);
-    }
-
-    fn pass(self: *ControlEscaper, text: []const u8) std.Io.Writer.Error!void {
-        var passed: usize = 0;
-        for (text, 0..) |byte, index| {
-            const start = switch (byte) {
-                0x7f => index,
-                // In UTF-8, 0xC2 and then the code point itself.
-                0x80...0x9f => if (index > 0 and text[index - 1] == 0xc2) index - 1 else continue,
-                else => continue,
-            };
-            try self.out.writeAll(text[passed..start]);
-            try self.out.print("\\u{x:0>4}", .{byte});
-            passed = index + 1;
-        }
-        try self.out.writeAll(text[passed..]);
-    }
-};
-
 /// The `result.json` of a receipt, which `zzzbench compare --json` also prints.
 pub fn writeResult(writer: *std.Io.Writer, result: result_mod.Result) std.Io.Writer.Error!void {
-    var escaper: ControlEscaper = .{ .out = writer };
+    var escaper: tty.JsonEscaper = .{ .out = writer };
     var json: std.json.Stringify = .{ .writer = &escaper.interface, .options = .{ .whitespace = .indent_2 } };
     try json.beginObject();
     try json.objectField("run_id");
@@ -204,7 +168,7 @@ pub fn writePlan(
     plan: plan_mod.Plan,
     sources: []const []const u8,
 ) std.Io.Writer.Error!void {
-    var escaper: ControlEscaper = .{ .out = writer };
+    var escaper: tty.JsonEscaper = .{ .out = writer };
     var json: std.json.Stringify = .{ .writer = &escaper.interface, .options = .{ .whitespace = .indent_2 } };
     try json.beginObject();
     try json.objectField("run_id");

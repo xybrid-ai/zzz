@@ -108,6 +108,44 @@ const Filter = struct {
     }
 };
 
+/// Passes JSON on to `out` with DEL and U+0080 to U+009F as `\u` escapes: a
+/// terminal may act on them, and `std.json` leaves them as they are. JSON has
+/// them only inside strings, where a reader takes the escape for the character.
+///
+/// `std.json.Stringify` writes to `interface`. That is unbuffered, so each
+/// write arrives whole, and `std.json` never ends one inside a character: it
+/// breaks a string only at the ASCII it escapes.
+pub const JsonEscaper = struct {
+    interface: std.Io.Writer = .{
+        .vtable = &.{ .drain = drain, .rebase = std.Io.Writer.failingRebase },
+        .buffer = &.{},
+    },
+    out: *std.Io.Writer,
+
+    fn drain(interface: *std.Io.Writer, data: []const []const u8, splat: usize) std.Io.Writer.Error!usize {
+        const self: *JsonEscaper = @alignCast(@fieldParentPtr("interface", interface));
+        for (data[0 .. data.len - 1]) |text| try self.pass(text);
+        for (0..splat) |_| try self.pass(data[data.len - 1]);
+        return std.Io.Writer.countSplat(data, splat);
+    }
+
+    fn pass(self: *JsonEscaper, text: []const u8) std.Io.Writer.Error!void {
+        var passed: usize = 0;
+        for (text, 0..) |byte, index| {
+            const start = switch (byte) {
+                0x7f => index,
+                // In UTF-8, 0xC2 and then the code point itself.
+                0x80...0x9f => if (index > 0 and text[index - 1] == 0xc2) index - 1 else continue,
+                else => continue,
+            };
+            try self.out.writeAll(text[passed..start]);
+            try self.out.print("\\u{x:0>4}", .{byte});
+            passed = index + 1;
+        }
+        try self.out.writeAll(text[passed..]);
+    }
+};
+
 /// Text this program did not write, for `{f}` in a line for the terminal:
 /// bytes the terminal would act on come out as `?`. Borrows `text`.
 pub fn safe(text: []const u8) std.fmt.Alt([]const u8, writeSafe) {
