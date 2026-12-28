@@ -308,10 +308,12 @@ that is short of a repetition gets no rate.
 
 On a Linux host, a repetition is void — recorded with its reason and left out of
 the results — if the firmware reports throttling, under-voltage, or a frequency
-cap during it, if pages are swapped out while it runs, or if the device has a
-firmware interface the probe cannot read. Android repetitions are not judged this
-way. Install `llama-bench` separately and configure its path in
-an adapter manifest if it differs from the built-in default.
+cap during it, if pages are swapped out while it runs, if the device has a
+firmware interface the probe cannot read, or if the probe reports nothing while it
+runs. A short run still counts, because the probe sends a last report just before
+the run ends. Android repetitions are not judged this way, nor are those of a
+probe too old to report these conditions. Install `llama-bench` separately and
+configure its path in an adapter manifest if it differs from the built-in default.
 
 Built-in adapters cover llama.cpp's `llama-bench`. Add your own with manifests
 in `~/.config/zzzbench/engines/` (or `$XDG_CONFIG_HOME/zzzbench/engines/`), or
@@ -424,6 +426,7 @@ text was lost, cut without saying so, or shown as it came:
 | A comparison with `--prompt`, which [some adapters](adapters.md#fields-and-templates) take | Gave the length of the synthetic prompt, which was not used, as in `pp16/tg32` and `"n_prompt": 16` | The table, `SUMMARY.md`, and the screen say `text prompt`, and `policy.n_prompt` is null in `result.json`, `plan.json`, and `compare --json` |
 | `policy` in the same JSON | Did not say what the prompt was, nor the `--kernel` asked for | Ends with two more fields: `prompt_kind`, which is `synthetic` or `text`, and `kernel` |
 | A comparison that loses its probe | Tried every repetition left, which with a probe that hangs took over five minutes each, and gave `transport` as the reason for all of them | Ends there: the reason names the error, as in `ClientDeadline`, and the repetitions left are `not_run` |
+| A repetition on a Linux host during which the probe reported nothing | Counted, as if nothing had been wrong with the device | Is void, and its reason starts with `device state unknown` |
 | Repetitions that were not run, in the table and `SUMMARY.md` | A line for each, with an exit code | One line for each engine, as in `rounds 2 to 3: not run` |
 | `--logos` when its output cannot be written, as on a full disk | `SocketError` | The reason, as in `NoSpaceLeft` |
 | DEL and the characters U+0080 to U+009F in `result.json`, `plan.json`, and the `--json` of `compare`, `devices`, `models`, `engines`, and `ssh check` | Written as they came | Written as `\u` escapes, which a JSON reader turns back into the same characters |

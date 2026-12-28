@@ -71,8 +71,8 @@ fn conditions(out: *std.Io.Writer, result: result_mod.Result) !void {
         }
     }
     try out.writeAll("Device conditions: a repetition is void if ");
-    if (firmware) try out.writeAll("the firmware reports throttling, under-voltage or a frequency cap at any point in it, or if ");
-    try out.writeAll("pages are swapped out while it runs. ");
+    if (firmware) try out.writeAll("the firmware reports throttling, under-voltage or a frequency cap at any point in it, if ");
+    try out.writeAll("pages are swapped out while it runs, or if the probe reports nothing while it runs. ");
     if (!firmware) try out.writeAll("This device reported no firmware throttle state, so throttling was not judged. ");
     if (!swap) try out.writeAll("Swap traffic was not sampled. ");
     try out.writeAll("\n\n");

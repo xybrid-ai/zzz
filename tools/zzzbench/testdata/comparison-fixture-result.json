@@ -71,7 +71,7 @@
           "stdout_bytes": 0,
           "stderr_bytes": 0,
           "telemetry": {
-            "samples": 0,
+            "samples": 4,
             "soc_temp_mc": null,
             "power_mw": null,
             "throttled": false,
@@ -108,7 +108,7 @@
           "stdout_bytes": 0,
           "stderr_bytes": 0,
           "telemetry": {
-            "samples": 0,
+            "samples": 4,
             "soc_temp_mc": null,
             "power_mw": null,
             "throttled": false,
@@ -166,7 +166,7 @@
           "stdout_bytes": 0,
           "stderr_bytes": 0,
           "telemetry": {
-            "samples": 0,
+            "samples": 4,
             "soc_temp_mc": null,
             "power_mw": null,
             "throttled": false,
@@ -268,7 +268,7 @@
           "stdout_bytes": 0,
           "stderr_bytes": 0,
           "telemetry": {
-            "samples": 0,
+            "samples": 4,
             "soc_temp_mc": null,
             "power_mw": null,
             "throttled": false,
@@ -305,7 +305,7 @@
           "stdout_bytes": 0,
           "stderr_bytes": 0,
           "telemetry": {
-            "samples": 0,
+            "samples": 4,
             "soc_temp_mc": null,
             "power_mw": null,
             "throttled": false,
@@ -358,7 +358,7 @@
           "stdout_bytes": 0,
           "stderr_bytes": 0,
           "telemetry": {
-            "samples": 0,
+            "samples": 4,
             "soc_temp_mc": null,
             "power_mw": null,
             "throttled": false,
@@ -395,7 +395,7 @@
           "stdout_bytes": 0,
           "stderr_bytes": 0,
           "telemetry": {
-            "samples": 0,
+            "samples": 4,
             "soc_temp_mc": null,
             "power_mw": null,
             "throttled": false,

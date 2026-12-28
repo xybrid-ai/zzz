@@ -532,7 +532,7 @@ pub const FakeProbe = struct {
         try self.sendBytes(frame);
     }
 
-    const Tick = struct {
+    pub const Tick = struct {
         soc_temp_mc: i32 = std.math.minInt(i32),
         power_mw: u32 = std.math.maxInt(u32),
         throttling: u8 = 0,
@@ -549,7 +549,7 @@ pub const FakeProbe = struct {
     /// The 10 Hz tick keeps arriving during a run. The client has to
     /// step over it without losing the frame boundary — and, since it is
     /// the socket's only reader, record what it said.
-    fn sendTelemetry(self: *FakeProbe, tick: Tick) !void {
+    pub fn sendTelemetry(self: *FakeProbe, tick: Tick) !void {
         var frame = proto.sentinelFrame(1);
         frame.soc_temp_mc = tick.soc_temp_mc;
         frame.power_mw = tick.power_mw;

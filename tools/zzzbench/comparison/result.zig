@@ -25,7 +25,7 @@ pub const Failure = enum {
     not_run,
     rejected,
     /// The run finished, but the device was in no state to measure:
-    /// throttled, swapping, or with a throttle state it would not show.
+    /// throttled, swapping, or in a state it would not show.
     /// `reason` names each condition; the numbers stay in the receipt.
     conditions,
     timeout,

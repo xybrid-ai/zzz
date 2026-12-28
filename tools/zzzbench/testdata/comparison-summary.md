@@ -6,7 +6,7 @@ Model: /tmp/test\_model.gguf
 
 Run: `2a`. 2 measured repetitions per engine; statistic: mean. Warm-up: recorded and excluded. 4 threads, 128 prompt tokens, 32 generated tokens.
 
-Device conditions: a repetition is void if the firmware reports throttling, under-voltage or a frequency cap at any point in it, or if pages are swapped out while it runs. 
+Device conditions: a repetition is void if the firmware reports throttling, under-voltage or a frequency cap at any point in it, if pages are swapped out while it runs, or if the probe reports nothing while it runs. 
 
 Commands, environment and available file digests: [plan.json](plan.json). All repetitions, failures and observed device conditions: [result.json](result.json). Raw process output is retained in each engine directory.
 
