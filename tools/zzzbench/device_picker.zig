@@ -113,10 +113,6 @@ pub const Options = struct {
     notice: ?[]const u8 = null,
 };
 
-/// How often a picker looks at checks in flight, and redraws Compare's
-/// frame for a resized terminal.
-const tick_ms: i32 = 100;
-
 /// The device startup takes without asking: the only one found, usable, and
 /// not named by ~/.ssh/config. Any SSH config host, beside it or alone,
 /// opens the picker: those hosts are a choice, never a default. So does a
@@ -146,15 +142,18 @@ pub fn interactive(allocator: std.mem.Allocator, candidates: []device.Candidate,
     defer tty.writeErr("\x1b[?25h\x1b[?1049l") catch {};
 
     var dirty = true;
+    var drawn_for: ?std.posix.winsize = null;
     while (true) {
-        if (dirty) try picker_screen.renderDevices(picker.list());
+        const size = tty.sizeErr();
+        if (dirty or !std.meta.eql(size, drawn_for)) picker.hidden = !try picker_screen.renderDevices(picker.list());
         dirty = false;
+        drawn_for = size;
         var pfd = [_]std.posix.pollfd{.{
             .fd = std.posix.STDIN_FILENO,
             .events = std.posix.POLL.IN,
             .revents = 0,
         }};
-        if (try std.posix.poll(&pfd, tick_ms) == 0) {
+        if (try std.posix.poll(&pfd, picker_screen.tick_ms) == 0) {
             switch (picker.tick()) {
                 .launch => return picker.selection,
                 .redraw => dirty = true,
@@ -200,9 +199,9 @@ pub fn compare(allocator: std.mem.Allocator, candidates: []device.Candidate, ini
     while (true) {
         // Every pass, not only on a change: Compare redraws for a resized
         // terminal this way.
-        const visible = try picker_screen.renderCompareDevices(picker.list());
+        picker.hidden = !try picker_screen.renderCompareDevices(picker.list());
         var pfd = [_]std.posix.pollfd{.{ .fd = std.posix.STDIN_FILENO, .events = std.posix.POLL.IN, .revents = 0 }};
-        if (try std.posix.poll(&pfd, tick_ms) == 0) {
+        if (try std.posix.poll(&pfd, picker_screen.tick_ms) == 0) {
             if (picker.tick() == .launch) return picker.selection;
             continue;
         }
@@ -210,14 +209,11 @@ pub fn compare(allocator: std.mem.Allocator, candidates: []device.Candidate, ini
         const n = try std.posix.read(std.posix.STDIN_FILENO, &input);
         if (n == 0) return error.SelectionCancelled;
         var burst: keys.Iterator = .{ .bytes = input[0..n] };
-        while (burst.next()) |key| {
-            if (!visible and key != .cancel) continue;
-            switch (picker.press(key)) {
-                .launch => return picker.selection,
-                .cancel => return error.SelectionCancelled,
-                .redraw, .none => {},
-            }
-        }
+        while (burst.next()) |key| switch (picker.press(key)) {
+            .launch => return picker.selection,
+            .cancel => return error.SelectionCancelled,
+            .redraw, .none => {},
+        };
     }
 }
 
@@ -249,6 +245,8 @@ pub const Picker = struct {
     min_selected: usize = 1,
     /// Enter was pressed while picked hosts were still answering.
     pending_launch: bool = false,
+    /// The terminal is too small for the rows: no key but cancel is taken.
+    hidden: bool = false,
     /// `Config.notice`, or text in `note_buf`.
     note: ?[]const u8 = null,
     note_buf: [192]u8 = undefined,
@@ -368,6 +366,7 @@ pub const Picker = struct {
     }
 
     fn press(self: *Picker, key: keys.Key) Action {
+        if (self.hidden and key != .cancel) return .none;
         if (!self.pending_launch) self.note = null;
         if (key == .cancel) return .cancel;
         if (self.line_count == 0) return .none;
@@ -721,6 +720,32 @@ test "a picker says which devices may be missing until a key is pressed" {
         _ = picker.press(.down);
         try std.testing.expectEqual(@as(?[]const u8, null), picker.note);
     }
+}
+
+test "a picker the terminal has no room for takes no key but cancel" {
+    var candidates = [_]device.Candidate{
+        .{ .platform = .host, .id = "localhost", .name = "Mac", .transport = "local" },
+        configHost("pi", .direct),
+    };
+    var picker = try testPicker(&candidates, .{ .notice = "adb failed" });
+    defer picker.deinit(std.testing.allocator);
+    picker.pickFirst();
+    picker.hidden = true;
+    // The second round is on the group's header, which space opens.
+    for (0..2) |at| {
+        picker.cursor = at;
+        for (std.enums.values(keys.Key)) |key| {
+            if (key == .cancel) continue;
+            try std.testing.expectEqual(Action.none, picker.press(key));
+        }
+        try std.testing.expectEqual(at, picker.cursor);
+        try std.testing.expectEqual(@as(usize, 2), picker.line_count);
+        try std.testing.expectEqualSlices(usize, &.{0}, picker.selection.indices[0..picker.selection.len]);
+        try std.testing.expectEqualStrings("adb failed", picker.note.?);
+    }
+    try std.testing.expectEqual(Action.cancel, picker.press(.cancel));
+    picker.hidden = false;
+    try std.testing.expectEqual(Action.launch, picker.press(.select));
 }
 
 test "startup never picks an SSH config host by default, and --all skips them" {

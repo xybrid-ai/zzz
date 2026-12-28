@@ -25,11 +25,21 @@ const picker_chrome_rows: usize = 7;
 
 const frame_buf_size: usize = 64 * 1024;
 
-pub fn renderPicker(models: []const catalog.Model, cursor: usize, visible: usize) !void {
+/// How long a screen waits for a key before it looks at whatever else changes
+/// it: a check that has ended, a terminal that was resized. The signal of a
+/// resize does not end the wait, as `std.posix.poll` goes on after one, and
+/// its flag, `tui.terminal.takeResize`, is for the dashboard to take.
+pub const tick_ms: i32 = 100;
+
+/// False when it drew `resizeHint` in place of the choices, which goes for
+/// every screen that takes keys.
+pub fn renderPicker(models: []const catalog.Model, cursor: usize, visible: usize) !bool {
     var buf: [frame_buf_size]u8 = undefined;
     var out: std.Io.Writer = .fixed(&buf);
-    try drawPicker(models, cursor, visible, view(), &out);
+    const v = view();
+    try drawPicker(models, cursor, visible, v, &out);
     try tty.write(out.buffered());
+    return !v.too_small;
 }
 
 pub fn renderSync(status: model_sync.Status) !void {
@@ -65,6 +75,16 @@ fn windowStart(cursor: usize, count: usize, visible: usize) usize {
     return @min(cursor - half, count - visible);
 }
 
+/// All there is of a screen that takes keys on a terminal too small for it.
+/// Whoever reads the keys then takes only cancel: nobody sees what another
+/// would choose.
+fn resizeHint(canvas: *tui.Canvas, v: tui.Viewport) !void {
+    try canvas.writeRaw(theme.sub);
+    try canvas.writeRaw(tui.cell.truncate("q cancel · resize to at least 56 × 20", @as(usize, v.cols) -| 1));
+    try canvas.writeRaw(theme.reset);
+    try canvas.finish();
+}
+
 fn drawPicker(
     models: []const catalog.Model,
     cursor: usize,
@@ -74,6 +94,7 @@ fn drawPicker(
 ) !void {
     var canvas = tui.Canvas.init(out, theme.margin, theme.canvas_style);
     try canvas.home();
+    if (v.too_small) return resizeHint(&canvas, v);
     try header(&canvas, "select model");
 
     // The two leading spaces are the cursor marker's column.
@@ -180,11 +201,13 @@ pub const DeviceList = struct {
     note: ?[]const u8 = null,
 };
 
-pub fn renderDevices(list: DeviceList) !void {
+pub fn renderDevices(list: DeviceList) !bool {
     var buf: [frame_buf_size]u8 = undefined;
     var out: std.Io.Writer = .fixed(&buf);
-    try drawDeviceList(list, viewOf(tty.sizeErr()), &out, false);
+    const v = viewOf(tty.sizeErr());
+    try drawDeviceList(list, v, &out, false);
     try tty.writeErr(out.buffered());
+    return !v.too_small;
 }
 
 pub fn renderCompareSearching() !void {
@@ -237,7 +260,6 @@ fn drawComparePreparing(name: []const u8, v: tui.Viewport, out: *std.Io.Writer) 
     try out.writeAll("\n");
 }
 
-/// Returns false when the viewport hides the choices behind a resize hint.
 pub fn renderCompareDevices(list: DeviceList) !bool {
     var buf: [frame_buf_size]u8 = undefined;
     var out: std.Io.Writer = .fixed(&buf);
@@ -282,12 +304,7 @@ pub fn drawDeviceList(
 ) !void {
     var canvas = tui.Canvas.init(out, theme.margin, theme.canvas_style);
     try canvas.home();
-    if (v.too_small) {
-        try canvas.writeRaw(theme.sub);
-        try canvas.writeRaw(tui.cell.truncate("q cancel · resize to at least 56 × 20", @as(usize, v.cols) -| 1));
-        try canvas.writeRaw(theme.reset);
-        return canvas.finish();
-    }
+    if (v.too_small) return resizeHint(&canvas, v);
     try header(&canvas, if (comparison_mode) "compare devices" else "select devices");
     if (comparison_mode) try compareIntro(&canvas, list.candidates, v.content_w);
     const columns = DeviceColumns.fit(v.content_w);
@@ -577,9 +594,12 @@ fn paramColumns(devices: usize, content_w: usize) usize {
     return @min(fits, devices + 1);
 }
 
-/// Columns this terminal can show right now, ALL included.
+/// Columns this terminal can show right now, ALL included. A terminal too
+/// small for the screen counts them all: none is drawn, and the cursor keeps
+/// the column it had for when they are.
 pub fn visibleParamColumns(devices: usize) usize {
-    return paramColumns(devices, view().content_w);
+    const v = view();
+    return if (v.too_small) devices + 1 else paramColumns(devices, v.content_w);
 }
 
 pub fn renderParams(
@@ -588,11 +608,13 @@ pub fn renderParams(
     managed: []const bool,
     field: usize,
     column: usize,
-) !void {
+) !bool {
     var buf: [frame_buf_size]u8 = undefined;
     var out: std.Io.Writer = .fixed(&buf);
-    try drawParams(labels, policies, managed, field, column, view(), &out);
+    const v = view();
+    try drawParams(labels, policies, managed, field, column, v, &out);
     try tty.write(out.buffered());
+    return !v.too_small;
 }
 
 /// The run-parameter grid: one row per field, one column per device, and a
@@ -611,6 +633,7 @@ fn drawParams(
 ) !void {
     var canvas = tui.Canvas.init(out, theme.margin, theme.canvas_style);
     try canvas.home();
+    if (v.too_small) return resizeHint(&canvas, v);
     try header(&canvas, "run params");
 
     const columns = paramColumns(policies.len, v.content_w);
@@ -991,7 +1014,7 @@ test "the startup picker is laid out for the terminal it is drawn on, wherever s
     _ = try stderr.take();
     reader.join();
     try std.testing.expect(redirected >= 0);
-    try drawn;
+    try std.testing.expect(try drawn);
 
     var widest: usize = 0;
     var count: usize = 0;
@@ -1127,6 +1150,33 @@ test "comparison picker frame scrolls without wrapping narrow or short terminals
         try std.testing.expect(count <= size[1]);
         try std.testing.expect(std.mem.indexOf(u8, out.buffered(), "\x1b[2J") == null);
         if (!v.too_small) try std.testing.expect(std.mem.indexOf(u8, out.buffered(), "›") != null);
+    }
+}
+
+test "a terminal too small for its choices names the size they need and the key it takes" {
+    const model: catalog.Model = .{ .path = "/models/sample.gguf", .name = "Sample-8B", .quant = "Q4_0", .architecture = "qwen3", .parameter_count = 1, .size_bytes = 1, .source = .workspace };
+    const labels = [_][]const u8{"example-pi"} ** 5;
+    const policies = [_]run_policy.RunPolicy{.{}} ** 5;
+    const managed = [_]bool{true} ** 5;
+    const list: DeviceList = .{ .candidates = &.{}, .lines = &.{}, .cursor = 0, .picked = &.{} };
+    for ([_][2]u16{ .{ 120, 15 }, .{ 50, 24 }, .{ 100, 18 }, .{ 55, 20 }, .{ 56, 19 }, .{ 20, 3 }, .{ 1, 1 } }) |size| {
+        const v = tui.Viewport.fromWinsize(.{ .col = size[0], .row = size[1], .xpixel = 0, .ypixel = 0 }, theme.limits);
+        for (0..4) |screen| {
+            errdefer std.debug.print("screen {d} at {d}x{d}\n", .{ screen, size[0], size[1] });
+            var buf: [frame_buf_size]u8 = undefined;
+            var out: std.Io.Writer = .fixed(&buf);
+            switch (screen) {
+                0 => try drawPicker(&.{model}, 0, 1, v, &out),
+                1 => try drawParams(&labels, &policies, &managed, 0, 0, v, &out),
+                2 => try drawDeviceList(list, v, &out, false),
+                else => try drawDeviceList(list, v, &out, true),
+            }
+            const hint = tui.cell.truncate("q cancel · resize to at least 56 × 20", size[0] - 1);
+            try std.testing.expect(std.mem.indexOf(u8, out.buffered(), hint) != null);
+            // One row, for the shortest of terminals.
+            try std.testing.expect(std.mem.indexOfScalar(u8, out.buffered(), '\n') == null);
+            try std.testing.expect(tui.cell.width(out.buffered()) < size[0]);
+        }
     }
 }
 
