@@ -584,6 +584,53 @@ test "a comparison does not wait on a device that never took the run" {
     try std.testing.expectEqualStrings("comparison complete · 1 of 2 devices ran", session.ui.currentFlash().?);
 }
 
+test "a device lost in the middle of a comparison has failed, not stood by" {
+    var environ: std.process.Environ.Map = .init(std.testing.allocator);
+    defer environ.deinit();
+    var report = std.mem.zeroes(proto.EngineReport);
+    report.tokens_total = 64;
+    report.decode_tok_s = 30;
+    // Lost before its first report, and after one.
+    for ([_]bool{ false, true }) |reported| {
+        var peers = [_]Peer{.{ .label = "phone", .endpoint = "/no-such-zzzbench-test-path/probe.sock" }};
+        defer peers[0].deinit();
+        const progress = &peers[0].engine_progress;
+        var session = Session.init(.{ .endpoint = "tcp:8000", .multi = .race }, &peers, &.{}, std.testing.allocator, std.testing.io, "/workspace", "/cache", &environ);
+        for (0..2) |index| session.progressFor(index).markStarted(64);
+        report.phase = engine_mod.phase_decode;
+        report.token_index = 8;
+        if (reported) _ = peers[0].applyFrame(.{ .engine_report = report });
+        try std.testing.expect(progress.isRunning());
+
+        // Its probe goes away. A probe found again and lost again was not at
+        // this run, and does not take the failure back.
+        for (0..2) |_| {
+            net.close(try RunTest.connectPhone(&peers[0]));
+            var pfd = [_]std.posix.pollfd{.{ .fd = peers[0].sock_opt.?, .events = std.posix.POLL.IN, .revents = 0 }};
+            try std.testing.expectEqual(1, try std.posix.poll(&pfd, 1000));
+            try std.testing.expect(peers[0].pump(pfd[0].revents));
+            try std.testing.expectEqual(null, peers[0].sock_opt);
+            try std.testing.expectEqual(engine_mod.State.failed, progress.state());
+        }
+        noteComparisonProgress(&session);
+        try std.testing.expectEqualStrings("1/2 finished · 1 failed", session.ui.currentFlash().?);
+
+        report.phase = engine_mod.phase_done;
+        report.token_index = 64;
+        applyReport(&session, report);
+        try std.testing.expectEqualStrings("2/2 finished · 1 failed", session.ui.currentFlash().?);
+
+        // A run that outlived the connection reports again, and counts again.
+        _ = peers[0].applyFrame(.{ .engine_report = report });
+        try std.testing.expectEqual(engine_mod.State.complete, progress.state());
+
+        // The next run starts clean, and a loss between runs is no failure.
+        reset(&session);
+        peers[0].scheduleReconnect();
+        try std.testing.expectEqual(engine_mod.State.never_ran, progress.state());
+    }
+}
+
 test "a bands session does not feed the split-view series" {
     var environ: std.process.Environ.Map = .init(std.testing.allocator);
     defer environ.deinit();

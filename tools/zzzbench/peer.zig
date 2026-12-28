@@ -105,6 +105,7 @@ pub const Peer = struct {
     }
 
     pub fn scheduleReconnect(self: *Peer) void {
+        const state = self.engine_progress.state();
         self.link.drop(&self.sock_opt);
         self.hardware_info = .{};
         self.have_hardware_info = false;
@@ -114,6 +115,10 @@ pub const Peer = struct {
         // data" instead of the last value from a dead session.
         self.resetRun();
         self.engine_progress.connectionLost();
+        // The run it was at is over without a result, which is not the same
+        // as never having taken it: a comparison counts the one and leaves
+        // out the other.
+        if (state == .running or state == .failed) self.engine_progress.markFailed();
     }
 
     /// Connect, unless the last failure was too short a while ago.
