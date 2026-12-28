@@ -254,6 +254,7 @@ fn prepareAndroid(
         // top of that frame.
         const upload = try std.fmt.allocPrint(gpa, "{s}.upload", .{remote_path});
         defer gpa.free(upload);
+        errdefer android.removeUpload(gpa, io, adb, serial, upload);
         var progress: PushProgress = .{ .reporter = reporter, .status = .{
             .phase = .uploading,
             .model = model.name,
@@ -876,10 +877,61 @@ test "an upload to a phone is shown as it arrives, then recorded" {
     try std.testing.expectEqual(@as(?u32, 50), shown.percent);
     try std.testing.expectEqual(Status.Phase.verifying, shown.last);
     try std.testing.expectEqual(@as(usize, 1), try tool.calls("shell mv "));
+    try std.testing.expectEqual(@as(usize, 0), try tool.calls("shell rm "));
     var recorded = try loadCache(gpa, io, try cachePath(arena, tool.dir));
     defer deinitCache(gpa, &recorded);
     try std.testing.expect(cacheContains(recorded.items, "test0001", "ab" ** 32, remote, sample_model.size_bytes));
     try tool.expectNothingLeft();
+}
+
+test "an upload that a phone does not get into place is not left there" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    // The file the upload is sent to is "upload" here, and `rm` takes it away.
+    var tool: StandIn = try .init("adb",
+        \\case "$STAND_IN_FAILS $*" in
+        \\  *" push "*) : >"$STAND_IN/upload"; case $STAND_IN_FAILS in *push*) exit 1 ;; esac ;;
+        \\  *" shell rm -f "*/Demo-1B-Q4_0.gguf.upload) rm "$STAND_IN/upload"; case $STAND_IN_FAILS in *rm*) echo 'rm: denied' >&2; exit 1 ;; esac ;;
+        \\  hash*sha256sum*.upload) exit 1 ;;
+        \\  digest*sha256sum*.upload) for i in 1 2 3 4 5 6 7 8; do printf cdcdcdcd; done; echo "  $5" ;;
+        \\  *sha256sum*.upload) for i in 1 2 3 4 5 6 7 8; do printf abababab; done; echo "  $5" ;;
+        \\  *sha256sum* | mv*" shell mv "*) exit 1 ;;
+        \\esac
+    );
+    defer tool.deinit();
+    const adb: android.Adb = .{ .query_ms = 5000, .hash_ms = 5000, .upload_idle_ms = 5000, .upload_look_ms = 5000, .environ_map = &tool.environ };
+    const Case = struct { fails: []const u8, expected: anyerror };
+    for ([_]Case{
+        .{ .fails = "push", .expected = error.AdbCommandFailed },
+        .{ .fails = "hash", .expected = error.RemoteHashFailed },
+        .{ .fails = "digest", .expected = error.UploadChecksumMismatch },
+        .{ .fails = "mv", .expected = error.AdbCommandFailed },
+        // What went wrong first is what is returned.
+        .{ .fails = "digest-and-rm", .expected = error.UploadChecksumMismatch },
+    }, 1..) |case, removals| {
+        try tool.environ.put("STAND_IN_FAILS", case.fails);
+        try std.testing.expectError(case.expected, prepareAndroid(gpa, arena_state.allocator(), io, adb, "/workspace", tool.dir, "test0001", sample_model, @splat(0xab), null));
+        try std.testing.expectEqual(removals, try tool.calls("shell rm -f "));
+        try std.testing.expectError(error.FileNotFound, tool.tmp.dir.access(io, "upload", .{}));
+    }
+    try tool.expectNothingLeft();
+}
+
+test "an upload is removed when its sync is cancelled or out of memory" {
+    const failing_io = @import("failing_io.zig");
+    const gpa = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    inline for (.{ error.OutOfMemory, error.Canceled }) |failure| {
+        // The directory is made, the model is not there, and the upload
+        // arrives. Asking for its digest fails.
+        const io = failing_io.spawnAfter(&.{ "exit 0", "exit 1", "exit 0" }, failure);
+        try std.testing.expectError(failure, prepareAndroid(gpa, arena_state.allocator(), io, .{}, "/workspace", "/nonexistent-zzzbench", "test0001", sample_model, @splat(0xab), null));
+        try std.testing.expect(std.mem.indexOf(u8, failing_io.lastCommand(), " shell rm -f ") != null);
+        try std.testing.expect(std.mem.endsWith(u8, failing_io.lastCommand(), "/models/abababababab/Demo-1B-Q4_0.gguf.upload"));
+    }
 }
 
 test "an ssh target syncs to its endpoint; without one it is refused before a transfer" {

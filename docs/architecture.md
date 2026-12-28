@@ -212,6 +212,9 @@ this section says otherwise. Remove an entry with the change that makes it untru
 
 - The record of an SSH login is never freed, so that any thread may go on reading it
   without the lock. It is a few hundred bytes for each login someone asked for.
+- An upload cut short because its phone went away or the bench was killed can
+  leave a file ending in `.upload` on the phone. The next upload of the same file
+  replaces it; nothing else removes it.
 
 **Bounds**
 

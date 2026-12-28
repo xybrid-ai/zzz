@@ -326,6 +326,23 @@ const Arriving = struct {
     }
 };
 
+/// Remove what an upload left at `path`, for a caller about to return the error
+/// the upload ended in. Whatever goes wrong here is ignored, so that it does not
+/// replace that error: a phone that is gone or refuses keeps the file, and one
+/// that does not answer is given up on after `adb.query_ms`.
+///
+/// It works in a cancelled task too: a task is told of that once, by the error
+/// the caller has, and may go on. A task cancelled only while this runs is told
+/// at its next wait instead, because nobody here could pass that on.
+pub fn removeUpload(gpa: std.mem.Allocator, io: std.Io, adb: Adb, serial: []const u8, path: []const u8) void {
+    const protection = io.swapCancelProtection(.blocked);
+    defer _ = io.swapCancelProtection(protection);
+    var quiet = adb;
+    quiet.on_timeout = null;
+    const result = run(gpa, io, quiet, &.{ "adb", "-s", serial, "shell", "rm", "-f", path }, adb.query_ms, 1024) catch return;
+    result.deinit(gpa);
+}
+
 test "parseEntries skips the header and blank lines, keeps every state" {
     const input =
         "List of devices attached\n" ++
@@ -612,4 +629,62 @@ test "what adb says over an upload neither blocks nor fails it" {
     try push(gpa, io, adb, "test0001", "/example", "/data/taken", null);
     try std.testing.expectError(error.AdbCommandFailed, push(gpa, io, adb, "test0001", "/example", "/data/refused", null));
     try tool.expectNothingLeft();
+}
+
+test "a phone that cannot be asked to remove an upload is no error, and holds nobody up" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tool: StandIn = try .init("adb", "exec sleep 30");
+    defer tool.deinit();
+    var adb = standInAdb(&tool);
+    adb.query_ms = 100;
+    const started = process.now();
+    removeUpload(gpa, io, adb, "test0001", "/data/example.upload");
+    try std.testing.expect(process.now() - started < 10 * std.time.ns_per_s);
+    // What the upload failed of has been said, and this is not it.
+    try std.testing.expectEqualStrings("", TimeoutReport.take());
+    try tool.environ.put("PATH", "/nonexistent-zzzbench");
+    removeUpload(gpa, io, adb, "test0001", "/data/example.upload");
+    try tool.expectNothingLeft();
+}
+
+test "a cancelled task still removes its upload, and learns that it was cancelled" {
+    const io = std.testing.io;
+    const Task = struct {
+        const gpa = std.testing.allocator;
+
+        fn cancelledBefore(adb: Adb) !void {
+            errdefer removeUpload(gpa, io, adb, "test0001", "/data/example.upload");
+            _ = try sha256(gpa, io, adb, "test0001", "/data/example.upload");
+        }
+
+        fn cancelledMeanwhile(adb: Adb) !void {
+            removeUpload(gpa, io, adb, "test0001", "/data/example.upload");
+            try std.Io.sleep(io, .fromSeconds(30), .awake);
+        }
+    };
+    inline for (.{ Task.cancelledBefore, Task.cancelledMeanwhile }) |work| {
+        var tool: StandIn = try .init("adb",
+            \\echo >"$STAND_IN/started"
+            \\case "$*" in
+            \\  *sha256sum*) exec sleep 30 ;;
+            \\  *" rm -f "*) sleep 0.2; echo >"$STAND_IN/removed" ;;
+            \\esac
+        );
+        defer tool.deinit();
+        var adb = standInAdb(&tool);
+        adb.query_ms = 30_000;
+        adb.hash_ms = 30_000;
+        var task = try io.concurrent(work, .{adb});
+        defer task.cancel(io) catch {};
+        const patience: process.Limits = .within(30 * std.time.ns_per_s);
+        var buf: [8]u8 = undefined;
+        while ((try tool.read("started", &buf)).len == 0) {
+            try patience.check();
+            try std.Io.sleep(io, .fromMilliseconds(5), .awake);
+        }
+        try std.testing.expectError(error.Canceled, task.cancel(io));
+        try std.testing.expectEqualStrings("\n", try tool.read("removed", &buf));
+        try tool.expectNothingLeft();
+    }
 }

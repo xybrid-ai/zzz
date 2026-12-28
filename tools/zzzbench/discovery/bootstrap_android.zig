@@ -855,6 +855,7 @@ fn pushVerified(
     if (upload) {
         const temp_path = try std.fmt.allocPrint(gpa, "{s}.upload", .{remote_path});
         defer gpa.free(temp_path);
+        errdefer android.removeUpload(gpa, io, adb, serial, temp_path);
         try android.push(gpa, io, adb, serial, local_path, temp_path, null);
         const uploaded = try android.sha256(gpa, io, adb, serial, temp_path);
         if (!std.mem.eql(u8, &expected, &uploaded)) return error.UploadChecksumMismatch;
@@ -1012,5 +1013,37 @@ test "a binary replaces the phone's only once all of it is there" {
     try pushVerified(gpa, io, adb, "test0001", local, "/data/local/tmp/zzzprobe");
     try std.testing.expectEqual(@as(usize, 1), try tool.calls("shell mv /data/local/tmp/zzzprobe.upload /data/local/tmp/zzzprobe"));
     try std.testing.expectEqual(@as(usize, 1), try tool.calls("shell chmod 755 /data/local/tmp/zzzprobe"));
+    try tool.expectNothingLeft();
+}
+
+test "an upload that does not become the phone's binary is not left there" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    // What was sent has the right digest where it was sent to, and another one
+    // once it is in place.
+    var tool: StandIn = try .init("adb",
+        \\case "$STAND_IN_FAILS $*" in
+        \\  digest*sha256sum*.upload) printf '%064d  %s\n' 0 "$5" ;;
+        \\  *sha256sum*.upload) echo "50d858e0985ecc7f60418aaf0cc5ab587f42c2570a884095a9e8ccacd0f6545c  $5" ;;
+        \\  *sha256sum*) printf '%064d  %s\n' 0 "$5" ;;
+        \\  mv*" shell mv "*) exit 1 ;;
+        \\esac
+    );
+    defer tool.deinit();
+    try tool.tmp.dir.writeFile(io, .{ .sub_path = "zzzprobe", .data = "example" });
+    const local = try tool.tmp.dir.realPathFileAlloc(io, "zzzprobe", gpa);
+    defer gpa.free(local);
+    const adb: android.Adb = .{ .query_ms = 5000, .hash_ms = 5000, .upload_idle_ms = 5000, .upload_look_ms = 5000, .environ_map = &tool.environ, .on_timeout = null };
+    const Case = struct { fails: []const u8, expected: anyerror, removals: usize };
+    for ([_]Case{
+        .{ .fails = "digest", .expected = error.UploadChecksumMismatch, .removals = 1 },
+        .{ .fails = "mv", .expected = error.AdbCommandFailed, .removals = 2 },
+        // Moved, so there is no upload any more.
+        .{ .fails = "nothing", .expected = error.InstalledChecksumMismatch, .removals = 2 },
+    }) |case| {
+        try tool.environ.put("STAND_IN_FAILS", case.fails);
+        try std.testing.expectError(case.expected, pushVerified(gpa, io, adb, "test0001", local, "/data/local/tmp/zzzprobe"));
+        try std.testing.expectEqual(case.removals, try tool.calls("shell rm -f /data/local/tmp/zzzprobe.upload"));
+    }
     try tool.expectNothingLeft();
 }
