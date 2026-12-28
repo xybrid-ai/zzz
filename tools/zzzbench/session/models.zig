@@ -8,6 +8,7 @@
 const builtin = @import("builtin");
 const std = @import("std");
 const proto = @import("proto");
+const tui = @import("tuiz");
 
 const device_set = @import("device_set.zig");
 const engine_mod = @import("../engine.zig");
@@ -25,12 +26,21 @@ const Session = @import("session.zig").Session;
 pub const ssh_model_refusal = "model picker unavailable: no model target for this SSH device, " ++
     "and this Mac's runner cannot stand in for it";
 
-/// Draws the sync screen, with a spinner that moves on with every frame.
+/// Draws the sync screen, with a spinner that moves on with every frame, and
+/// remembers why adb failed the sync. It stays where it is while it is used.
 pub const SyncPainter = struct {
     tick: usize = 0,
+    /// For the status line, or "". Points into `reason_buf`.
+    reason: []const u8 = "",
+    reason_buf: [256]u8 = undefined,
 
     fn reporter(self: *SyncPainter) model_sync.Reporter {
-        return .{ .ctx = self, .paint = paintErased };
+        return .{ .ctx = self, .paint = paintErased, .failed = keepReason };
+    }
+
+    fn keepReason(ctx: *anyopaque, said: []const u8) void {
+        const self: *SyncPainter = @ptrCast(@alignCast(ctx));
+        self.reason = shortReason(&self.reason_buf, said);
     }
 
     fn paintErased(ctx: *anyopaque, status: model_sync.Status) void {
@@ -48,6 +58,43 @@ pub const SyncPainter = struct {
         picker_screen.renderSync(shown) catch {};
     }
 };
+
+/// Cells the status line has for a reason after the keys and "model sync
+/// failed", on a terminal of some 135 columns.
+const reason_cells = 40;
+
+/// The end of `said`, filtered, in `buf`. adb names the file on both sides
+/// before it says what is wrong, so one that takes more than `reason_cells`
+/// loses its beginning, up to a ": ". What follows the last of those is kept
+/// whole, and the footer cuts it to the room there is.
+fn shortReason(buf: []u8, said: []const u8) []const u8 {
+    var reason = tui.sanitize.into(buf, said[said.len -| buf.len..]);
+    while (tui.cell.width(reason) > reason_cells) {
+        const colon = std.mem.indexOf(u8, reason, ": ") orelse break;
+        reason = reason[colon + 2 ..];
+    }
+    return reason;
+}
+
+test "a reason keeps its end, in whole clauses while there is more than one" {
+    const fits = "x" ** reason_cells;
+    var buf: [128]u8 = undefined;
+    const Case = struct { said: []const u8, expected: []const u8 };
+    for ([_]Case{
+        .{ .said = "", .expected = "" },
+        .{ .said = "adb: device offline", .expected = "adb: device offline" },
+        .{ .said = "a: " ++ fits[3..], .expected = "a: " ++ fits[3..] },
+        .{ .said = "a: b: " ++ fits[5..], .expected = "b: " ++ fits[5..] },
+        .{ .said = "a: b: " ++ fits ++ "y", .expected = fits ++ "y" },
+        .{ .said = fits ++ "y", .expected = fits ++ "y" },
+        // Counted as they are shown: an escape has cells, and a letter one.
+        .{ .said = "a: \x1b[2J" ++ fits[4..], .expected = "?[2J" ++ fits[4..] },
+        .{ .said = "a: " ++ "é" ** (reason_cells - 3), .expected = "a: " ++ "é" ** (reason_cells - 3) },
+        // More than the buffer holds, of which the end counts.
+        .{ .said = "x" ** 200 ++ ": No space left on device", .expected = "No space left on device" },
+        .{ .said = "a: " ++ "x" ** 200, .expected = "x" ** 128 },
+    }) |case| try std.testing.expectEqualStrings(case.expected, shortReason(&buf, case.said));
+}
 
 /// A device a chosen model goes to. `socket` is its index in the device set, or
 /// null for this Mac's runner in a session without targets.
@@ -216,7 +263,7 @@ pub fn apply(
         tty.diag("zzzbench: {f}: {s}\n", .{ tty.safe(choice.name), reason });
         return error.UnsupportedDecodeModel;
     }
-    const requested = session.selection.request(session.allocator, choice) catch |err| return syncFailed(session, err);
+    const requested = session.selection.request(session.allocator, choice) catch |err| return syncFailed(session, painter, err);
     const model = requested.model;
     // Until every device has it, `r` sends it again and starts no run.
     session.model_sync_required = true;
@@ -231,7 +278,7 @@ pub fn apply(
         targets[0..plan.len],
         model,
         painter.reporter(),
-    ) catch |err| return syncFailed(session, err);
+    ) catch |err| return syncFailed(session, painter, err);
 
     painter.paint(.{ .phase = .pointing, .model = model.name });
     adopt(session, plan);
@@ -248,8 +295,10 @@ pub fn apply(
     session.ui.flashFmt("model selected: {s}", .{model.name});
 }
 
-fn syncFailed(session: *Session, err: anyerror) anyerror {
-    session.ui.flashFmt("model sync failed: {s}", .{@errorName(err)});
+fn syncFailed(session: *Session, painter: *const SyncPainter, err: anyerror) anyerror {
+    // adb's own words are on stderr, where the screen is drawn over them.
+    const said = err == error.AdbCommandFailed and painter.reason.len > 0;
+    session.ui.flashFmt("model sync failed: {s}", .{if (said) painter.reason else @errorName(err)});
     tty.diag("zzzbench: model sync failed: {s}\n", .{@errorName(err)});
     return error.ModelSyncFailed;
 }
@@ -363,6 +412,41 @@ test "failed comparison model sync keeps the requested model pending" {
     try std.testing.expectError(error.ModelSyncFailed, apply(&session, plan, model, &painter));
     try std.testing.expectEqualStrings(model.path, session.selection.current().?.path);
     try std.testing.expect(!session.hasRunModel());
+}
+
+test "the status line says why a phone did not take a model" {
+    const gpa = std.testing.allocator;
+    var environ: std.process.Environ.Map = .init(gpa);
+    defer environ.deinit();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "Demo-1B-Q4_0.gguf", .data = SelectTest.gguf });
+    const local = try tmp.dir.realPathFileAlloc(std.testing.io, "Demo-1B-Q4_0.gguf", gpa);
+    defer gpa.free(local);
+    var model = RunTest.model;
+    model.path = local;
+    model.size_bytes = SelectTest.gguf.len;
+    var plan: SinkPlan = .{};
+    plan.sinks[0] = .{ .target = .{ .kind = .android, .id = "test0001" }, .socket = 0 };
+    plan.len = 1;
+    // Its directory is made, and the model is not there: the upload is next.
+    const asked = .{ "exit 0", "exit 1" };
+    const paths = "'/home/example/.cache/huggingface/hub/models--example--Demo-1B-GGUF/snapshots/Demo-1B-Q4_0.gguf' to '/data/local/tmp/zzz-1a2b3c4d5e6f/models/a4e5e156ddec/Demo-1B-Q4_0.gguf.upload'";
+    inline for (.{
+        // It names both files before it says what is wrong.
+        .{ asked ++ .{"echo \"adb: error: failed to copy " ++ paths ++ ": remote write failed: No space left on device\" >&2; exit 1"}, "No space left on device" },
+        .{ asked ++ .{"printf 'adb: warning: slow\\nadb: device offline\\033[2J\\r\\n' >&2; exit 1"}, "adb: device offline?[2J" },
+        // Nothing to say it with but the error.
+        .{ asked ++ .{"exit 1"}, "AdbCommandFailed" },
+        // The directory cannot be made.
+        .{ .{"echo \"mkdir: '/data/local/tmp/zzz-1a2b3c4d5e6f/models': Read-only file system\" >&2; exit 1"}, "Read-only file system" },
+    }) |case| {
+        var session = Session.init(.{ .multi = .race }, &.{}, &.{}, gpa, failing_io.spawnAfter(&case[0], error.FileNotFound), "/workspace", "/nonexistent-zzzbench", &environ);
+        defer session.deinit();
+        var painter: SyncPainter = .{};
+        try std.testing.expectError(error.ModelSyncFailed, apply(&session, plan, model, &painter));
+        try std.testing.expectEqualStrings("model sync failed: " ++ case[1], session.ui.currentFlash().?);
+    }
 }
 
 /// Change the model of a session whose memory comes from `gpa`. A failure must

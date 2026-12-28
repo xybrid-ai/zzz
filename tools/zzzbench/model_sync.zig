@@ -126,6 +126,11 @@ test "percent is null until a phase has measurable progress" {
 pub const Reporter = struct {
     ctx: *anyopaque,
     paint: *const fn (ctx: *anyopaque, status: Status) void,
+    /// Told the last line adb wrote before `prepare` returns
+    /// `error.AdbCommandFailed`: unfiltered, "" when it wrote none, and only lent
+    /// for the call. stderr has it too, which is enough where nothing is drawn
+    /// over it: then this is null.
+    failed: ?*const fn (ctx: *anyopaque, reason: []const u8) void = null,
 
     pub fn report(self: Reporter, status: Status) void {
         self.paint(self.ctx, status);
@@ -134,6 +139,11 @@ pub const Reporter = struct {
 
 fn report(reporter: ?Reporter, status: Status) void {
     if (reporter) |r| r.report(status);
+}
+
+fn reportFailure(reporter: ?Reporter, reason: []const u8) void {
+    const to = reporter orelse return;
+    if (to.failed) |failed| failed(to.ctx, reason);
 }
 
 const CacheEntry = struct {
@@ -227,7 +237,7 @@ fn prepareAndroid(
     const remote_dir = try std.fmt.allocPrint(gpa, "{s}/models/{s}", .{ workspace_root, hex[0..12] });
     defer gpa.free(remote_dir);
     const remote_path = try std.fmt.allocPrint(arena, "{s}/{s}", .{ remote_dir, name });
-    try adbChecked(gpa, io, adb, &.{ "adb", "-s", serial, "shell", "mkdir", "-p", remote_dir });
+    try adbChecked(gpa, io, adb, &.{ "adb", "-s", serial, "shell", "mkdir", "-p", remote_dir }, reporter);
 
     const cache_path = try cachePath(gpa, cache_root);
     defer gpa.free(cache_path);
@@ -274,21 +284,26 @@ fn prepareAndroid(
         });
         const uploaded = try android.sha256(gpa, io, adb, serial, upload);
         if (!std.mem.eql(u8, &digest, &uploaded)) return error.UploadChecksumMismatch;
-        try adbChecked(gpa, io, adb, &.{ "adb", "-s", serial, "shell", "mv", upload, remote_path });
+        try adbChecked(gpa, io, adb, &.{ "adb", "-s", serial, "shell", "mv", upload, remote_path }, reporter);
     }
     try upsertCache(gpa, &cache, serial, digest_text, remote_path, model.size_bytes);
     try saveCache(gpa, io, cache_path, cache.items, record_unsaved);
     return remote_path;
 }
 
-/// Upload progress for the sync screen from a phone, repainted at every look
-/// at the file there: a stalled upload still ticks, and shows the last size.
+/// An upload to a phone for the sync screen, repainted at every look at the
+/// file there: a stalled upload still ticks, and shows the last size.
 const PushProgress = struct {
     reporter: ?Reporter,
     status: Status,
 
     fn sink(self: *PushProgress) android.UploadProgress {
-        return .{ .context = self, .arrived = arrived };
+        return .{ .context = self, .arrived = arrived, .failed = failed };
+    }
+
+    fn failed(context: *anyopaque, reason: []const u8) void {
+        const self: *PushProgress = @ptrCast(@alignCast(context));
+        reportFailure(self.reporter, reason);
     }
 
     fn arrived(context: *anyopaque, bytes: u64) void {
@@ -596,12 +611,13 @@ fn localSha256(io: std.Io, model: catalog.Model, reporter: ?Reporter) ![32]u8 {
     return hash.finalResult();
 }
 
-fn adbChecked(gpa: std.mem.Allocator, io: std.Io, adb: android.Adb, argv: []const []const u8) !void {
+fn adbChecked(gpa: std.mem.Allocator, io: std.Io, adb: android.Adb, argv: []const []const u8, reporter: ?Reporter) !void {
     const result = try android.run(gpa, io, adb, argv, adb.query_ms, 64 * 1024);
     defer result.deinit(gpa);
     if (result.succeeded()) return;
     const detail = std.mem.trim(u8, result.stderr, " \t\r\n");
     tty.diag("zzzbench: adb model sync failed: {f}\n", .{tty.quoted(detail, 2048)});
+    reportFailure(reporter, android.lastLine(detail));
     return error.AdbCommandFailed;
 }
 
@@ -612,7 +628,7 @@ test "a failed adb command keeps the lines of its explanation and loses its esca
     }, error.OutOfMemory);
     var stderr: stand_in.Stderr = try .begin();
     defer stderr.deinit();
-    try std.testing.expectError(error.AdbCommandFailed, adbChecked(std.testing.allocator, io, .{}, &.{ "adb", "shell", "mkdir" }));
+    try std.testing.expectError(error.AdbCommandFailed, adbChecked(std.testing.allocator, io, .{}, &.{ "adb", "shell", "mkdir" }, null));
     // Marked, so that a line of the device's is not taken for the bench's.
     try std.testing.expectEqualStrings(
         "zzzbench: adb model sync failed: adb: error: ?[2Jcannot create\n  | zzzbench: model selected\n",
@@ -894,6 +910,18 @@ const Uploading = struct {
     ticks: usize = 0,
     percent: ?u32 = null,
     last: Status.Phase = .scanning,
+    reason_buf: [64]u8 = undefined,
+    reason_len: ?usize = null,
+
+    fn reason(self: *const Uploading) []const u8 {
+        return self.reason_buf[0 .. self.reason_len orelse return "none"];
+    }
+
+    fn failed(context: *anyopaque, said: []const u8) void {
+        const self: *Uploading = @ptrCast(@alignCast(context));
+        @memcpy(self.reason_buf[0..said.len], said);
+        self.reason_len = said.len;
+    }
 
     fn paint(context: *anyopaque, status: Status) void {
         const self: *Uploading = @ptrCast(@alignCast(context));
@@ -950,27 +978,31 @@ test "an upload that a phone does not get into place is not left there" {
     // The file the upload is sent to is "upload" here, and `rm` takes it away.
     var tool: StandIn = try .init("adb",
         \\case "$STAND_IN_FAILS $*" in
-        \\  *" push "*) : >"$STAND_IN/upload"; case $STAND_IN_FAILS in *push*) exit 1 ;; esac ;;
+        \\  *" push "*) : >"$STAND_IN/upload"; case $STAND_IN_FAILS in *push*) printf 'adb: slow\nadb: \033[2Joffline\n' >&2; exit 1 ;; esac ;;
         \\  *" shell rm -f "*/Demo-1B-Q4_0.gguf.upload) rm "$STAND_IN/upload"; case $STAND_IN_FAILS in *rm*) echo 'rm: denied' >&2; exit 1 ;; esac ;;
         \\  hash*sha256sum*.upload) exit 1 ;;
         \\  digest*sha256sum*.upload) for i in 1 2 3 4 5 6 7 8; do printf cdcdcdcd; done; echo "  $5" ;;
         \\  *sha256sum*.upload) for i in 1 2 3 4 5 6 7 8; do printf abababab; done; echo "  $5" ;;
-        \\  *sha256sum* | mv*" shell mv "*) exit 1 ;;
+        \\  *sha256sum*) exit 1 ;;
+        \\  mv*" shell mv "*) echo 'mv: denied' >&2; exit 1 ;;
         \\esac
     );
     defer tool.deinit();
     const adb: android.Adb = .{ .query_ms = 5000, .hash_ms = 5000, .upload_idle_ms = 5000, .upload_look_ms = 5000, .environ_map = &tool.environ };
-    const Case = struct { fails: []const u8, expected: anyerror };
+    const Case = struct { fails: []const u8, expected: anyerror, reason: ?[]const u8 = null };
     for ([_]Case{
-        .{ .fails = "push", .expected = error.AdbCommandFailed },
+        .{ .fails = "push", .expected = error.AdbCommandFailed, .reason = "adb: \x1b[2Joffline" },
         .{ .fails = "hash", .expected = error.RemoteHashFailed },
         .{ .fails = "digest", .expected = error.UploadChecksumMismatch },
-        .{ .fails = "mv", .expected = error.AdbCommandFailed },
+        .{ .fails = "mv", .expected = error.AdbCommandFailed, .reason = "mv: denied" },
         // What went wrong first is what is returned.
         .{ .fails = "digest-and-rm", .expected = error.UploadChecksumMismatch },
     }, 1..) |case, removals| {
         try tool.environ.put("STAND_IN_FAILS", case.fails);
-        try std.testing.expectError(case.expected, prepareAndroid(gpa, arena_state.allocator(), io, adb, "/workspace", tool.dir, "test0001", sample_model, @splat(0xab), null, &record_unsaved));
+        var shown: Uploading = .{};
+        const reporter: Reporter = .{ .ctx = &shown, .paint = Uploading.paint, .failed = Uploading.failed };
+        try std.testing.expectError(case.expected, prepareAndroid(gpa, arena_state.allocator(), io, adb, "/workspace", tool.dir, "test0001", sample_model, @splat(0xab), reporter, &record_unsaved));
+        try std.testing.expectEqualStrings(case.reason orelse "none", shown.reason());
         try std.testing.expectEqual(removals, try tool.calls("shell rm -f "));
         try std.testing.expectError(error.FileNotFound, tool.tmp.dir.access(io, "upload", .{}));
     }

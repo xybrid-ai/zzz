@@ -250,11 +250,21 @@ pub fn sha256(gpa: std.mem.Allocator, io: std.Io, adb: Adb, serial: []const u8, 
     return digest;
 }
 
-/// Told, at every look at an upload, how much of it the device has.
+/// Told, at every look at an upload, how much of it the device has, and, when
+/// adb gives up on it, the last line adb wrote: unfiltered, "" when it wrote
+/// none, and valid only during the call.
 pub const UploadProgress = struct {
     context: *anyopaque,
     arrived: *const fn (context: *anyopaque, bytes: u64) void,
+    failed: *const fn (context: *anyopaque, reason: []const u8) void,
 };
+
+/// What a program's stderr ends in, which is what it failed of: the last line
+/// that is not blank, as a part of `stderr`.
+pub fn lastLine(stderr: []const u8) []const u8 {
+    const said = std.mem.trim(u8, stderr, " \t\r\n");
+    return if (std.mem.lastIndexOfScalar(u8, said, '\n')) |at| said[at + 1 ..] else said;
+}
 
 /// `adb push`, for as long as it makes progress: adb prints something, or the
 /// file on the device grows. adb prints its own progress only to a terminal,
@@ -290,9 +300,10 @@ pub fn push(
     };
     defer result.deinit(gpa);
     if (result.succeeded()) return;
-    const said = std.mem.trim(u8, result.stderr, " \t\r\n");
-    const last = if (std.mem.lastIndexOfScalar(u8, said, '\n')) |at| said[at + 1 ..] else said;
-    tty.diag("zzzbench: {f}: upload failed: {f}\n", .{ tty.safe(serial), tty.quoted(last, 256) });
+    const reason = lastLine(result.stderr);
+    // Room for both paths, which adb puts first.
+    tty.diag("zzzbench: {f}: upload failed: {f}\n", .{ tty.safe(serial), tty.quoted(reason, 2048) });
+    if (progress) |to| to.failed(to.context, reason);
     return error.AdbCommandFailed;
 }
 
@@ -544,9 +555,15 @@ test "a phone that stops answering stays listed, with nothing known about it" {
 const Arrivals = struct {
     count: usize = 0,
     last: u64 = 0,
+    failures: usize = 0,
 
     fn sink(self: *Arrivals) UploadProgress {
-        return .{ .context = self, .arrived = arrived };
+        return .{ .context = self, .arrived = arrived, .failed = failed };
+    }
+
+    fn failed(context: *anyopaque, _: []const u8) void {
+        const self: *Arrivals = @ptrCast(@alignCast(context));
+        self.failures += 1;
     }
 
     fn arrived(context: *anyopaque, bytes: u64) void {
@@ -576,6 +593,8 @@ test "an upload that stops arriving is ended, also when the phone stops answerin
         const elapsed = process.now() - started;
         try std.testing.expect(elapsed >= 100 * std.time.ns_per_ms and elapsed < 2 * std.time.ns_per_s);
         try std.testing.expect(arrivals.count > 0);
+        // It was given up on here, not by adb.
+        try std.testing.expectEqual(@as(usize, 0), arrivals.failures);
         try std.testing.expect(arrivals.last == 0 or std.mem.endsWith(u8, remote, "stopped"));
         // A look without an answer is not news to anyone.
         try std.testing.expectEqualStrings("", TimeoutReport.take());
@@ -687,4 +706,30 @@ test "a cancelled task still removes its upload, and learns that it was cancelle
         try std.testing.expectEqualStrings("\n", try tool.read("removed", &buf));
         try tool.expectNothingLeft();
     }
+}
+
+test "why an upload failed is said in full, though adb names both files first" {
+    const gpa = std.testing.allocator;
+    var tool: StandIn = try .init("adb", "echo \"adb: error: failed to copy '$4' to '$5': remote write failed: No space left on device\" >&2; exit 1");
+    defer tool.deinit();
+    const local = "/home/example/" ++ "models/" ** 30 ++ "Demo-1B-Q4_0.gguf";
+    var arrivals: Arrivals = .{};
+    var stderr: stand_in.Stderr = try .begin();
+    defer stderr.deinit();
+    const failed = push(gpa, std.testing.io, standInAdb(&tool), "test0001", local, "/data/Demo-1B-Q4_0.gguf.upload", arrivals.sink());
+    try std.testing.expectEqualStrings(
+        "zzzbench: test0001: upload failed: adb: error: failed to copy '" ++ local ++ "' to '/data/Demo-1B-Q4_0.gguf.upload': remote write failed: No space left on device\n",
+        try stderr.take(),
+    );
+    try std.testing.expectError(error.AdbCommandFailed, failed);
+    try std.testing.expectEqual(@as(usize, 1), arrivals.failures);
+}
+
+test "the last line of what a program said is the last one with anything on it" {
+    for ([_][2][]const u8{
+        .{ "", "" },
+        .{ "\r\n \n", "" },
+        .{ "offline", "offline" },
+        .{ "slow\n\n  offline \r\n\n", "  offline" },
+    }) |case| try std.testing.expectEqualStrings(case[1], lastLine(case[0]));
 }

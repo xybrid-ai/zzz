@@ -184,7 +184,8 @@ fn install(
             return;
         }
         var painter: models.SyncPainter = .{};
-        try models.apply(session, plan, model, &painter);
+        // It has flashed why, and the devices have been changed all the same.
+        models.apply(session, plan, model, &painter) catch return;
     }
     session.ui.flash("split view ready — r runs all selected devices");
 }
@@ -399,6 +400,46 @@ test "a device set there is no memory for is given back whole, and the session k
     try std.testing.expectEqual(@as([*]Peer, &peers), session.devices.peers.ptr);
     try std.testing.expectEqualStrings("tcp:8000", session.devices.primary.endpoint);
     try std.testing.expectEqual(null, session.devices.arena);
+}
+
+test "why a phone did not take the model is still on the status line after a change of devices" {
+    const stand_in = @import("../stand_in.zig");
+    const gpa = std.testing.allocator;
+    var environ: std.process.Environ.Map = .init(gpa);
+    defer environ.deinit();
+    var scratch = std.heap.ArenaAllocator.init(gpa);
+    defer scratch.deinit();
+    var probe: stand_in.Probe = try .init();
+    defer probe.deinit();
+    try probe.tmp.dir.writeFile(std.testing.io, .{ .sub_path = "Demo-1B-Q4_0.gguf", .data = SelectTest.gguf });
+    var model = RunTest.model;
+    model.path = try probe.tmp.dir.realPathFileAlloc(std.testing.io, "Demo-1B-Q4_0.gguf", scratch.allocator());
+
+    // The directory for it is made, it is not there, and the upload fails.
+    const io = failing_io.spawnAfter(&.{ "exit 0", "exit 1", "echo 'adb: device offline' >&2; exit 1" }, error.FileNotFound);
+    const phone = [_]model_sync.Target{.{ .kind = .android, .id = "test0001" }};
+    var session = Session.init(.{ .multi = .race, .endpoint = probe.endpoint }, &.{}, &phone, gpa, io, "/workspace", "/nonexistent-zzzbench", &environ);
+    defer session.deinit();
+    _ = try session.selection.request(gpa, model);
+    // Connected, so that it is not set up again.
+    var peer: Peer = .{ .label = "phone", .endpoint = probe.endpoint };
+    const far_end = try RunTest.connectPhone(&peer);
+    defer net.close(far_end);
+    session.devices.primary.sock_opt = peer.sock_opt;
+    session.devices.primary.hello_buf = std.mem.toBytes(peer.helloPtr().*);
+
+    const current = try currentCandidates(&session, scratch.allocator());
+    var one: device_picker.Selection = .{};
+    try one.append(0);
+    const greeting = session.devices.primary.hello_buf;
+    probe.greeting = &greeting;
+    const thread = try std.Thread.spawn(.{}, stand_in.Probe.serve, .{&probe});
+    const installed = install(&session, current, current, one);
+    session.devices.primary.drop();
+    thread.join();
+    try installed;
+    try std.testing.expectEqualStrings("model sync failed: adb: device offline", session.ui.currentFlash().?);
+    try std.testing.expect(session.model_sync_required);
 }
 
 test "a disconnected manual device is not mistaken for this Mac during comparison" {
