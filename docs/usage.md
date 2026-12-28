@@ -441,7 +441,7 @@ text was lost, cut without saying so, or shown as it came:
 |--------|--------|-----|
 | All of them, for an arrow or function key they have no use for | Took the letters inside it for keys: F2 quit the dashboard, and any arrow stopped a live comparison | Does nothing |
 | The dashboard's footer, for a message that does not fit beside the keys | Cut the message, on a narrow terminal to nothing | Gives it the whole row for the seconds it is shown |
-| The dashboard's status line when `adb` fails to put a model on a phone | The name of an error, as in `model sync failed: AdbCommandFailed` | What `adb` said, as in `model sync failed: No space left on device`. stderr has the whole line |
+| The dashboard's status line when `adb` fails to put a model on a phone | The name of an error, as in `model sync failed: AdbCommandFailed` | What `adb` said, as in `model sync failed: No space left on device`. stderr has all of it |
 | The dashboard's title with long names | Left out the status, `reconnecting` too | Keeps the status, and cuts the names |
 | The thermal verdict when no temperature was read | `cooled — ready to run` | `thermals not reported` |
 | A run that failed, in the race and among the peers | Kept its last average, and could lead or sort first with it | Has no rate |

@@ -63,12 +63,20 @@ pub const SyncPainter = struct {
 /// failed", on a terminal of some 135 columns.
 const reason_cells = 40;
 
-/// The end of `said`, filtered, in `buf`. adb names the file on both sides
-/// before it says what is wrong, so one that takes more than `reason_cells`
-/// loses its beginning, up to a ": ". What follows the last of those is kept
-/// whole, and the footer cuts it to the room there is.
+/// The end of `said`, filtered and on one line, in `buf`. adb names the file on
+/// both sides before it says what is wrong, so one that takes more than
+/// `reason_cells` loses its beginning, up to a ": ". What follows the last of
+/// those is kept whole, and the footer cuts it to the room there is.
 fn shortReason(buf: []u8, said: []const u8) []const u8 {
-    var reason = tui.sanitize.into(buf, said[said.len -| buf.len..]);
+    // A line break takes a byte more here than in `said`.
+    const kept = buf.len - @min(std.mem.count(u8, said, "\n"), buf.len / 2);
+    var line: std.Io.Writer = .fixed(buf);
+    var lines = std.mem.tokenizeAny(u8, said[said.len -| kept..], "\r\n");
+    while (lines.next()) |text| {
+        if (line.end > 0) line.writeAll("; ") catch break;
+        tui.sanitize.write(&line, text) catch break;
+    }
+    var reason: []const u8 = line.buffered();
     while (tui.cell.width(reason) > reason_cells) {
         const colon = std.mem.indexOf(u8, reason, ": ") orelse break;
         reason = reason[colon + 2 ..];
@@ -93,6 +101,10 @@ test "a reason keeps its end, in whole clauses while there is more than one" {
         // More than the buffer holds, of which the end counts.
         .{ .said = "x" ** 200 ++ ": No space left on device", .expected = "No space left on device" },
         .{ .said = "a: " ++ "x" ** 200, .expected = "x" ** 128 },
+        // What has no line of adb's own keeps every line it has room for.
+        .{ .said = "No space left on device\r\nlast note", .expected = "No space left on device; last note" },
+        .{ .said = "WARNING: linker: unused DT entry\n\nmkdir: '/data/models': Read-only file system", .expected = "'/data/models': Read-only file system" },
+        .{ .said = "x\n" ** 100 ++ "No space left on device", .expected = "x; " ** 20 ++ "No space left on device" },
     }) |case| try std.testing.expectEqualStrings(case.expected, shortReason(&buf, case.said));
 }
 
@@ -436,6 +448,8 @@ test "the status line says why a phone did not take a model" {
         // It names both files before it says what is wrong.
         .{ asked ++ .{"echo \"adb: error: failed to copy " ++ paths ++ ": remote write failed: No space left on device\" >&2; exit 1"}, "No space left on device" },
         .{ asked ++ .{"printf 'adb: warning: slow\\nadb: device offline\\033[2J\\r\\n' >&2; exit 1"}, "adb: device offline?[2J" },
+        // It sums up what it did all the same, and before 35.0.2 on stdout.
+        .{ asked ++ .{"echo \"adb: error: failed to copy " ++ paths ++ ": remote couldn't create file: No space left on device\"; echo '/models/Demo-1B-Q4_0.gguf: 1 file pushed, 0 skipped. 7.4 MB/s (42 bytes in 0.000s)'; exit 1"}, "No space left on device" },
         // Nothing to say it with but the error.
         .{ asked ++ .{"exit 1"}, "AdbCommandFailed" },
         // The directory cannot be made.

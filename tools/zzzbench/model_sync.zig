@@ -126,9 +126,9 @@ test "percent is null until a phase has measurable progress" {
 pub const Reporter = struct {
     ctx: *anyopaque,
     paint: *const fn (ctx: *anyopaque, status: Status) void,
-    /// Told the last line adb wrote before `prepare` returns
-    /// `error.AdbCommandFailed`: unfiltered, "" when it wrote none, and only lent
-    /// for the call. stderr has it too, which is enough where no screen holds
+    /// Told why adb failed (`android.whyFailed`) before `prepare` returns
+    /// `error.AdbCommandFailed`: unfiltered, "" when adb did not say, and only
+    /// lent for the call. stderr has it too, which is enough where no screen holds
     /// that back: then this is null.
     failed: ?*const fn (ctx: *anyopaque, reason: []const u8) void = null,
 
@@ -614,9 +614,10 @@ fn adbChecked(gpa: std.mem.Allocator, io: std.Io, adb: android.Adb, argv: []cons
     const result = try android.run(gpa, io, adb, argv, adb.query_ms, 64 * 1024);
     defer result.deinit(gpa);
     if (result.succeeded()) return;
-    const detail = std.mem.trim(u8, result.stderr, " \t\r\n");
-    tty.diag("zzzbench: adb model sync failed: {f}\n", .{tty.quoted(detail, 2048)});
-    reportFailure(reporter, android.lastLine(detail));
+    const said = try android.allSaid(gpa, result);
+    defer gpa.free(said);
+    tty.diag("zzzbench: adb model sync failed: {f}\n", .{tty.quoted(said, android.quoted_bytes_max)});
+    reportFailure(reporter, android.whyFailed(said));
     return error.AdbCommandFailed;
 }
 
