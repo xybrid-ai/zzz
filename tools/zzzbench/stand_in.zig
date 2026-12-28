@@ -240,6 +240,8 @@ pub const Terminal = struct {
     drawn: std.Io.Writer.Allocating,
     /// The test's own streams while it is on the terminal itself (`attach`).
     streams: ?[3]std.c.fd_t = null,
+    /// Whether it takes no output (`hold`).
+    held: bool = false,
 
     /// The signals that end a program unless it ignores them.
     pub const ending_signals = [_]std.posix.SIG{ .TERM, .HUP, .INT, .QUIT };
@@ -327,6 +329,21 @@ pub const Terminal = struct {
     const set_size: c_ulong = if (builtin.os.tag.isDarwin()) 0x80087467 else std.c.T.IOCSWINSZ;
     extern "c" fn ioctl(fd: std.c.fd_t, request: c_ulong, ...) c_int;
 
+    /// Takes no output until `release`, as while its user holds it. Whoever writes
+    /// to it waits, the test too.
+    pub fn hold(self: *Terminal) !void {
+        if (tcflow(self.near, if (builtin.os.tag == .linux) 0 else 1) != 0) return error.NotHeld;
+        self.held = true;
+    }
+
+    pub fn release(self: *Terminal) !void {
+        if (tcflow(self.near, if (builtin.os.tag == .linux) 1 else 2) != 0) return error.NotReleased;
+        self.held = false;
+    }
+
+    /// Its second argument is `TCOOFF` or `TCOON`, which std does not have.
+    extern "c" fn tcflow(fd: std.c.fd_t, action: c_int) c_int;
+
     /// Types `bytes`, which arrive in one read.
     pub fn press(self: *Terminal, bytes: []const u8) !void {
         if (try net.write(self.far, bytes) != bytes.len) return error.ShortWrite;
@@ -342,15 +359,39 @@ pub const Terminal = struct {
     }
 
     /// Reads until `child` has ended, and then all that is left. How it ended.
+    ///
+    /// On a terminal that is held it has to end all the same, with the first mode
+    /// back, though it is told of a new size the whole time. Then it is released.
     pub fn finish(self: *Terminal, child: *std.process.Child) !std.process.Child.Term {
         const limits: process.Limits = .within(limit_ns);
         const term = while (true) {
             if (try process.poll(child)) |term| break term;
             try limits.check();
+            if (self.held) try std.posix.kill(child.id.?, .WINCH);
             _ = try self.read(5);
         };
+        if (self.held) {
+            try std.testing.expectEqual(self.mode, try self.modeNow());
+            try self.release();
+        }
         try self.readRest();
         return term;
+    }
+
+    /// Waits until it has its first mode back.
+    pub fn waitForFirstMode(self: *Terminal) !void {
+        const limits: process.Limits = .within(limit_ns);
+        while (!std.meta.eql(self.mode, try self.modeNow())) {
+            try limits.check();
+            _ = try self.read(5);
+        }
+    }
+
+    fn modeNow(self: *Terminal) !std.posix.termios {
+        var mode = try std.posix.tcgetattr(self.near);
+        // macOS sets it when line editing comes back, until the next read.
+        mode.lflag.PENDIN = self.mode.lflag.PENDIN;
+        return mode;
     }
 
     /// Reads all that has been written.
@@ -372,10 +413,7 @@ pub const Terminal = struct {
         try std.testing.expectEqual(count, std.mem.count(u8, drawn, "\x1b[?1049l"));
         const left = std.mem.lastIndexOf(u8, drawn, "\x1b[?1049l").?;
         try std.testing.expect(left > std.mem.lastIndexOf(u8, drawn, "\x1b[?1049h").?);
-        var mode = try std.posix.tcgetattr(self.near);
-        // macOS sets it when line editing comes back, until the next read.
-        mode.lflag.PENDIN = self.mode.lflag.PENDIN;
-        try std.testing.expectEqual(self.mode, mode);
+        try std.testing.expectEqual(self.mode, try self.modeNow());
         return drawn[left + "\x1b[?1049l".len ..];
     }
 

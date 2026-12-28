@@ -145,6 +145,7 @@ under [Known Limits](#known-limits).
 | A run of the host engine | 5 minutes between reports, 5 s to finish after the last | The engine is killed and the run has no result |
 | Text kept from a run | The first 1 KiB of stderr, the last 4 KiB generated | The rest is read and dropped; the panel says that text is missing |
 | What stderr is told while a screen covers it | 64 messages, 16 KiB | The oldest make way; how many is said once the screen has closed |
+| A terminal that takes no output while a signal or a panic ends the bench | 1 s; 2 s for a panic, counted from what it took last | The bench ends without the rest. The terminal is in its own mode by then |
 | A session; a comparison | 5 devices; `zzz` with 4 other engines, 16 repetitions | The command line or picker refuses more |
 | One repetition | 5 minutes on the device, 30 s more for its probe to say so | It has failed, and its engine publishes no aggregate |
 | Output parsed from one repetition | 256 KiB | It has failed as `output_too_large` |
@@ -246,8 +247,9 @@ this section says otherwise. Remove an entry with the change that makes it untru
   it. Two independent users in one process would share them.
 - The terminal belongs to the process too. `tty.zig` knows of one screen, and while
   that is up it handles `SIGTERM`, `SIGHUP`, `SIGINT`, and `SIGQUIT` for the whole
-  process, on the thread that draws. Nothing else may handle them meanwhile. It
-  also keeps back what any thread says on stderr, if that is the same terminal.
+  process, on the thread that draws, and `SIGALRM` once one of them has come.
+  Nothing else may handle them meanwhile. It also keeps back what any thread says on
+  stderr, if that is the same terminal.
 - `pushed.json`, the record of uploaded models, is not locked. Of two benches at
   once the later can drop an entry of the other, which costs one checksum on the
   device and never a wrong model.
@@ -280,6 +282,10 @@ this section says otherwise. Remove an entry with the change that makes it untru
   leaves a receipt without a result.
 - `SIGKILL`, and a crash that is no panic, such as a bad memory access, leave the
   terminal in the mode of the screen. `reset` repairs it.
+- A terminal that takes no output until a signal or a panic has ended the bench is in
+  its own mode, but still shows the screen, without a cursor. `reset` repairs it. A
+  bench that leaves a screen for another reason waits for the terminal without a
+  limit, as any command does; Ctrl-C ends that.
 - What was said on stderr under a screen is lost when a signal or a panic ends the
   bench, as any thread may be in the middle of adding to it. A stderr that leads to
   a file has it.

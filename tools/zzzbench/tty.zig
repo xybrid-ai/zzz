@@ -165,7 +165,7 @@ pub fn leaveScreen() void {
     {
         lockTerminal();
         defer unlockTerminal();
-        giveBack(.leaving);
+        giveBack(null);
     }
     releaseMessages();
 }
@@ -187,46 +187,93 @@ pub fn takeBackTerminal(on: Stream) void {
 
 /// The first thing a panic does, whichever thread it is on. The thread that
 /// draws finishes what it is writing and then waits for the end of the process,
-/// so no frame is drawn over the message.
+/// so no frame is drawn over the message. That is written after this, and ends
+/// only with a stderr that takes no more of it.
 pub fn leaveScreenInPanic() void {
     if (!screen_up.load(.acquire)) return;
     if (std.c.pthread_self() != screen.thread) {
         var waited_ms: usize = 0;
         while (terminal_taken.swap(true, .acquire) and waited_ms < 250) : (waited_ms += 1) waitBriefly();
     }
-    giveBack(.ending);
+    giveBack(.ABRT);
 }
 
-/// Why the terminal is given back: the screen is done, or the process is.
-const Reason = enum { leaving, ending };
-
-/// How long a process that is ending waits for the terminal to take anything. One
-/// that has stalled must not keep it from ending.
-const ending_patience_ms = std.time.ms_per_s;
-
-/// Only system calls, for a handler. Called on the thread that draws, or with
-/// `terminal_taken`.
-fn giveBack(reason: Reason) void {
-    const stdin = std.posix.STDIN_FILENO;
+/// `ending` is the signal the process is ending by, `.ABRT` for a panic, or null
+/// when it only leaves the screen. Only system calls, for a handler. Called on
+/// the thread that draws, or with `terminal_taken`.
+///
+/// The mode comes first, since that waits for nothing. A write waits for as long
+/// as the terminal takes no output, as while its user holds it. A process that is
+/// ending has a limit for that. One that goes on needs none: Ctrl-C is a signal
+/// again by then, and ends it.
+fn giveBack(ending: ?std.posix.SIG) void {
     if (screen_up.load(.acquire)) {
-        const fd = screen.on.fd();
-        var room = [_]std.posix.pollfd{.{ .fd = fd, .events = std.posix.POLL.OUT, .revents = 0 }};
-        const stalled = reason == .ending and std.c.poll(&room, room.len, ending_patience_ms) == 0;
+        if (screen.mode) |*mode| {
+            // What was typed at the screen is not for the shell. `.FLUSH` drops
+            // it too, but waits for the terminal to take all that was written.
+            _ = tcflush(std.posix.STDIN_FILENO, tciflush);
+            _ = std.c.tcsetattr(std.posix.STDIN_FILENO, .NOW, mode);
+        }
+        if (ending) |signal| limitEnding(signal);
+        // What a panic says on a stderr that leads elsewhere does not wait for a
+        // terminal that has stalled.
+        const skipped = ending == .ABRT and !hidesStderr(screen.on) and !takesOutput(screen.on.fd(), std.time.ms_per_s);
         // With the terminal gone there is no screen to leave.
-        if (!stalled) writeFd(fd, screen.on.leaving()) catch {};
-        // What was typed at the screen is dropped either way: it is not for the
-        // shell. `.FLUSH` does that too, but first waits for the terminal to
-        // take all that was written.
-        if (screen.mode) |*mode| switch (reason) {
-            .leaving => std.posix.tcsetattr(stdin, .FLUSH, mode.*) catch {},
-            .ending => {
-                _ = tcflush(stdin, tciflush);
-                _ = std.c.tcsetattr(stdin, .NOW, mode);
-            },
-        };
+        if (!skipped) writeFd(screen.on.fd(), screen.on.leaving()) catch {};
         screen_up.store(false, .release);
     }
     releaseSignals();
+}
+
+/// Whether `fd` takes output within `wait_ms`. Never waits longer: a signal, as
+/// for a new size, cuts one of the short waits this is made of.
+fn takesOutput(fd: std.posix.fd_t, wait_ms: u16) bool {
+    const step_ms = 10;
+    var room = [_]std.posix.pollfd{.{ .fd = fd, .events = std.posix.POLL.OUT, .revents = 0 }};
+    for (0..wait_ms / step_ms) |_| if (std.c.poll(&room, room.len, step_ms) > 0) return true;
+    return std.c.poll(&room, room.len, 0) > 0;
+}
+
+/// What the process ends by, for `endStalled`.
+var ending_by: std.posix.SIG = undefined;
+
+/// How often in a row what a panic writes to has taken nothing.
+var stalls: u8 = 0;
+
+/// From here the process ends by `signal` within a second, whatever it waits for
+/// and whatever other signals come. One that panics has longer, until what it
+/// writes to has taken nothing twice in a row, a second apart. A write has no
+/// limit of its own, and `O_NONBLOCK` would hold for every program that has the
+/// terminal open.
+fn limitEnding(signal: std.posix.SIG) void {
+    ending_by = signal;
+    stalls = 0;
+    const action: std.posix.Sigaction = .{ .handler = .{ .handler = endStalled }, .mask = std.posix.sigemptyset(), .flags = std.posix.SA.RESTART };
+    std.posix.sigaction(.ALRM, &action, null);
+    unblock(.ALRM);
+    _ = std.c.alarm(1);
+}
+
+fn endStalled(_: std.posix.SIG) callconv(.c) void {
+    if (ending_by == .ABRT) {
+        const fd = if (screen_up.load(.acquire)) screen.on.fd() else std.posix.STDERR_FILENO;
+        stalls = if (takesOutput(fd, 0)) 0 else stalls + 1;
+        if (stalls < 2) {
+            _ = std.c.alarm(1);
+            return;
+        }
+    }
+    // `endBySignal`, which may be what waits, has it blocked.
+    const default: std.posix.Sigaction = .{ .handler = .{ .handler = std.posix.SIG.DFL }, .mask = std.posix.sigemptyset(), .flags = 0 };
+    std.posix.sigaction(ending_by, &default, null);
+    unblock(ending_by);
+    _ = std.c.raise(ending_by);
+}
+
+fn unblock(signal: std.posix.SIG) void {
+    var mask = std.posix.sigemptyset();
+    std.posix.sigaddset(&mask, signal);
+    std.posix.sigprocmask(std.posix.SIG.UNBLOCK, &mask, null);
 }
 
 extern "c" fn tcflush(fd: std.c.fd_t, queue: c_int) c_int;
@@ -264,7 +311,7 @@ fn endBySignal(signal: std.posix.SIG) callconv(.c) void {
             _ = std.c.pthread_kill(screen.thread, signal);
             return;
         }
-        giveBack(.ending);
+        giveBack(signal);
     } else releaseSignals();
     _ = std.c.raise(signal);
 }
@@ -778,6 +825,8 @@ test "what is said under a screen follows it, whoever says it and however the sc
 }
 
 test "a panic leaves the screen before it prints, and no other thread draws after it" {
+    // It gives this process a limit, as any that panics.
+    defer _ = std.c.alarm(0);
     const Terminal = @import("stand_in.zig").Terminal;
     const Drawing = struct {
         frames: std.atomic.Value(u32) = .init(1),
@@ -837,4 +886,44 @@ test "a panic leaves the screen before it prints, and no other thread draws afte
     for (0..2) |_| leaveScreenInPanic();
     try terminal.readRest();
     _ = try terminal.expectLeft(2);
+}
+
+test "a panic ends the process though the terminal takes nothing, and is told where something does" {
+    const stand_in = @import("stand_in.zig");
+    const message = "thread 1 panic: why";
+    const Panicking = struct {
+        /// In a process of its own, which has only the thread that forked.
+        fn work(terminal: *stand_in.Terminal, elsewhere: ?std.c.fd_t) noreturn {
+            std.posix.setrlimit(.CORE, .{ .cur = 0, .max = 0 }) catch {};
+            drawAndPanic(terminal, elsewhere) catch {};
+            std.c._exit(1);
+        }
+
+        fn drawAndPanic(terminal: *stand_in.Terminal, elsewhere: ?std.c.fd_t) !void {
+            try terminal.attach();
+            if (elsewhere) |fd| _ = std.c.dup2(fd, std.posix.STDERR_FILENO);
+            _ = try enterScreen(.stdout);
+            tui.terminal.watchResize();
+            try terminal.hold();
+            leaveScreenInPanic();
+            try writeFd(std.posix.STDERR_FILENO, message);
+            std.c.abort();
+        }
+    };
+    const pipe = try std.Io.Threaded.pipe2(.{ .CLOEXEC = true });
+    defer for (pipe) |fd| net.close(fd);
+    for ([_]?std.c.fd_t{ null, pipe[1] }) |elsewhere| {
+        var terminal: stand_in.Terminal = try .init();
+        defer terminal.deinit();
+        const pid = std.c.fork();
+        if (pid == 0) Panicking.work(&terminal, elsewhere);
+        try std.testing.expect(pid > 0);
+        var child: std.process.Child = .{ .id = pid, .thread_handle = {}, .stdin = null, .stdout = null, .stderr = null, .request_resource_usage_statistics = false };
+        defer @import("process.zig").cleanup(&child, std.testing.io);
+        // The child held it.
+        terminal.held = true;
+        try std.testing.expectEqual(std.process.Child.Term{ .signal = .ABRT }, try terminal.finish(&child));
+    }
+    var said: [64]u8 = undefined;
+    try std.testing.expectEqualStrings(message, said[0..try std.posix.read(pipe[0], &said)]);
 }

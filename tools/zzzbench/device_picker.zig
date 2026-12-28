@@ -841,6 +841,16 @@ test "a signal ends the picker at startup once the terminal is as it was" {
     _ = try picker.terminal.expectLeft(1);
 }
 
+test "a terminal that takes no output does not keep the picker from ending" {
+    var picker: BuiltPicker = try .init();
+    defer picker.deinit();
+    try picker.terminal.hold();
+    try picker.terminal.press("\x1b");
+    try picker.terminal.waitForFirstMode();
+    try std.posix.kill(picker.child.id.?, .INT);
+    try std.testing.expectEqual(std.process.Child.Term{ .signal = .INT }, try picker.terminal.finish(&picker.child));
+}
+
 test "a function key that a slow connection splits does not cancel the picker" {
     var picker: BuiltPicker = try .init();
     defer picker.deinit();

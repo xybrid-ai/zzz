@@ -139,7 +139,15 @@ const BuiltDashboard = struct {
         self.probe.deinit();
     }
 
-    const Event = union(enum) { signal: std.posix.SIG, key: u8 };
+    const Event = union(enum) {
+        signal: std.posix.SIG,
+        key: u8,
+        /// The terminal takes no output, or takes it again.
+        hold,
+        release,
+        /// Nothing is sent before the terminal has its first mode back.
+        first_mode,
+    };
 
     /// How it ends, with `options` on its command line, once it has drawn a
     /// frame and then got all of `sent`. With `said` its stderr is a pipe, and
@@ -159,6 +167,9 @@ const BuiltDashboard = struct {
             switch (event) {
                 .signal => |signal| try std.posix.kill(child.id.?, signal),
                 .key => |key| try self.terminal.press(&.{key}),
+                .hold => try self.terminal.hold(),
+                .release => try self.terminal.release(),
+                .first_mode => try self.terminal.waitForFirstMode(),
             }
         }
         const term = try self.terminal.finish(&child);
@@ -181,6 +192,24 @@ test "a signal ends the dashboard once the terminal is as it was, with the statu
         try std.testing.expectEqual(std.process.Child.Term{ .signal = signal }, term);
         _ = try dashboard.terminal.expectLeft(1);
     }
+}
+
+test "a terminal that takes no output has its mode back, and does not keep the dashboard from ending" {
+    for ([_][]const BuiltDashboard.Event{
+        &.{ .hold, .{ .signal = .TERM } },
+        // Leaving waits for it, but not without a way to end that.
+        &.{ .hold, .{ .key = 'q' }, .first_mode, .{ .signal = .TERM } },
+    }) |sent| {
+        var dashboard: BuiltDashboard = try .init();
+        defer dashboard.deinit();
+        try std.testing.expectEqual(std.process.Child.Term{ .signal = .TERM }, try dashboard.run(&.{}, sent, null));
+    }
+    // One that takes output again in time misses nothing.
+    var dashboard: BuiltDashboard = try .init();
+    defer dashboard.deinit();
+    const term = try dashboard.run(&.{}, &.{ .hold, .{ .key = 'q' }, .first_mode, .release }, null);
+    try std.testing.expectEqual(std.process.Child.Term{ .exited = 0 }, term);
+    _ = try dashboard.terminal.expectLeft(1);
 }
 
 test "a signal the bench was started to ignore does not end the dashboard" {

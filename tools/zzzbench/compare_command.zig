@@ -628,6 +628,27 @@ test "a finished comparison is laid out again when its terminal changes size, an
     try std.testing.expectEqual(std.process.Child.Term{ .exited = 0 }, try terminal.finish(&child));
 }
 
+test "a terminal that takes no output does not keep a finished comparison from ending" {
+    const Terminal = @import("stand_in.zig").Terminal;
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    var comparison: BuiltComparison = try .init(arena_state.allocator(), .screen);
+    defer comparison.deinit();
+    var terminal: Terminal = try .init();
+    defer terminal.deinit();
+    const thread = try std.Thread.spawn(.{}, StandInProbe.work, .{&comparison.probe});
+    // After the bench has gone, and its connection with it.
+    defer thread.join();
+    var child = try terminal.start(comparison.argv, &comparison.env, .terminal);
+    defer BuiltComparison.process.cleanup(&child, BuiltComparison.io);
+    try terminal.waitFor("any key");
+    try terminal.hold();
+    try terminal.press(" ");
+    try terminal.waitForFirstMode();
+    try std.posix.kill(child.id.?, .HUP);
+    try std.testing.expectEqual(std.process.Child.Term{ .signal = .HUP }, try terminal.finish(&child));
+}
+
 test "a receipt that cannot be made is reported before the first run, and again beside the numbers" {
     const testing = std.testing;
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
