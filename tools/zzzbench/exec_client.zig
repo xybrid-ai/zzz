@@ -345,7 +345,9 @@ fn receive(conn: *Connection, options: Options, sink: Sink, until: enum { accept
         }};
         const ready = std.posix.poll(&pfd, remaining_ms) catch return error.ProbeGone;
         if (ready == 0) return error.ClientDeadline;
-        if (pfd[0].revents & sock_err_mask != 0) return error.ProbeGone;
+        // A probe that has left may have said how the run ended first: gone
+        // is a socket with nothing left to read.
+        if (pfd[0].revents & std.posix.POLL.IN == 0) return error.ProbeGone;
         if (conn.used == conn.buf.len) return error.Desync;
         const n = std.posix.read(conn.fd, conn.buf[conn.used..]) catch |e| switch (e) {
             error.WouldBlock => continue,
@@ -1251,6 +1253,54 @@ test "a probe that stops answering fails the run instead of hanging" {
         .argv = &.{"/bin/sleep"},
         .client_deadline_ms = 150,
     }, capture.sink()));
+}
+
+test "a run whose probe leaves right after it is reported by how it ended" {
+    const id = 12;
+    const options: Options = .{ .run_id = id, .timeout_ms = 60_000, .argv = &.{"/bin/true"}, .client_deadline_ms = 60_000 };
+    const accepted: proto.ExecEvent = .{ .kind = .accepted, .run_id = id };
+    const refused: proto.ExecEvent = .{ .kind = .rejected, .reason = .spawn_failed, .run_id = id };
+    const exited: proto.ExecEvent = .{ .kind = .exited, .run_id = id };
+    // With the frames around it more than one read takes, and less than a
+    // socket holds.
+    const output = "x" ** proto.RawOutput.max_payload;
+    const Ending = enum { whole, refused, no_event, cut_event };
+    for (std.enums.values(Ending)) |ending| for ([_]bool{ true, false }) |request_read| {
+        var probe = try FakeProbe.init();
+        defer net.close(probe.client.fd);
+        var capture: Capture = .{};
+        defer capture.deinit();
+
+        // Everything the probe says, and its leaving, wait for the client.
+        try sendRequest(&probe.client, options);
+        {
+            defer net.close(probe.fd);
+            var request: proto.ExecRequest.Decoded = undefined;
+            // Leaving with something unread is an error on the socket too.
+            if (request_read) try probe.readRequest(&request);
+            if (ending == .refused) {
+                try probe.sendEvent(refused);
+            } else {
+                try probe.sendEvent(accepted);
+                try probe.sendOutput(id, 0, .stdout, output);
+                switch (ending) {
+                    .whole => try probe.sendEvent(exited),
+                    .cut_event => try probe.sendBytes(std.mem.asBytes(&exited)[0 .. @sizeOf(proto.ExecEvent) - 1]),
+                    .no_event, .refused => {},
+                }
+            }
+        }
+
+        const received = receive(&probe.client, options, capture.sink(), .terminal);
+        switch (ending) {
+            .whole => try testing.expect((try received).succeeded()),
+            .refused => try testing.expectEqual(proto.ExecEvent.Reason.spawn_failed, (try received).reason),
+            .no_event, .cut_event => try testing.expectError(error.ProbeGone, received),
+        }
+        try testing.expectEqualStrings(if (ending == .refused) "" else output, capture.stdout.items);
+        // Nothing is left, and the connection is over.
+        try testing.expectError(error.ProbeGone, receive(&probe.client, options, capture.sink(), .terminal));
+    };
 }
 
 test "exec is gated on the probe advertising it" {
