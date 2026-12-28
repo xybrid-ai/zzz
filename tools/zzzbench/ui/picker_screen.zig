@@ -16,6 +16,7 @@ const device = @import("../discovery/device.zig");
 const model_sync = @import("../model_sync.zig");
 const run_policy = @import("../run_policy.zig");
 const theme = @import("theme.zig");
+const test_viewport = @import("test_viewport.zig");
 const title_bar = @import("title_bar.zig");
 const tty = @import("../tty.zig");
 
@@ -61,7 +62,11 @@ fn viewOf(size: ?std.posix.winsize) tui.Viewport {
 
 /// How many of `count` models a terminal of this height can show at once.
 pub fn visibleRows(count: usize) usize {
-    const rows = view().rowsOr(24);
+    return visibleRowsOf(view(), count);
+}
+
+fn visibleRowsOf(v: tui.Viewport, count: usize) usize {
+    const rows = v.rowsOr(24);
     if (rows <= picker_chrome_rows + 1) return 1;
     return @min(count, rows - picker_chrome_rows);
 }
@@ -213,8 +218,12 @@ pub fn renderDevices(list: DeviceList) !bool {
 pub fn renderCompareSearching() !void {
     var buf: [frame_buf_size]u8 = undefined;
     var out: std.Io.Writer = .fixed(&buf);
-    var canvas = tui.Canvas.init(&out, theme.margin, theme.canvas_style);
-    const v = view();
+    try drawCompareSearching(view(), &out);
+    try tty.write(out.buffered());
+}
+
+fn drawCompareSearching(v: tui.Viewport, out: *std.Io.Writer) !void {
+    var canvas = tui.Canvas.init(out, theme.margin, theme.canvas_style);
     try canvas.home();
     if (!v.too_small) try header(&canvas, v, "compare devices");
     try canvas.writeRaw(theme.sub);
@@ -222,7 +231,6 @@ pub fn renderCompareSearching() !void {
     try canvas.writeRaw(tui.cell.truncate(text, @as(usize, v.cols) -| 1));
     try canvas.writeRaw(theme.reset);
     try canvas.finish();
-    try tty.write(out.buffered());
 }
 
 pub fn renderComparePreparing(name: []const u8) !void {
@@ -1182,6 +1190,76 @@ test "a terminal too small for its choices names the size they need and the key 
             try std.testing.expect(tui.cell.width(out.buffered()) < size[0]);
         }
     }
+}
+
+test "every screen fits every terminal" {
+    // Wider than the widest screen, in glyphs of one cell and of two.
+    const long = "モデル-example-with-a-name-" ** 8;
+    // More than the shortest terminal lists, and fewer than the tallest.
+    var models: [20]catalog.Model = undefined;
+    for (&models, 0..) |*model, index| model.* = .{
+        .path = "/models/sample.gguf",
+        .name = if (index % 2 == 0) long else "Sample-8B",
+        .quant = "Q4_K_M",
+        // Every third cannot run, and says why.
+        .architecture = if (index % 3 == 0) "bert" else long[0..60],
+        .parameter_count = 8_188_548_096,
+        .size_bytes = std.math.maxInt(u64),
+        .source = .huggingface,
+    };
+    const labels = [_][]const u8{ "one", long, "三号机", "four", "five" };
+    const policies = [_]run_policy.RunPolicy{ .{ .kernel = .scalar, .n_prompt = 4096 }, .{}, .{ .threads = 64 }, .{}, .{} };
+    const managed = [_]bool{ true, false, true, true, true };
+    var candidates: [20]device.Candidate = undefined;
+    var lines: [candidates.len + 1]Line = undefined;
+    lines[0] = .group;
+    for (&candidates, lines[1..], 0..) |*candidate, *line, index| {
+        candidate.* = .{ .platform = .linux, .id = "ssh:h", .name = long, .soc = long, .transport = "ssh", .transport_state = "password", .source = .ssh_config, .address = long, .selectable = index % 2 == 0 };
+        line.* = .{ .device = index };
+    }
+
+    for (test_viewport.widths) |cols| for (test_viewport.heights) |rows| {
+        const v = test_viewport.viewport(cols, rows);
+        var buf: [frame_buf_size]u8 = undefined;
+        for ([_]usize{ 0, models.len - 1 }) |cursor| {
+            var out: std.Io.Writer = .fixed(&buf);
+            try drawPicker(&models, cursor, visibleRowsOf(v, models.len), v, &out);
+            try test_viewport.expectFits(out.buffered(), v, "the model list");
+        }
+        for (0..paramColumns(policies.len, v.content_w)) |column| {
+            var out: std.Io.Writer = .fixed(&buf);
+            try drawParams(&labels, &policies, &managed, 3, column, v, &out);
+            try test_viewport.expectFits(out.buffered(), v, "the run parameters");
+        }
+        // On the group's header, on a host that says why it reads as it does,
+        // and under the picker's own note.
+        for ([_]usize{ 0, lines.len - 1, 1 }, [_]?[]const u8{ null, null, long }) |cursor, note| inline for (.{ false, true }) |comparing| {
+            var out: std.Io.Writer = .fixed(&buf);
+            try drawDeviceList(.{
+                .candidates = &candidates,
+                .lines = &lines,
+                .cursor = cursor,
+                .picked = &.{ 0, 2 },
+                .expanded = true,
+                .group_len = candidates.len,
+                .note = note,
+            }, v, &out, comparing);
+            try test_viewport.expectFits(out.buffered(), v, "the device list");
+        };
+        // No size, a size with no progress, and the most there is of both.
+        for ([_][2]u64{ .{ 0, 0 }, .{ 0, 1 }, .{ std.math.maxInt(u64) - 1, std.math.maxInt(u64) } }) |bytes| {
+            var out: std.Io.Writer = .fixed(&buf);
+            try drawSync(.{ .phase = .pointing, .model = long, .device = long, .done_bytes = bytes[0], .total_bytes = bytes[1] }, v, &out);
+            try test_viewport.expectFits(out.buffered(), v, "the sync screen");
+        }
+        var out: std.Io.Writer = .fixed(&buf);
+        try drawCompareSearching(v, &out);
+        try test_viewport.expectFits(out.buffered(), v, "the search for devices");
+        out = .fixed(&buf);
+        try drawComparePreparing(long, v, &out);
+        // It leaves the cursor on the row below, for what ssh says next.
+        try test_viewport.expectFits(std.mem.trimEnd(u8, out.buffered(), "\n"), v, "the wait for a comparison");
+    };
 }
 
 test "the params grid never draws more columns than fit" {

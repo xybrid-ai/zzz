@@ -11,6 +11,7 @@ const engine_mod = @import("../engine.zig");
 const Peer = @import("../peer.zig").Peer;
 const run_policy = @import("../run_policy.zig");
 const stats = @import("stats.zig");
+const test_viewport = @import("test_viewport.zig");
 const theme = @import("theme.zig");
 const tty = @import("../tty.zig");
 const wire = @import("../wire.zig");
@@ -443,7 +444,7 @@ test "an endpoint of any length is cut to its row, not lost with the frame" {
     var out: std.Io.Writer = .fixed(&buf);
     var canvas = testCanvas(&out);
     try render(&canvas, &p, 2, .{ .policy = .{} }, 96);
-    try testing.expect(widestRow(out.buffered()) <= theme.margin + 96);
+    try test_viewport.expectRowsFit(out.buffered(), theme.margin + 96, "a long endpoint");
     try testing.expect(std.mem.indexOf(u8, out.buffered(), "ssh:example-pi:/?[31mxxx") != null);
 }
 
@@ -451,17 +452,6 @@ test "the section costs nothing when there are no peers" {
     try testing.expectEqual(@as(usize, 0), rowCount(0));
     try testing.expectEqual(heading_rows + rows_per_peer, rowCount(1));
     try testing.expectEqual(heading_rows + 3 * rows_per_peer, rowCount(3));
-}
-
-/// Widest visible row in `frame`, erase codes excluded.
-fn widestRow(frame: []const u8) usize {
-    var w: usize = 0;
-    var it = std.mem.splitScalar(u8, frame, '\n');
-    while (it.next()) |line| {
-        const body = if (std.mem.endsWith(u8, line, "\x1b[K")) line[0 .. line.len - 3] else line;
-        w = @max(w, tui.cell.width(body));
-    }
-    return w;
 }
 
 test "no band overruns its width, at any accepted terminal size" {
@@ -510,22 +500,17 @@ test "no band overruns its width, at any accepted terminal size" {
 
     const peers = [_]Peer{ engine_peer, telemetry_peer, long_peer, big_peer, connecting, down };
 
-    // From the narrowest content the dashboard accepts to the widest.
-    for ([_]usize{ 52, 53, 56, 60, 63, 64, 72, 96, 196 }) |content_w| {
+    for (test_viewport.widths) |cols| {
+        const v = test_viewport.viewport(cols, 60);
+        if (v.too_small) continue;
         for (peers) |peer| {
             var buf: [16384]u8 = undefined;
             var out: std.Io.Writer = .fixed(&buf);
             var canvas = testCanvas(&out);
             var p = peer;
-            try render(&canvas, &p, 2, .{ .policy = .{} }, content_w);
-            const w = widestRow(out.buffered());
-            if (w > theme.margin + content_w) {
-                std.debug.print(
-                    "band overran: content_w={d} budget={d} widest={d}\n",
-                    .{ content_w, theme.margin + content_w, w },
-                );
-                return error.BandOverflowsWidth;
-            }
+            try render(&canvas, &p, 2, .{ .policy = .{} }, v.content_w);
+            errdefer std.debug.print("{d} columns, {s}\n", .{ cols, p.label });
+            try test_viewport.expectRowsFit(out.buffered(), theme.margin + v.content_w, "a peer's band");
             try testing.expectEqual(rows_per_peer, std.mem.count(u8, out.buffered(), "\n"));
         }
     }

@@ -12,6 +12,7 @@ const engine_mod = @import("../engine.zig");
 const Series = @import("../series.zig").Series;
 const run_policy = @import("../run_policy.zig");
 const hero = @import("hero.zig");
+const test_viewport = @import("test_viewport.zig");
 const theme = @import("theme.zig");
 const tty = @import("../tty.zig");
 
@@ -289,16 +290,6 @@ fn entry(name: []const u8, rate: f32, state: engine_mod.State) Entry {
     };
 }
 
-fn widestRow(frame: []const u8) usize {
-    var w: usize = 0;
-    var it = std.mem.splitScalar(u8, frame, '\n');
-    while (it.next()) |line| {
-        const body = if (std.mem.endsWith(u8, line, "\x1b[K")) line[0 .. line.len - 3] else line;
-        w = @max(w, tui.cell.width(body));
-    }
-    return w;
-}
-
 test "the fastest device is the one picked out" {
     const entries = [_]Entry{
         entry("PHONE01", 41.91, .running),
@@ -367,20 +358,16 @@ test "no race row overruns its width, at any accepted terminal size" {
     };
     const entries = [_]Entry{ long, long, long, long };
 
-    for ([_]usize{ 52, 56, 64, 80, 132, 196 }) |content_w| {
+    for (test_viewport.widths) |cols| {
+        const v = test_viewport.viewport(cols, 60);
+        if (v.too_small) continue;
         for (1..entries.len + 1) |n| {
             var buf: [32768]u8 = undefined;
             var out: std.Io.Writer = .fixed(&buf);
             var canvas = tui.Canvas.init(&out, theme.margin, theme.canvas_style);
-            try render(&canvas, entries[0..n], content_w, 1);
-            const w = widestRow(out.buffered());
-            if (w > theme.margin + content_w) {
-                std.debug.print(
-                    "race overran: content_w={d} devices={d} widest={d}\n",
-                    .{ content_w, n, w },
-                );
-                return error.RaceOverflowsWidth;
-            }
+            try render(&canvas, entries[0..n], v.content_w, 1);
+            errdefer std.debug.print("{d} columns, {d} devices\n", .{ cols, n });
+            try test_viewport.expectRowsFit(out.buffered(), theme.margin + v.content_w, "a race");
             try testing.expectEqual(rowsFor(1), std.mem.count(u8, out.buffered(), "\n"));
         }
     }

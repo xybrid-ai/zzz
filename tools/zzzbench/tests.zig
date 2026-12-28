@@ -88,6 +88,7 @@ test {
     _ = @import("ui/state.zig");
     _ = @import("ui/export.zig");
     _ = @import("ui/stats.zig");
+    _ = @import("ui/test_viewport.zig");
     _ = @import("ui/theme.zig");
     _ = @import("ui/title_bar.zig");
 }

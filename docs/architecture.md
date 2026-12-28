@@ -89,6 +89,7 @@ execution paths.
 | `tools/zzzbench/tests.zig` | Explicit import root for application tests |
 | `tools/zzzbench/failing_allocator.zig`, `failing_io.zig`, `stand_in.zig` | Failures and stand-in programs for tests |
 | `tools/zzzbench/testdata/`, `tools/zzzbench/comparison/fixture.zig`, `tools/zzzbench/session/test_support.zig` | What tests feed in and expect |
+| `tools/zzzbench/ui/test_viewport.zig`, `test_marks.zig` | The terminal sizes tests draw screens for, and whether a frame fits; synthetic logos |
 | `tools/zzzbench/update_golden.zig` | Writes the dashboard snapshot for `zig build update-golden` |
 | `tools/tidy.zig` | The repository checks listed in [CONTRIBUTING.md](../CONTRIBUTING.md#testing) |
 | `build_support.zig` | Named modules, application and test build steps |
