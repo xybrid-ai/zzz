@@ -838,6 +838,9 @@ fn deviceOutput(gpa: std.mem.Allocator, io: std.Io, adb: android.Adb, argv: []co
     return result.stdout;
 }
 
+/// Put `local_path` at `remote_path` on the phone, verified and executable. A
+/// file with its digest already there is kept, but still made executable: a
+/// setup that ended just after its upload left one that is not.
 fn pushVerified(
     gpa: std.mem.Allocator,
     io: std.Io,
@@ -848,8 +851,8 @@ fn pushVerified(
 ) !void {
     const expected = try bundle.sha256File(io, local_path);
     const current = try answered([32]u8, android.sha256(gpa, io, adb, serial, remote_path));
-    const plan = syncPlan(expected, current);
-    if (plan.upload) {
+    const upload = current == null or !std.mem.eql(u8, &expected, &current.?);
+    if (upload) {
         const temp_path = try std.fmt.allocPrint(gpa, "{s}.upload", .{remote_path});
         defer gpa.free(temp_path);
         try android.push(gpa, io, adb, serial, local_path, temp_path, null);
@@ -858,19 +861,9 @@ fn pushVerified(
         try adbChecked(gpa, io, adb, &.{ "adb", "-s", serial, "shell", "mv", temp_path, remote_path });
     }
     try adbChecked(gpa, io, adb, &.{ "adb", "-s", serial, "shell", "chmod", "755", remote_path });
-    if (!plan.upload) return;
+    if (!upload) return;
     const installed = try android.sha256(gpa, io, adb, serial, remote_path);
     if (!std.mem.eql(u8, &expected, &installed)) return error.InstalledChecksumMismatch;
-}
-
-const SyncPlan = struct {
-    upload: bool,
-    chmod: bool = true,
-};
-
-fn syncPlan(expected: [32]u8, current: ?[32]u8) SyncPlan {
-    const digest = current orelse return .{ .upload = true };
-    return .{ .upload = !std.mem.eql(u8, &expected, &digest) };
 }
 
 fn startProbe(
@@ -915,11 +908,25 @@ test "remote path is stable per workspace and differs across workspaces" {
     try std.testing.expect(std.mem.startsWith(u8, first, "/data/local/tmp/zzz-"));
 }
 
-test "matching remote binary still receives executable permissions" {
-    const digest = [_]u8{0x5a} ** 32;
-    const plan = syncPlan(digest, digest);
-    try std.testing.expect(!plan.upload);
-    try std.testing.expect(plan.chmod);
+test "a binary the phone already has is not sent again, but is made executable" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tool: StandIn = try .init("adb",
+        \\case "$*" in
+        \\  *sha256sum*) echo "50d858e0985ecc7f60418aaf0cc5ab587f42c2570a884095a9e8ccacd0f6545c  $5" ;;
+        \\esac
+    );
+    defer tool.deinit();
+    try tool.tmp.dir.writeFile(io, .{ .sub_path = "zzzprobe", .data = "example" });
+    const local = try tool.tmp.dir.realPathFileAlloc(io, "zzzprobe", gpa);
+    defer gpa.free(local);
+    const adb: android.Adb = .{ .query_ms = 5000, .hash_ms = 5000, .environ_map = &tool.environ, .on_timeout = null };
+    try pushVerified(gpa, io, adb, "test0001", local, "/data/local/tmp/zzzprobe");
+    try std.testing.expectEqual(@as(usize, 0), try tool.calls(" push "));
+    try std.testing.expectEqual(@as(usize, 1), try tool.calls("shell chmod 755 /data/local/tmp/zzzprobe"));
+    // Asked for the digest once: nothing was replaced, so there is no other.
+    try std.testing.expectEqual(@as(usize, 1), try tool.calls("sha256sum"));
+    try tool.expectNothingLeft();
 }
 
 test "running out of memory is not a free port, nor a probe of unknown origin" {
