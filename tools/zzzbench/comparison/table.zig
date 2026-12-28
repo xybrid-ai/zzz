@@ -69,15 +69,33 @@ pub fn write(writer: *std.Io.Writer, result: result_mod.Result) std.Io.Writer.Er
             }
             try writer.writeAll("  ");
             try writeColumn(writer, arm.id, 10);
+            if (repetition.failure == .not_run) {
+                try writeNotRun(writer, arm.notRun());
+                try writer.writeByte('\n');
+                break;
+            }
             try writer.print("{s} {d}: {s} (", .{
                 if (repetition.round == 0) "warm-up" else "round",
                 repetition.round,
                 repetition.failure.label(),
             });
             try tui.sanitize.write(writer, repetition.reason);
-            try writer.print(", exit {d})\n", .{repetition.exit_code});
+            // A lost probe does not say how the engine ended, or if it has.
+            if (repetition.failure != .transport) try writer.print(", exit {d}", .{repetition.exit_code});
+            try writer.writeAll(")\n");
         }
     }
+}
+
+/// `rounds 2 to 3: not run`, for the repetitions `ArmResult.notRun` gives, at
+/// least one. In one line, so that they do not bury what ended the comparison.
+pub fn writeNotRun(writer: *std.Io.Writer, left: []const result_mod.Repetition) std.Io.Writer.Error!void {
+    const last = left[left.len - 1].round;
+    if (left[0].round == 0) try writer.writeAll(if (last == 0) "warm-up" else "warm-up and ");
+    const first = @max(left[0].round, 1);
+    if (first == last) try writer.print("round {d}", .{last});
+    if (first < last) try writer.print("rounds {d} to {d}", .{ first, last });
+    try writer.writeAll(": not run");
 }
 
 /// The tokens each engine was asked to process and then to generate, by the
@@ -120,6 +138,41 @@ test "a table is byte for byte what it has been" {
     defer out.deinit();
     try write(&out.writer, fixture.result);
     try std.testing.expectEqualStrings(@embedFile("../testdata/comparison-table.txt"), out.written());
+}
+
+test "a comparison cut short says what ended it, and what each engine did not run in one line" {
+    const fixture = @import("fixture.zig");
+    var out: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer out.deinit();
+    try write(&out.writer, fixture.cut_short);
+    try std.testing.expectStringEndsWith(out.written(),
+        \\
+        \\failures
+        \\  zzz        rounds 1 to 2: not run
+        \\  llamacpp   warm-up 0: transport (ClientDeadline)
+        \\  llamacpp   rounds 1 to 2: not run
+        \\  other      warm-up and rounds 1 to 2: not run
+        \\
+    );
+}
+
+test "the rounds that were not run are named from the first to the last" {
+    var repetitions: [4]result_mod.Repetition = undefined;
+    for (&repetitions, 0..) |*repetition, round| repetition.* = .{ .round = @intCast(round), .measured = round > 0, .failure = .not_run };
+    const Case = struct { from: usize, to: usize, line: []const u8 };
+    for ([_]Case{
+        .{ .from = 0, .to = 0, .line = "warm-up: not run" },
+        .{ .from = 0, .to = 1, .line = "warm-up and round 1: not run" },
+        .{ .from = 0, .to = 3, .line = "warm-up and rounds 1 to 3: not run" },
+        .{ .from = 1, .to = 1, .line = "round 1: not run" },
+        .{ .from = 2, .to = 3, .line = "rounds 2 to 3: not run" },
+        .{ .from = 3, .to = 3, .line = "round 3: not run" },
+    }) |case| {
+        var buf: [64]u8 = undefined;
+        var writer: std.Io.Writer = .fixed(&buf);
+        try writeNotRun(&writer, repetitions[case.from .. case.to + 1]);
+        try std.testing.expectEqualStrings(case.line, writer.buffered());
+    }
 }
 
 test "a table of a text prompt does not give a prompt length that was not used" {

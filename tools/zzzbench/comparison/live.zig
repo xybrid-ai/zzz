@@ -123,6 +123,7 @@ pub const LiveComparison = struct {
         self.view.live = null;
         self.showReceipt();
         for (result.arms, 0..) |arm, index| {
+            if (arm.notRun().len > 0 and !self.stop) self.view.probe_lost = true;
             if (index >= self.view.arm_count) break;
             self.view.arms[index].metrics = arm.metrics;
         }
@@ -240,6 +241,26 @@ test "the screen of a text prompt does not give a prompt length that is not used
         errdefer std.debug.print("{d} columns\n{s}\n", .{ cols, out.written() });
         try testing.expect(std.mem.indexOf(u8, out.written(), expected) != null);
         try testing.expectEqual(null, std.mem.indexOf(u8, out.written(), "pp128"));
+    }
+}
+
+test "the finished screen says that the probe was lost, unless the operator had stopped the run" {
+    var receipt: receipt_mod.Receipt = .{ .gpa = testing.allocator, .io = testing.io, .root = "", .engine_ids = &.{} };
+    const Case = struct { result: result_mod.Result, stopped: bool, lost: bool };
+    for ([_]Case{
+        .{ .result = fixture.cut_short, .stopped = false, .lost = true },
+        .{ .result = fixture.cut_short, .stopped = true, .lost = false },
+        .{ .result = fixture.result, .stopped = false, .lost = false },
+    }) |case| {
+        var live: LiveComparison = .{ .io = testing.io, .receipt = &receipt };
+        live.seed(fixture.plan);
+        if (case.stopped) live.requestStop();
+        live.markDone(case.result);
+        var out: std.Io.Writer.Allocating = .init(testing.allocator);
+        defer out.deinit();
+        try comparison_screen.draw(live.snapshot(), .{ .cols = 100, .rows = 30, .content_w = 92 }, &out.writer);
+        errdefer std.debug.print("{s}\n", .{out.written()});
+        try testing.expectEqual(case.lost, std.mem.indexOf(u8, out.written(), "ended early: the probe was lost") != null);
     }
 }
 

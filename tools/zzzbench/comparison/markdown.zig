@@ -7,6 +7,7 @@ const bars = @import("recap_bars");
 const proto = @import("proto");
 
 const result_mod = @import("result.zig");
+const table = @import("table.zig");
 const tty = @import("../tty.zig");
 
 /// What the receipt this report goes into does not hold in full, so that the
@@ -177,11 +178,18 @@ fn failures(out: *std.Io.Writer, result: result_mod.Result) !void {
             if (rep.failure == .none) continue;
             try out.writeAll("- ");
             try markdown(out, arm.label);
+            if (rep.failure == .not_run) {
+                try out.writeByte(' ');
+                try table.writeNotRun(out, arm.notRun());
+                try out.writeAll(".\n");
+                break;
+            }
             try out.print(" {s} {d}: {s}; reason ", .{
                 if (rep.measured) "round" else "warm-up", rep.round, rep.failure.label(),
             });
             try markdown(out, rep.reason);
-            try out.print("; exit {d}.\n", .{rep.exit_code});
+            if (rep.failure != .transport) try out.print("; exit {d}", .{rep.exit_code});
+            try out.writeAll(".\n");
         }
     }
     try out.writeByte('\n');
@@ -279,6 +287,22 @@ test "a report is byte for byte what it has been" {
     defer out.deinit();
     try write(&out.writer, fixture.result, .{});
     try std.testing.expectEqualStrings(@embedFile("../testdata/comparison-summary.md"), out.written());
+}
+
+test "a report of a comparison cut short says what ended it, and what each engine did not run in one line" {
+    const fixture = @import("fixture.zig");
+    var out: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer out.deinit();
+    try write(&out.writer, fixture.cut_short, .{});
+    try std.testing.expect(std.mem.indexOf(u8, out.written(),
+        \\
+        \\- zzz rounds 1 to 2: not run.
+        \\- llama.cpp warm-up 0: transport; reason ClientDeadline.
+        \\- llama.cpp rounds 1 to 2: not run.
+        \\- Other \| engine warm-up and rounds 1 to 2: not run.
+        \\
+        \\
+    ) != null);
 }
 
 test "a report of a text prompt does not give a prompt length that was not used" {

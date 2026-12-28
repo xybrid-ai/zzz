@@ -126,6 +126,8 @@ pub const View = struct {
     /// repetition in flight rather than mid-measurement.
     stopping: bool = false,
     done: bool = false,
+    /// The run is over before its last repetition, and nobody asked for that.
+    probe_lost: bool = false,
     /// The receipt's path, empty if there is none.
     receipt: []const u8 = "",
     /// Some or all of the receipt could not be saved, which is worth stopping
@@ -379,6 +381,7 @@ fn footerDone(canvas: *tui.Canvas, v: View, compact_spread: bool, content_w: usi
     var lw: std.Io.Writer = .fixed(&canvas.scratch);
     try lw.print("{s}{s}", .{ theme.margin_pad, theme.faint });
     try writeKey(&lw, "any key", "exit");
+    if (v.probe_lost) try lw.writeAll(" · ended early: the probe was lost");
     if (compact_spread) try lw.writeAll(" · ? = one repetition");
     try lw.writeAll(theme.reset);
     try canvas.writeRaw(lw.buffered());

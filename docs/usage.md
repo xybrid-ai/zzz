@@ -300,6 +300,12 @@ A device runs one measurement at a time. On a device busy with another bench's
 run, `compare` asks again every 5 s for up to 10 minutes, and a dashboard **`r`**
 starts nothing.
 
+A comparison that loses its probe ends there and prints what it has. The
+repetition that was running fails as `transport`, and its reason names the error,
+such as `ProbeGone`, or `ClientDeadline` for a probe that said nothing until 30 s
+past the five minutes a repetition may take. The rest are `not_run`, and an engine
+that is short of a repetition gets no rate.
+
 On a Linux host, a repetition is void — recorded with its reason and left out of
 the results — if the firmware reports throttling, under-voltage, or a frequency
 cap during it, if pages are swapped out while it runs, or if the device has a
@@ -415,6 +421,8 @@ text was lost, cut without saying so, or shown as it came:
 | `--reps`, `--threads`, or a token count that is too large | `requires a positive integer` | Names the largest number the option takes |
 | A comparison with `--prompt`, which [some adapters](adapters.md#fields-and-templates) take | Gave the length of the synthetic prompt, which was not used, as in `pp16/tg32` and `"n_prompt": 16` | The table, `SUMMARY.md`, and the screen say `text prompt`, and `policy.n_prompt` is null in `result.json`, `plan.json`, and `compare --json` |
 | `policy` in the same JSON | Did not say what the prompt was, nor the `--kernel` asked for | Ends with two more fields: `prompt_kind`, which is `synthetic` or `text`, and `kernel` |
+| A comparison that loses its probe | Tried every repetition left, which with a probe that hangs took over five minutes each, and gave `transport` as the reason for all of them | Ends there: the reason names the error, as in `ClientDeadline`, and the repetitions left are `not_run` |
+| Repetitions that were not run, in the table and `SUMMARY.md` | A line for each, with an exit code | One line for each engine, as in `rounds 2 to 3: not run` |
 | `--logos` when its output cannot be written, as on a full disk | `SocketError` | The reason, as in `NoSpaceLeft` |
 | DEL and the characters U+0080 to U+009F in `result.json`, `plan.json`, and the `--json` of `compare`, `devices`, `models`, `engines`, and `ssh check` | Written as they came | Written as `\u` escapes, which a JSON reader turns back into the same characters |
 | A name or path that is not valid UTF-8, in the same JSON | An array of numbers where a string belongs | Always a string, with U+FFFD for each byte that is not UTF-8. Such a path [does not name its file exactly](#results) |
@@ -470,7 +478,8 @@ so and the model is used all the same.
 
 When `devices`, `models`, or `engines` exits with `2`, the reason is on stderr and
 stdout stays empty, so a script never reads part of a list. `compare` exits with
-`0` once it prints a result; check the result for repetitions that failed or were
-void. That holds even if its [receipt](#results) could not be saved: a script
-that needs the evidence should check that `result.json` is there, and stderr for
-anything else that is missing. [`ssh check`](#check-an-ssh-host) lists what each code means for its cases.
+`0` once it prints a result; check the result for repetitions that failed, were
+void, or were not run. That holds even if its [receipt](#results) could not be
+saved: a script that needs the evidence should check that `result.json` is there,
+and stderr for anything else that is missing. [`ssh check`](#check-an-ssh-host)
+lists what each code means for its cases.
