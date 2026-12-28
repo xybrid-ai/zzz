@@ -827,8 +827,10 @@ test "what is said under a screen follows it, whoever says it and however the sc
     try std.testing.expectStringEndsWith(try terminal.expectLeft(3), "before\r\nasked\r\n");
     takeBackTerminal(on);
 
-    // The screen does not hide a stderr that leads elsewhere.
+    // The screen does not hide a stderr that leads elsewhere. On macOS the next
+    // one is entered only once all that was written before it has been read.
     leaveScreen();
+    try terminal.readRest();
     var stderr: stand_in.Stderr = try .begin();
     defer stderr.deinit();
     _ = try enterScreen(.stdout);

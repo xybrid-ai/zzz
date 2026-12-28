@@ -234,6 +234,8 @@ pub const Terminal = struct {
     /// The program's end. The test keeps it open too, so that what was written
     /// last can be read, and the mode asked for, once the program is gone.
     near: std.c.fd_t,
+    /// The path of the program's end, for `fill`.
+    path: [128]u8,
     /// The mode it began in.
     mode: std.posix.termios,
     /// All that has been read. `finish` and `readRest` read what is left.
@@ -257,11 +259,12 @@ pub const Terminal = struct {
         var far: std.c.fd_t = undefined;
         var near: std.c.fd_t = undefined;
         const size: std.posix.winsize = .{ .col = 100, .row = 40, .xpixel = 0, .ypixel = 0 };
-        if (openpty(&far, &near, null, null, &size) != 0) return error.NoTerminal;
+        var path: [128]u8 = @splat(0);
+        if (openpty(&far, &near, &path, null, &size) != 0) return error.NoTerminal;
         errdefer for ([_]std.c.fd_t{ far, near }) |fd| net.close(fd);
         // No other program may hold either end open.
         for ([_]std.c.fd_t{ far, near }) |fd| if (std.c.fcntl(fd, std.c.F.SETFD, @as(c_int, std.c.FD_CLOEXEC)) != 0) return error.NoTerminal;
-        return .{ .far = far, .near = near, .mode = try std.posix.tcgetattr(near), .drawn = .init(gpa) };
+        return .{ .far = far, .near = near, .path = path, .mode = try std.posix.tcgetattr(near), .drawn = .init(gpa) };
     }
 
     pub fn deinit(self: *Terminal) void {
@@ -331,18 +334,37 @@ pub const Terminal = struct {
 
     /// Takes no output until `release`, as while its user holds it. Whoever writes
     /// to it waits, the test too.
+    ///
+    /// Elsewhere than on Linux a held terminal still takes some output, and any key
+    /// may release it. There it is one that is full and that nobody reads.
     pub fn hold(self: *Terminal) !void {
-        if (tcflow(self.near, if (builtin.os.tag == .linux) 0 else 1) != 0) return error.NotHeld;
+        if (holds_by_flow) {
+            if (tcflow(self.near, tcooff) != 0) return error.NotHeld;
+        } else try self.fill();
         self.held = true;
     }
 
     pub fn release(self: *Terminal) !void {
-        if (tcflow(self.near, if (builtin.os.tag == .linux) 1 else 2) != 0) return error.NotReleased;
+        if (holds_by_flow and tcflow(self.near, tcoon) != 0) return error.NotReleased;
         self.held = false;
     }
 
-    /// Its second argument is `TCOOFF` or `TCOON`, which std does not have.
+    const holds_by_flow = builtin.os.tag == .linux;
+    /// Linux's `TCOOFF` and `TCOON`, which std does not have.
+    const tcooff = 0;
+    const tcoon = 1;
     extern "c" fn tcflow(fd: std.c.fd_t, action: c_int) c_int;
+
+    /// Writes blanks until it takes no more. Through a descriptor of its own: not to
+    /// wait is a flag that all who share one have.
+    fn fill(self: *Terminal) !void {
+        const fd = std.c.open(@ptrCast(&self.path), .{ .ACCMODE = .WRONLY, .NOCTTY = true, .NONBLOCK = true, .CLOEXEC = true });
+        if (fd < 0) return error.NotHeld;
+        defer net.close(fd);
+        const blanks: [64]u8 = @splat(' ');
+        while (std.c.write(fd, &blanks, blanks.len) > 0) {}
+        if (std.c.errno(@as(c_int, -1)) != .AGAIN) return error.NotHeld;
+    }
 
     /// Types `bytes`, which arrive in one read.
     pub fn press(self: *Terminal, bytes: []const u8) !void {
@@ -419,6 +441,10 @@ pub const Terminal = struct {
 
     /// Waits for something to read, and reads it. False when nothing came.
     fn read(self: *Terminal, wait_ms: i32) !bool {
+        if (self.held and !holds_by_flow) {
+            _ = std.c.poll(&.{}, 0, wait_ms);
+            return false;
+        }
         var pending = [_]std.posix.pollfd{.{ .fd = self.far, .events = std.posix.POLL.IN, .revents = 0 }};
         if (try std.posix.poll(&pending, wait_ms) == 0) return false;
         var buf: [4096]u8 = undefined;
