@@ -59,7 +59,8 @@ pub const Mode = enum {
     }
 };
 
-/// Exit statuses of the stage script, beside ssh's own 255.
+/// Exit statuses of the stage script, beside ssh's own 255. A digest the host
+/// could not compute, as when it has no `sha256sum`, is not a mismatch.
 const stage_io_failed = 2;
 const stage_digest_mismatch = 3;
 
@@ -113,7 +114,8 @@ fn stageCommand(buf: []u8, dir: []const u8, name: []const u8, hex: []const u8, m
         \\[ ! -d "$1/$2" ] || {{ echo "$1/$2 is a directory" >&2; exit {[io]d}; }}
         \\t="$1/.upload.$$"
         \\cat >"$t" || {{ rm -f "$t"; exit {[io]d}; }}
-        \\[ "$(sha256sum <"$t" | cut -d" " -f1)" = "$3" ] || {{ rm -f "$t"; exit {[digest]d}; }}
+        \\h=$(sha256sum <"$t") || {{ rm -f "$t"; exit {[io]d}; }}
+        \\[ "${{h%% *}}" = "$3" ] || {{ rm -f "$t"; exit {[digest]d}; }}
         \\chmod "$4" "$t" && mv -f "$t" "$1/$2" || {{ rm -f "$t"; exit {[io]d}; }}
     , .{ .io = stage_io_failed, .digest = stage_digest_mismatch }));
     for ([_][]const u8{ "sh", dir, name, hex, mode.chmod() }) |arg| {
@@ -314,6 +316,60 @@ test "staging quotes every value once and passes them as arguments" {
     try std.testing.expect(std.mem.indexOf(u8, command, "/home/it") == std.mem.lastIndexOf(u8, command, "/home/it"));
     const model = try stageCommand(&buf, "/srv/m", "Qwen3-0.6B-Q4_0.gguf", "cd" ** 32, .data);
     try std.testing.expect(std.mem.endsWith(u8, model, "' '644'"));
+}
+
+test "an upload is called corrupted only when its digest is known and wrong" {
+    const io = std.testing.io;
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    try tmp.dir.writeFile(io, .{ .sub_path = "new", .data = "new probe" });
+    const local = try std.fs.path.join(arena, &.{ root, "new" });
+    var digest: [std.crypto.hash.sha2.Sha256.digest_length]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash("new probe", &digest, .{});
+    // The host: the script's tools and no others, beside a stand-in for ssh
+    // that runs its last argument with them.
+    try tmp.dir.createDir(io, "bin", .default_dir);
+    for ([_][]const u8{ "sh", "mkdir", "cat", "chmod", "mv", "rm" }) |tool| {
+        try tmp.dir.symLink(io, try std.fs.path.join(arena, &.{ "/bin", tool }), try std.fs.path.join(arena, &.{ "bin", tool }), .{});
+    }
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "ssh",
+        .data = try std.fmt.allocPrint(arena, "#!/bin/sh\nfor command; do :; done\nPATH='{s}/bin' exec /bin/sh -c \"$command\"\n", .{root}),
+        .flags = .{ .permissions = .fromMode(0o700) },
+    });
+    ssh_transport.setClient(.{ .path = try std.fs.path.join(arena, &.{ root, "ssh" }), .failure = null });
+    defer ssh_transport.setClient(.{});
+
+    const Case = struct { sha256sum: ?[]const u8, failure: ?anyerror, said: []const u8 };
+    for ([_]Case{
+        .{ .sha256sum = null, .failure = error.RemoteCommandFailed, .said = "sha256sum" },
+        .{ .sha256sum = "echo 'sha256sum: read error' >&2; exit 1", .failure = error.RemoteCommandFailed, .said = "sha256sum: read error" },
+        .{ .sha256sum = "cat >/dev/null; echo '" ++ "0" ** 64 ++ "  -'", .failure = error.UploadChecksumMismatch, .said = "arrived with a different SHA-256; nothing was replaced" },
+        .{ .sha256sum = try std.fmt.allocPrint(arena, "cat >/dev/null; echo '{x}  -'", .{&digest}), .failure = null, .said = "" },
+    }) |case| {
+        try tmp.dir.createDirPath(io, "store");
+        try tmp.dir.writeFile(io, .{ .sub_path = "store/zzzprobe", .data = "old probe" });
+        if (case.sha256sum) |script| try tmp.dir.writeFile(io, .{
+            .sub_path = "bin/sha256sum",
+            .data = try std.mem.concat(arena, u8, &.{ "#!/bin/sh\n", script, "\n" }),
+            .flags = .{ .permissions = .fromMode(0o700) },
+        });
+        var stderr: Stderr = try .begin();
+        defer stderr.deinit();
+        const staged = stage(std.testing.allocator, io, "example-pi", try std.fs.path.join(arena, &.{ root, "store" }), "zzzprobe", local, digest, .executable, null, .{});
+        const said = try stderr.take();
+        try std.testing.expect(std.mem.indexOf(u8, said, case.said) != null);
+        if (case.failure) |failure| try std.testing.expectError(failure, staged) else try staged;
+        // Whatever happened, one whole file is left, and nothing beside it.
+        var buf: [32]u8 = undefined;
+        try std.testing.expectEqualStrings(if (case.failure == null) "new probe" else "old probe", try tmp.dir.readFile(io, "store/zzzprobe", &buf));
+        try tmp.dir.deleteFile(io, "store/zzzprobe");
+        try tmp.dir.deleteDir(io, "store");
+    }
 }
 
 test "a model slot reads its path, any file there, and the free space" {
