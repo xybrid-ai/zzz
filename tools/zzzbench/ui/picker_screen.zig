@@ -39,11 +39,14 @@ pub fn renderSync(status: model_sync.Status) !void {
     try tty.write(out.buffered());
 }
 
+/// Of stdout, where every screen but the one at startup is drawn.
 fn view() tui.Viewport {
-    return tui.Viewport.fromWinsize(
-        tui.terminal.size() orelse .{ .col = 86, .row = 24, .xpixel = 0, .ypixel = 0 },
-        theme.limits,
-    );
+    return viewOf(tui.terminal.size());
+}
+
+/// `size` is of the terminal the frame goes to, and null when it goes to none.
+fn viewOf(size: ?std.posix.winsize) tui.Viewport {
+    return tui.Viewport.fromWinsize(size orelse .{ .col = 86, .row = 24, .xpixel = 0, .ypixel = 0 }, theme.limits);
 }
 
 /// How many of `count` models a terminal of this height can show at once.
@@ -180,7 +183,7 @@ pub const DeviceList = struct {
 pub fn renderDevices(list: DeviceList) !void {
     var buf: [frame_buf_size]u8 = undefined;
     var out: std.Io.Writer = .fixed(&buf);
-    try drawDeviceList(list, view(), &out, false);
+    try drawDeviceList(list, viewOf(tty.sizeErr()), &out, false);
     try tty.writeErr(out.buffered());
 }
 
@@ -947,6 +950,56 @@ test "a device frame keeps an unusable device visible with its reason" {
     try std.testing.expect(std.mem.indexOf(u8, frame, "Pixel_8") != null);
     try std.testing.expect(std.mem.indexOf(u8, frame, "unauthorized") != null);
     try std.testing.expect(std.mem.indexOf(u8, frame, "cannot be selected") != null);
+}
+
+extern "c" fn openpty(master: *std.c.fd_t, slave: *std.c.fd_t, name: ?[*]u8, termios: ?*const std.c.termios, size: *const std.posix.winsize) c_int;
+
+/// Reads a terminal's output from its other end, so that writing it never
+/// waits, until nothing has the terminal open.
+fn drain(master: std.c.fd_t, kept: []u8, len: *usize) void {
+    while (len.* < kept.len) {
+        const n = std.c.read(master, kept[len.*..].ptr, kept.len - len.*);
+        if (n <= 0) return;
+        len.* += @intCast(n);
+    }
+}
+
+test "the startup picker is laid out for the terminal it is drawn on, wherever stdout leads" {
+    var candidates: [40]device.Candidate = undefined;
+    var lines: [candidates.len]Line = undefined;
+    for (&candidates, &lines, 0..) |*candidate, *line, index| {
+        candidate.* = .{ .platform = .linux, .id = "example-pi", .name = "example-pi", .transport = "ssh" };
+        line.* = .{ .device = index };
+    }
+    const Stderr = @import("../stand_in.zig").Stderr;
+    var stderr: Stderr = try .begin();
+    defer stderr.deinit();
+    var master: std.c.fd_t = undefined;
+    var slave: std.c.fd_t = undefined;
+    if (openpty(&master, &slave, null, null, &.{ .col = 70, .row = 31, .xpixel = 0, .ypixel = 0 }) != 0) return error.NoTerminal;
+    defer _ = std.c.close(master);
+    const redirected = std.c.dup2(slave, std.posix.STDERR_FILENO);
+    _ = std.c.close(slave);
+    var buf: [frame_buf_size]u8 = undefined;
+    var len: usize = 0;
+    const reader = std.Thread.spawn(.{}, drain, .{ master, &buf, &len }) catch |err| {
+        _ = try stderr.take();
+        return err;
+    };
+    const drawn = renderDevices(.{ .candidates = &candidates, .lines = &lines, .cursor = 0, .picked = &.{} });
+    // The terminal's last descriptor, which ends the reader.
+    _ = try stderr.take();
+    reader.join();
+    try std.testing.expect(redirected >= 0);
+    try drawn;
+
+    var widest: usize = 0;
+    var count: usize = 0;
+    var rows = std.mem.splitScalar(u8, buf[0..len], '\n');
+    while (rows.next()) |row| : (count += 1) widest = @max(widest, tui.cell.width(std.mem.trimEnd(u8, row, "\r")));
+    // The rule spans the content, and the list what the other rows leave.
+    try std.testing.expectEqual(@as(usize, theme.margin + 65), widest);
+    try std.testing.expectEqual(@as(usize, 30), count);
 }
 
 test "hosts waiting their turn are counted apart from those being asked, and say why" {
