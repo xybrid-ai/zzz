@@ -430,6 +430,7 @@ text was lost, cut without saying so, or shown as it came:
 | `policy` in the same JSON | Did not say what the prompt was, nor the `--kernel` asked for | Ends with two more fields: `prompt_kind`, which is `synthetic` or `text`, and `kernel` |
 | A comparison that loses its probe | Tried every repetition left, which with a probe that hangs took over five minutes each, and gave `transport` as the reason for all of them | Ends there: the reason names the error, as in `ClientDeadline`, and the repetitions left are `not_run` |
 | A repetition on a Linux host during which the probe reported nothing | Counted, as if nothing had been wrong with the device | Is void, and its reason says `device state unknown` |
+| An engine whose good repetitions do not all report a phase, in the table and `SUMMARY.md` | Had no rate for it, and nothing said why | Still has none, and the reason, `no rate in some repetitions`, stands where the ratio would; in the JSON it is the phase's `ratio_reason` |
 | The Raspberry Pi firmware's state when only a report from before the run had it | `SUMMARY.md` said that throttling was not judged, though it had voided the repetition, and `telemetry.firmware` in the JSON was null | Both have it. The second value of `since_boot`, which is what the run left behind, is then null |
 | Repetitions that were not run, in the table and `SUMMARY.md` | A line for each, with an exit code | One line for each engine, as in `rounds 2 to 3: not run` |
 | `--logos` when its output cannot be written, as on a full disk | `SocketError` | The reason, as in `NoSpaceLeft` |
@@ -512,8 +513,10 @@ stdout stays empty, so a script never reads part of a list.
 result for engines without one, and for repetitions that failed, were void, or
 were not run. They exit with `1` when none has, including when you stopped the
 comparison or its probe was lost before any engine was done. What went wrong is
-then in the same table, JSON, and receipt as any result. Neither code says whether
-the [receipt](#results) could be saved: a script that needs the evidence should
-check that `result.json` is there, and stderr for anything else that is missing.
+then in the same table, JSON, and receipt as any result: the failed repetitions, or
+the reason why good ones make up no rate, such as `no rate in some repetitions`.
+Neither code says whether the [receipt](#results) could be saved: a script that
+needs the evidence should check that `result.json` is there, and stderr for
+anything else that is missing.
 
 [`ssh check`](#check-an-ssh-host) lists what each code means for its cases.

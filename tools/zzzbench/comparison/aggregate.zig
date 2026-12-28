@@ -17,6 +17,19 @@ const result_mod = @import("result.zig");
 pub fn apply(arms: []result_mod.ArmResult, plan: plan_mod.Plan) void {
     for (arms, plan.arms) |*arm, planned| aggregateArm(arm, plan.policy, planned.profile);
     applyRatios(arms);
+    // After the ratios, whose reasons another engine may get from the baseline.
+    for (arms) |*arm| explainMissing(arm);
+}
+
+/// Without a failed repetition there is nothing else to say why an engine that
+/// reported a phase has no rate for it.
+fn explainMissing(arm: *result_mod.ArmResult) void {
+    if (!arm.complete) return;
+    for (result_mod.phases) |phase| {
+        const metric = arm.metrics.getPtr(phase);
+        if (metric.tps != null or metric.ratio_reason != null) continue;
+        if (Samples.collect(arm.repetitions, phase).count > 0) metric.ratio_reason = "no rate in some repetitions";
+    }
 }
 
 fn aggregateArm(arm: *result_mod.ArmResult, policy: plan_mod.Policy, profile: plan_mod.Profile) void {
@@ -178,6 +191,50 @@ test "variability excludes warm-up and disappears with an incomplete metric" {
     arm = .{ .id = "zzz", .label = "zzz", .fidelity = .streaming, .repetitions = &reps };
     aggregateArm(&arm, .{ .reps = 2 }, .unverified);
     try testing.expect(arm.metrics.get(.decode).stats == null);
+}
+
+test "a rate that some good repetitions lack is explained wherever the result is written" {
+    const work: engine_parser.Work = .{ .tokens = 32 };
+    var uneven = [_]result_mod.Repetition{
+        .{ .round = 1, .measured = true, .sample = .{ .prefill_tps = 100 } },
+        .{ .round = 2, .measured = true, .sample = .{ .decode_tps = 20, .decode_work = work } },
+    };
+    var even = [_]result_mod.Repetition{
+        .{ .round = 1, .measured = true, .sample = .{ .decode_tps = 20, .decode_work = work } },
+        .{ .round = 2, .measured = true, .sample = .{ .decode_tps = 20, .decode_work = work } },
+    };
+    const fixture = @import("fixture.zig");
+    var planned = [_]plan_mod.ArmPlan{ fixture.plan.arms[0], fixture.plan.arms[0] };
+    for (&planned) |*arm| arm.profile = .zzz;
+    var plan = fixture.plan;
+    plan.arms = &planned;
+    const reason = "no rate in some repetitions";
+
+    for ([_][2][]result_mod.Repetition{ .{ &uneven, &uneven }, .{ &uneven, &even } }) |repetitions| {
+        var arms = [_]result_mod.ArmResult{
+            .{ .id = "zzz", .label = "zzz", .fidelity = .streaming, .repetitions = repetitions[0] },
+            .{ .id = "other", .label = "other", .fidelity = .streaming, .repetitions = repetitions[1] },
+        };
+        apply(&arms, plan);
+        const both = repetitions[1].ptr == &uneven;
+        for (result_mod.phases) |phase| {
+            try testing.expectEqualStrings(reason, arms[0].metrics.get(phase).ratio_reason orelse "none");
+            // An engine with a rate of its own has none to compare it to, and one
+            // that never reports a phase is not short of a repetition.
+            const other = if (both) reason else if (phase == .decode) "missing baseline" else "none";
+            try testing.expectEqualStrings(other, arms[1].metrics.get(phase).ratio_reason orelse "none");
+        }
+
+        var result = fixture.result;
+        result.arms = &arms;
+        try testing.expectEqual(!both, result.anyRate());
+        var out: std.Io.Writer.Allocating = .init(testing.allocator);
+        defer out.deinit();
+        try @import("table.zig").write(&out.writer, result);
+        try @import("json.zig").writeResult(&out.writer, result);
+        try @import("markdown.zig").write(&out.writer, result, .{});
+        try testing.expectEqual(@as(usize, if (both) 12 else 6), std.mem.count(u8, out.written(), reason));
+    }
 }
 
 test "comparison excludes a changing workload from the affected phase only" {
