@@ -8,7 +8,8 @@ const std = @import("std");
 pub const Key = enum { up, down, left, right, select, toggle, cancel, unknown };
 
 /// More than a terminal holds for its reader, which is 1024 bytes on macOS and
-/// 4095 on Linux: a read this large cuts no sequence short of its end.
+/// 4095 on Linux: a read this large takes everything typed so far, so nothing
+/// typed after the key that closes a screen reaches the next one.
 pub const read_max = 4096;
 
 const escape = 0x1b;
@@ -112,11 +113,15 @@ pub const Splitter = struct {
     }
 };
 
-/// The keys of one read of up to `read_max` bytes.
+/// The keys that one read completes. An ESC at its end is no key yet: once
+/// nothing has followed it, `Splitter.settle` tells the screen that it was
+/// Escape, which cancels.
 pub const Iterator = struct {
     bytes: []const u8,
+    /// The screen's, kept from one read to the next: a slow connection can
+    /// hand over `ESC [` and `A` separately.
+    splitter: *Splitter,
     pos: usize = 0,
-    splitter: Splitter = .{},
 
     pub fn next(self: *Iterator) ?Key {
         while (self.pos < self.bytes.len) {
@@ -124,17 +129,13 @@ pub const Iterator = struct {
             self.pos += 1;
             if (input) |whole| return whole.key();
         }
-        if (self.splitter.state == .between) return null;
-        self.splitter = .{};
-        // Either the Escape key or a sequence split across reads: a slow pty
-        // can hand over `\x1b[` and `A` separately. Only a read of nothing but
-        // ESC cancels.
-        return if (std.mem.allEqual(u8, self.bytes, escape)) .cancel else .unknown;
+        return null;
     }
 };
 
 test "a coalesced auto-repeat burst yields every key" {
-    var it: Iterator = .{ .bytes = "jjk" };
+    var typed: Splitter = .{};
+    var it: Iterator = .{ .bytes = "jjk", .splitter = &typed };
     try std.testing.expectEqual(Key.down, it.next().?);
     try std.testing.expectEqual(Key.down, it.next().?);
     try std.testing.expectEqual(Key.up, it.next().?);
@@ -142,7 +143,8 @@ test "a coalesced auto-repeat burst yields every key" {
 }
 
 test "arrow sequences are consumed whole" {
-    var it: Iterator = .{ .bytes = "\x1b[B\x1b[A\x1b[C\x1b[D\r" };
+    var typed: Splitter = .{};
+    var it: Iterator = .{ .bytes = "\x1b[B\x1b[A\x1b[C\x1b[D\r", .splitter = &typed };
     try std.testing.expectEqual(Key.down, it.next().?);
     try std.testing.expectEqual(Key.up, it.next().?);
     try std.testing.expectEqual(Key.right, it.next().?);
@@ -152,40 +154,57 @@ test "arrow sequences are consumed whole" {
 }
 
 test "hjkl moves the same way the arrows do" {
-    var it: Iterator = .{ .bytes = "hjkl" };
+    var typed: Splitter = .{};
+    var it: Iterator = .{ .bytes = "hjkl", .splitter = &typed };
     try std.testing.expectEqual(Key.left, it.next().?);
     try std.testing.expectEqual(Key.down, it.next().?);
     try std.testing.expectEqual(Key.up, it.next().?);
     try std.testing.expectEqual(Key.right, it.next().?);
 }
 
-test "a bare escape cancels but an escape sequence does not" {
-    var lone: Iterator = .{ .bytes = "\x1b" };
-    try std.testing.expectEqual(Key.cancel, lone.next().?);
-
-    var arrow: Iterator = .{ .bytes = "\x1b[A" };
-    try std.testing.expectEqual(Key.up, arrow.next().?);
-    try std.testing.expectEqual(@as(?Key, null), arrow.next());
+test "Escape is a key once nothing has followed it, and the start of a sequence is none" {
+    for ([_]struct { read: []const u8, keys: []const Key = &.{}, escape: bool }{
+        .{ .read = "\x1b", .escape = true },
+        // Held down, and after another key.
+        .{ .read = "\x1b\x1b\x1b", .escape = true },
+        .{ .read = "j\x1b", .keys = &.{.down}, .escape = true },
+        .{ .read = "\x1b[A", .keys = &.{.up}, .escape = false },
+        .{ .read = "", .escape = false },
+        .{ .read = "\x1b[", .escape = false },
+        .{ .read = "\x1bO", .escape = false },
+        .{ .read = "\x1b[1;2", .escape = false },
+        .{ .read = "\x1b\x1b[", .escape = false },
+        .{ .read = "\x1b[[", .escape = false },
+    }) |case| {
+        var typed: Splitter = .{};
+        var it: Iterator = .{ .bytes = case.read, .splitter = &typed };
+        for (case.keys) |key| try std.testing.expectEqual(key, it.next());
+        try std.testing.expectEqual(null, it.next());
+        try std.testing.expectEqual(case.escape, typed.settle());
+        try std.testing.expect(!typed.settle());
+    }
 }
 
-test "a CSI sequence split across reads never reads as cancel" {
-    // `\x1b[` now, `A` on the next read.
-    var head: Iterator = .{ .bytes = "\x1b[" };
-    try std.testing.expectEqual(Key.unknown, head.next().?);
-    try std.testing.expectEqual(@as(?Key, null), head.next());
-
-    var tail: Iterator = .{ .bytes = "A" };
-    try std.testing.expectEqual(Key.unknown, tail.next().?);
-
-    // The same for an ESC at the end of a longer read.
-    var trailing: Iterator = .{ .bytes = "j\x1b" };
-    try std.testing.expectEqual(Key.down, trailing.next().?);
-    try std.testing.expectEqual(Key.unknown, trailing.next().?);
-    try std.testing.expectEqual(@as(?Key, null), trailing.next());
+test "a key is the same one however the reads split it" {
+    for (other_keys ++ .{ "\x1b[A", "\x1b[B", "\x1b[C", "\x1b[D" }) |sequence| {
+        var whole: Splitter = .{};
+        var one_read: Iterator = .{ .bytes = sequence, .splitter = &whole };
+        const key = one_read.next().?;
+        // Of the longest, the first cuts say as much as the rest.
+        for (1..@min(sequence.len, 32)) |cut| {
+            var typed: Splitter = .{};
+            var head: Iterator = .{ .bytes = sequence[0..cut], .splitter = &typed };
+            try std.testing.expectEqual(null, head.next());
+            var tail: Iterator = .{ .bytes = sequence[cut..], .splitter = &typed };
+            try std.testing.expectEqual(key, tail.next());
+            try std.testing.expectEqual(null, tail.next());
+        }
+    }
 }
 
 test "unknown bytes are reported rather than silently skipped" {
-    var it: Iterator = .{ .bytes = "x \x1b[Z" };
+    var typed: Splitter = .{};
+    var it: Iterator = .{ .bytes = "x \x1b[Z", .splitter = &typed };
     try std.testing.expectEqual(Key.unknown, it.next().?);
     try std.testing.expectEqual(Key.toggle, it.next().?);
     try std.testing.expectEqual(Key.unknown, it.next().?);
@@ -193,7 +212,8 @@ test "unknown bytes are reported rather than silently skipped" {
 }
 
 fn expectKeys(bytes: []const u8, expected: []const Key) !void {
-    var it: Iterator = .{ .bytes = bytes };
+    var typed: Splitter = .{};
+    var it: Iterator = .{ .bytes = bytes, .splitter = &typed };
     for (expected) |key| try std.testing.expectEqual(key, it.next());
     try std.testing.expectEqual(null, it.next());
 }
@@ -248,14 +268,4 @@ test "a sequence cut short hides no key after it" {
     // The next sequence.
     try expectKeys("\x1b[1;\x1b[A", &.{ .unknown, .up });
     try expectKeys("\x1bO\x1b\x1b[A", &.{ .unknown, .unknown });
-}
-
-test "a read of nothing but Escape cancels once, and the start of a sequence does not" {
-    try expectKeys("", &.{});
-    try expectKeys("\x1b", &.{.cancel});
-    try expectKeys("\x1b\x1b\x1b", &.{.cancel});
-    for ([_][]const u8{ "\x1b[", "\x1bO", "\x1b[1;2", "\x1b\x1b[", "\x1b[[", "\x1b[A\x1b" }) |bytes| {
-        var it: Iterator = .{ .bytes = bytes };
-        while (it.next()) |key| try std.testing.expect(key != .cancel);
-    }
 }

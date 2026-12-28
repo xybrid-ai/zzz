@@ -141,6 +141,7 @@ pub fn interactive(allocator: std.mem.Allocator, candidates: []device.Candidate,
     // With stderr gone there is no screen to leave.
     defer tty.writeErr("\x1b[?25h\x1b[?1049l") catch {};
 
+    var typed: keys.Splitter = .{};
     var dirty = true;
     var drawn_for: ?std.posix.winsize = null;
     while (true) {
@@ -154,6 +155,7 @@ pub fn interactive(allocator: std.mem.Allocator, candidates: []device.Candidate,
             .revents = 0,
         }};
         if (try std.posix.poll(&pfd, picker_screen.tick_ms) == 0) {
+            if (typed.settle()) return error.SelectionCancelled;
             switch (picker.tick()) {
                 .launch => return picker.selection,
                 .redraw => dirty = true,
@@ -164,7 +166,7 @@ pub fn interactive(allocator: std.mem.Allocator, candidates: []device.Candidate,
         var input: [keys.read_max]u8 = undefined;
         const n = try std.posix.read(std.posix.STDIN_FILENO, &input);
         if (n == 0) return error.SelectionCancelled;
-        var burst: keys.Iterator = .{ .bytes = input[0..n] };
+        var burst: keys.Iterator = .{ .bytes = input[0..n], .splitter = &typed };
         while (burst.next()) |key| switch (picker.press(key)) {
             .launch => return picker.selection,
             .cancel => return error.SelectionCancelled,
@@ -196,19 +198,21 @@ pub fn compare(allocator: std.mem.Allocator, candidates: []device.Candidate, ini
         .initial = availableSelection(candidates, initial),
     });
     defer picker.deinit(allocator);
+    var typed: keys.Splitter = .{};
     while (true) {
         // Every pass, not only on a change: Compare redraws for a resized
         // terminal this way.
         picker.hidden = !try picker_screen.renderCompareDevices(picker.list());
         var pfd = [_]std.posix.pollfd{.{ .fd = std.posix.STDIN_FILENO, .events = std.posix.POLL.IN, .revents = 0 }};
         if (try std.posix.poll(&pfd, picker_screen.tick_ms) == 0) {
+            if (typed.settle()) return error.SelectionCancelled;
             if (picker.tick() == .launch) return picker.selection;
             continue;
         }
         var input: [keys.read_max]u8 = undefined;
         const n = try std.posix.read(std.posix.STDIN_FILENO, &input);
         if (n == 0) return error.SelectionCancelled;
-        var burst: keys.Iterator = .{ .bytes = input[0..n] };
+        var burst: keys.Iterator = .{ .bytes = input[0..n], .splitter = &typed };
         while (burst.next()) |key| switch (picker.press(key)) {
             .launch => return picker.selection,
             .cancel => return error.SelectionCancelled,
@@ -567,10 +571,7 @@ test "comparison picker cancels an empty or single-device selection" {
     var picker = try testPicker(&candidates, .{ .min_selected = 2, .initial = selectAll(&candidates) });
     defer picker.deinit(std.testing.allocator);
     try std.testing.expectEqual(Action.none, picker.press(.select));
-    for ([_][]const u8{ "q", "\x1b" }) |input| {
-        var burst: keys.Iterator = .{ .bytes = input };
-        try std.testing.expectEqual(Action.cancel, picker.press(burst.next().?));
-    }
+    try std.testing.expectEqual(Action.cancel, picker.press(.cancel));
     var empty = [_]device.Candidate{};
     var nothing = try testPicker(&empty, .{ .min_selected = 2 });
     defer nothing.deinit(std.testing.allocator);

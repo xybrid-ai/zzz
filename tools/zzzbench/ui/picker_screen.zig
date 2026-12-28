@@ -29,7 +29,8 @@ const frame_buf_size: usize = 64 * 1024;
 /// How long a screen waits for a key before it looks at whatever else changes
 /// it: a check that has ended, a terminal that was resized. The signal of a
 /// resize does not end the wait, as `std.posix.poll` goes on after one, and
-/// its flag, `tui.terminal.takeResize`, is for the dashboard to take.
+/// its flag, `tui.terminal.takeResize`, is for the dashboard to take. An ESC
+/// that nothing follows for as long is Escape (`keys.Splitter.settle`).
 pub const tick_ms: i32 = 100;
 
 /// False when it drew `resizeHint` in place of the choices, which goes for
