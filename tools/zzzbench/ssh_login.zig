@@ -27,6 +27,7 @@ const process = @import("process.zig");
 const ssh_client = @import("ssh_client.zig");
 const ssh_store = @import("ssh_store.zig");
 const ssh_transport = @import("ssh_transport.zig");
+const Stderr = @import("stand_in.zig").Stderr;
 const tty = @import("tty.zig");
 
 /// `zzzbench --internal-login-terminal -- SSH ARGV...`: a master's first
@@ -41,6 +42,11 @@ const master_command = "sh -c 'printf \"%s\\n\" " ++ ssh_store.marker ++ "; exec
 /// A person types slowly; a host's own LoginGraceTime usually ends a login
 /// left alone before this does.
 const login_timeout_ns: i128 = 10 * std.time.ns_per_min;
+
+/// How long ssh's stderr is read after its exit for what it left there, which
+/// is a pipe's worth. Only a process it started that goes on writing gets
+/// there.
+const drain_ns: i128 = std.time.ns_per_s;
 
 /// How long a master gets to leave once its input has ended, and again once
 /// it has been sent SIGTERM: the session supervisor's graces.
@@ -276,6 +282,7 @@ fn awaitLogin(io: std.Io, child: *std.process.Child) !Outcome {
             if (out_len == out_buf.len) return .shell_output;
         }
         if (try process.poll(child)) |term| {
+            if (open[1]) relay.drain(child.stderr.?.handle, .within(drain_ns));
             relay.flush();
             return switch (term) {
                 // Ctrl-C at ssh's prompt: it restores the terminal and dies
@@ -310,6 +317,22 @@ const Relay = struct {
                 self.line[self.line_len] = c;
                 self.line_len += 1;
             } else self.line_cut += 1;
+        }
+    }
+
+    /// What is left in `fd` now that ssh has gone: to its end, or until nothing
+    /// is waiting, since a process ssh started may still hold it open.
+    fn drain(self: *Relay, fd: std.posix.fd_t, limits: process.Limits) void {
+        while (true) {
+            // Out of time or unreadable, what has been read is all there is
+            // to tell the failure by.
+            limits.check() catch return;
+            var pfd = [_]std.posix.pollfd{.{ .fd = fd, .events = std.posix.POLL.IN, .revents = 0 }};
+            if ((std.posix.poll(&pfd, 0) catch 0) == 0) return;
+            var chunk: [1024]u8 = undefined;
+            const n = std.posix.read(fd, &chunk) catch 0;
+            if (n == 0) return;
+            self.add(chunk[0..n]);
         }
     }
 
@@ -565,8 +588,60 @@ test "ssh's messages during a login are passed on whole and their tail kept" {
     try std.testing.expectEqual(@as(usize, 0), relay.line_len);
 }
 
+test "a login that failed is told by ssh's last line, however much came before it" {
+    const wait = @cImport({
+        @cInclude("sys/wait.h");
+    });
+    const io = std.testing.io;
+    // Nothing, less than one read, exactly one, several, and more than is kept.
+    inline for (.{ 0, 100, 1023, 1024, 3000, 5000 }) |banner_bytes| {
+        const banner = if (banner_bytes == 0) "" else std.fmt.comptimePrint("printf '%0{d}d\\n' 0 >&2; ", .{banner_bytes});
+        const denied = "user@example-pi: Permission denied (publickey,password).";
+        var child = try process.spawn(io, .{
+            .argv = &.{ "/bin/sh", "-c", banner ++ "echo '" ++ denied ++ "' >&2; exit 255" },
+            .stdin = .pipe,
+            .stdout = .pipe,
+            .stderr = .pipe,
+        });
+        defer process.cleanup(&child, io);
+        // All of it is in the pipe and ssh is gone before the first look. The
+        // exit is left for `awaitLogin` to collect.
+        var info = std.mem.zeroes(wait.siginfo_t);
+        try std.testing.expectEqual(0, wait.waitid(wait.P_PID, @intCast(child.id.?), &info, wait.WEXITED | wait.WNOWAIT));
+
+        var stderr: Stderr = try .begin();
+        defer stderr.deinit();
+        const outcome = try awaitLogin(io, &child);
+        const said = try stderr.take();
+        try std.testing.expectEqual(Outcome{ .failed = .password }, outcome);
+        try std.testing.expect(std.mem.endsWith(u8, said, denied ++ "\n"));
+    }
+}
+
+test "what ssh left in its stderr is read without waiting for another process to close it" {
+    const io = std.testing.io;
+    const pipe = try std.Io.Threaded.pipe2(.{ .CLOEXEC = true });
+    const theirs: std.Io.File = .{ .handle = pipe[1], .flags = .{ .nonblocking = false } };
+    defer theirs.close(io);
+    const ours: std.Io.File = .{ .handle = pipe[0], .flags = .{ .nonblocking = false } };
+    defer ours.close(io);
+    try theirs.writeStreamingAll(io, "x" ** 1500);
+    var relay: Relay = .{};
+    // No deadline: this returns because nothing is waiting, though the pipe
+    // is still open.
+    for (0..2) |_| relay.drain(ours.handle, .{});
+    try std.testing.expectEqual(1500, relay.kept_len);
+
+    // One that never stops writing is read until the deadline.
+    const endless = try std.Io.Dir.openFileAbsolute(io, "/dev/zero", .{});
+    defer endless.close(io);
+    relay = .{};
+    relay.drain(endless.handle, .{ .deadline_ns = process.now() });
+    try std.testing.expectEqual(0, relay.kept_len);
+    relay.drain(endless.handle, .within(5 * std.time.ns_per_ms));
+}
+
 test "a host's banner cannot reach the terminal as a command, and a line of any length shows its cut" {
-    const Stderr = @import("stand_in.zig").Stderr;
     var stderr: Stderr = try .begin();
     defer stderr.deinit();
     var relay: Relay = .{};
