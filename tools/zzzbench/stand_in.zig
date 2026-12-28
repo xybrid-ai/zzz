@@ -267,8 +267,9 @@ pub const Terminal = struct {
         for ([_]std.c.fd_t{ self.far, self.near }) |fd| net.close(fd);
     }
 
-    /// Puts the test itself on it until `detach`. The streams it has otherwise
-    /// are the test runner's, which waits for the test meanwhile.
+    /// Puts the test itself on it until `detach`, with what the bench says on
+    /// stderr. The streams it has otherwise are the test runner's, which waits
+    /// for the test meanwhile.
     pub fn attach(self: *Terminal) !void {
         var streams: [3]std.c.fd_t = undefined;
         for (&streams, 0..) |*own, fd| {
@@ -277,11 +278,13 @@ pub const Terminal = struct {
         }
         self.streams = streams;
         for (0..streams.len) |fd| if (std.c.dup2(self.near, @intCast(fd)) < 0) return error.NotAttached;
+        tty.diagnostics_in_tests = true;
     }
 
     pub fn detach(self: *Terminal) void {
         const streams = self.streams orelse return;
         self.streams = null;
+        tty.diagnostics_in_tests = false;
         for (streams, 0..) |own, fd| {
             _ = std.c.dup2(own, @intCast(fd));
             net.close(own);

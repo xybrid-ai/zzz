@@ -454,6 +454,7 @@ text was lost, cut without saying so, or shown as it came:
 | The run parameters under 66 columns | Wrapped the row of keys | Has two rows of keys |
 | The live comparison, and the progress of a model upload | Long names and narrow terminals wrapped their rows | Names are cut to the row; on a narrow terminal the comparison closes up its columns and leaves out words, never part of a number. A path in the comparison keeps its end, where the file's name is |
 | The terminal, when a signal such as `SIGTERM` ends the bench, or a panic does, while a screen is up | Stayed on that screen, with no cursor and no echo, until `reset` | Is as it was before the bench started, and the exit status is the signal's as before |
+| A message on stderr while a screen is up, such as why `--model` was refused or why the dashboard ended | Was written on that screen, and went with it | Follows once the screen has closed, one said several times only once. A stderr that leads to a file or a pipe has it at once, as before |
 | The live comparison on a terminal with few rows | A frame taller than the terminal scrolled, and its first rows were lost | The headings go first, then everything but the line that says which key stops the run or leaves the screen |
 
 The table a live comparison prints when it closes still names the device, model,

@@ -192,3 +192,25 @@ test "a signal the bench was started to ignore does not end the dashboard" {
     try std.testing.expectEqual(std.process.Child.Term{ .exited = 0 }, term);
     _ = try dashboard.terminal.expectLeft(1);
 }
+
+test "why --model was refused is there to read once the dashboard has gone" {
+    const refused: std.process.Child.Term = .{ .exited = @intFromEnum(cli.ExitStatus.setup) };
+    const refusal = "zzzbench: --model 'nothing' matched no model.{0s}  `zzzbench models` lists them.{0s}";
+    const options: []const []const u8 = &.{ "--engine-bin", "/no-such-engine", "--model", "nothing" };
+    {
+        var dashboard: BuiltDashboard = try .init();
+        defer dashboard.deinit();
+        try std.testing.expectEqual(refused, try dashboard.run(options, &.{}, null));
+        try std.testing.expectStringEndsWith(try dashboard.terminal.expectLeft(1), std.fmt.comptimePrint(refusal, .{"\r\n"}));
+        try std.testing.expectEqual(1, std.mem.count(u8, dashboard.terminal.drawn.written(), "matched no model"));
+    }
+    // A stderr that is not the terminal has it at once, and alone.
+    var dashboard: BuiltDashboard = try .init();
+    defer dashboard.deinit();
+    var said: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer said.deinit();
+    try std.testing.expectEqual(refused, try dashboard.run(options, &.{}, &said));
+    _ = try dashboard.terminal.expectLeft(1);
+    try std.testing.expectEqualStrings(std.fmt.comptimePrint(refusal, .{"\n"}), said.written());
+    try std.testing.expectEqual(null, std.mem.indexOf(u8, dashboard.terminal.drawn.written(), "matched no model"));
+}

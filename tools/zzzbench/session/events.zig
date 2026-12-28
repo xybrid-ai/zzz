@@ -128,7 +128,7 @@ pub fn run(session: *Session) !void {
         // Not for a signal such as SIGWINCH: `std.posix.poll` starts again on
         // EINTR. What it does return, another try would not mend.
         _ = std.posix.poll(pfds[0..npfd], poll_timeout_ms) catch |e| {
-            tty.diag("\nzzzbench: poll failed: {s}\n", .{@errorName(e)});
+            tty.diag("zzzbench: poll failed: {s}\n", .{@errorName(e)});
             return error.PollFailed;
         };
 

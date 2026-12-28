@@ -128,8 +128,8 @@ pub const Reporter = struct {
     paint: *const fn (ctx: *anyopaque, status: Status) void,
     /// Told the last line adb wrote before `prepare` returns
     /// `error.AdbCommandFailed`: unfiltered, "" when it wrote none, and only lent
-    /// for the call. stderr has it too, which is enough where nothing is drawn
-    /// over it: then this is null.
+    /// for the call. stderr has it too, which is enough where no screen holds
+    /// that back: then this is null.
     failed: ?*const fn (ctx: *anyopaque, reason: []const u8) void = null,
 
     pub fn report(self: Reporter, status: Status) void {
@@ -263,8 +263,7 @@ fn prepareAndroid(
     };
     if (!remote_matches) {
         // No log line here: the sync screen already names the device,
-        // the model, and the byte count, and a stderr write lands on
-        // top of that frame.
+        // the model, and the byte count.
         const upload = try std.fmt.allocPrint(gpa, "{s}.upload", .{remote_path});
         defer gpa.free(upload);
         errdefer android.removeUpload(gpa, io, adb, serial, upload);

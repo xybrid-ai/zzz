@@ -296,7 +296,7 @@ pub fn apply(
 }
 
 fn syncFailed(session: *Session, painter: *const SyncPainter, err: anyerror) anyerror {
-    // adb's own words are on stderr, where the screen is drawn over them.
+    // adb's own words are on stderr, which waits until the screen is gone.
     const said = err == error.AdbCommandFailed and painter.reason.len > 0;
     session.ui.flashFmt("model sync failed: {s}", .{if (said) painter.reason else @errorName(err)});
     tty.diag("zzzbench: model sync failed: {s}\n", .{@errorName(err)});

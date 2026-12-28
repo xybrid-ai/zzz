@@ -6,7 +6,8 @@
 //!   asked for, and stderr says so.
 //! - Diagnostics, on stderr, are `diag`: one message at a time, with nothing in
 //!   it a terminal would act on. One that cannot be written is dropped, unless
-//!   it is what the command was asked for: that is `report`, which fails.
+//!   it is what the command was asked for: that is `report`, which fails. What
+//!   a screen would hide is said once the screen is gone.
 //! - Screens are escape sequences, so `write` and `writeErr` pass them on as
 //!   they are. Whoever draws one filters the text it did not write.
 //! - A screen has the terminal from `enterScreen` until `leaveScreen`: raw mode
@@ -27,6 +28,8 @@ const std = @import("std");
 const builtin = @import("builtin");
 const net = @import("net_compat");
 const tui = @import("tuiz");
+
+const HeldMessages = @import("held_messages.zig").HeldMessages;
 
 /// Write every byte to stdout, tolerating short writes.
 pub fn write(bytes: []const u8) !void {
@@ -131,6 +134,7 @@ fn waitBriefly() void {
 /// screen is drawn all the same. An error leaves the terminal as it was; after
 /// any other return the caller owes a `leaveScreen`.
 pub fn enterScreen(on: Stream) !bool {
+    holdMessages(on);
     errdefer leaveScreen();
     const stdin = std.posix.STDIN_FILENO;
     const keys = keys: {
@@ -155,11 +159,15 @@ pub fn enterScreen(on: Stream) !bool {
     return keys;
 }
 
-/// Give the terminal back as it was found. Does nothing when that has been done.
+/// Give the terminal back as it was found, and then say what was held back for
+/// the screen. Does nothing when that has been done.
 pub fn leaveScreen() void {
-    lockTerminal();
-    defer unlockTerminal();
-    giveBack(.leaving);
+    {
+        lockTerminal();
+        defer unlockTerminal();
+        giveBack(.leaving);
+    }
+    releaseMessages();
 }
 
 /// `leaveScreen` for somebody who has to ask on the terminal while a screen has
@@ -290,6 +298,41 @@ pub fn diag(comptime fmt: []const u8, args: anytype) void {
     report(fmt, args) catch return;
 }
 
+/// Whether `report` keeps what it is given, in `held`, instead of writing it.
+/// Both belong to whoever has the lock on stderr, which any thread may take. A
+/// signal or a panic can come while one is adding to `held`, so what is in it
+/// is lost with them.
+var holding = false;
+var held: HeldMessages = .{};
+
+/// From here on nothing is said where a screen on `on` would be drawn over it,
+/// and then take it along.
+fn holdMessages(on: Stream) void {
+    if (!hidesStderr(on)) return;
+    _ = std.debug.lockStderr(&.{});
+    defer std.debug.unlockStderr();
+    holding = true;
+}
+
+fn releaseMessages() void {
+    var buffer: [1024]u8 = undefined;
+    const stderr = std.debug.lockStderr(&buffer);
+    defer std.debug.unlockStderr();
+    holding = false;
+    // As with any diagnostic, a stderr that takes no more is told nothing.
+    held.writeTo(&stderr.file_writer.interface) catch return;
+}
+
+/// Whether stderr leads to the terminal that a screen on `on` is drawn on. At
+/// most one terminal controls this process, and says so whatever name it was
+/// opened by. Two that do not are taken for the same one.
+fn hidesStderr(on: Stream) bool {
+    if (std.c.isatty(on.fd()) == 0 or std.c.isatty(std.posix.STDERR_FILENO) == 0) return false;
+    return (tcgetpgrp(on.fd()) == -1) == (tcgetpgrp(std.posix.STDERR_FILENO) == -1);
+}
+
+extern "c" fn tcgetpgrp(fd: std.c.fd_t) std.c.pid_t;
+
 /// `diag` for a command whose answer is what it says on stderr. The caller
 /// ends with the error and does no more work: nobody would learn what came of
 /// it, and a connection opened since may have the number of a closed stderr.
@@ -300,6 +343,11 @@ pub fn report(comptime fmt: []const u8, args: anytype) std.Io.File.Writer.Error!
     var buffer: [1024]u8 = undefined;
     const stderr = std.debug.lockStderr(&buffer);
     defer std.debug.unlockStderr();
+    if (holding) {
+        var filter: Filter = .{ .out = held.begin() };
+        defer held.end();
+        return filter.interface.print(fmt, args) catch unreachable;
+    }
     const writer = &stderr.file_writer.interface;
     var filter: Filter = .{ .out = writer };
     filter.interface.print(fmt, args) catch return stderr.file_writer.err.?;
@@ -630,8 +678,8 @@ test "a command's output follows what the file already holds, byte for byte" {
     var listing = streaming(file, io, &buffer);
     try listing.interface.writeAll("\x1b[1mbold\x1b[m\n");
     try listing.interface.flush();
-    var held: [64]u8 = undefined;
-    try std.testing.expectEqualStrings("an earlier command's\n\x1b[1mbold\x1b[m\n", held[0..try file.readPositionalAll(io, &held, 0)]);
+    var whole: [64]u8 = undefined;
+    try std.testing.expectEqualStrings("an earlier command's\n\x1b[1mbold\x1b[m\n", whole[0..try file.readPositionalAll(io, &whole, 0)]);
 }
 
 test "a command's output that cannot be written is a failure" {
@@ -671,6 +719,62 @@ test "a login has the terminal as the shell knows it, and the screen comes back 
     var after: std.posix.Sigaction = undefined;
     std.posix.sigaction(.TERM, null, &after);
     try std.testing.expectEqual(before.handler.handler, after.handler.handler);
+}
+
+test "what is said under a screen follows it, whoever says it and however the screen ends" {
+    const Said = struct {
+        fn onScreen(on: Stream, session: u32) !void {
+            _ = try enterScreen(on);
+            defer leaveScreen();
+            diag("zzzbench: {d} first\n", .{session});
+            const thread = try std.Thread.spawn(.{}, fromAnother, .{session});
+            thread.join();
+            diag("zzzbench: {d} \x1b[2Jlast\n", .{session});
+            try write("a frame");
+            return error.PollFailed;
+        }
+
+        fn fromAnother(session: u32) void {
+            diag("zzzbench: {d} from another\n", .{session});
+        }
+    };
+    const stand_in = @import("stand_in.zig");
+    var terminal: stand_in.Terminal = try .init();
+    defer terminal.deinit();
+    try terminal.attach();
+    defer terminal.detach();
+
+    for ([_]Stream{ .stdout, .stderr }, 1..) |on, session| {
+        try std.testing.expectError(error.PollFailed, Said.onScreen(on, @intCast(session)));
+        diag("after\n", .{});
+        try terminal.readRest();
+        var expected: [160]u8 = undefined;
+        try std.testing.expectStringEndsWith(try terminal.expectLeft(session), try std.fmt.bufPrint(
+            &expected,
+            "zzzbench: {0d} first\r\nzzzbench: {0d} from another\r\nzzzbench: {0d} ?[2Jlast\r\nafter\r\n",
+            .{session},
+        ));
+        const said = try std.fmt.bufPrint(&expected, "zzzbench: {d} first", .{session});
+        try std.testing.expectEqual(1, std.mem.count(u8, terminal.drawn.written(), said));
+    }
+
+    // A login asks on the terminal, so it comes after what led to it.
+    _ = try enterScreen(.stdout);
+    defer leaveScreen();
+    diag("before\n", .{});
+    const on = lendTerminal().?;
+    diag("asked\n", .{});
+    try terminal.readRest();
+    try std.testing.expectStringEndsWith(try terminal.expectLeft(3), "before\r\nasked\r\n");
+    takeBackTerminal(on);
+
+    // The screen does not hide a stderr that leads elsewhere.
+    leaveScreen();
+    var stderr: stand_in.Stderr = try .begin();
+    defer stderr.deinit();
+    _ = try enterScreen(.stdout);
+    diag("at once\n", .{});
+    try std.testing.expectEqualStrings("at once\n", try stderr.take());
 }
 
 test "a panic leaves the screen before it prints, and no other thread draws after it" {

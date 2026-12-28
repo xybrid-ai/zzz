@@ -81,7 +81,7 @@ execution paths.
 | `tools/zzzbench/discovery/`, `bundle.zig`, `model_sync.zig` | Device discovery, supplied-binary setup, model transfer |
 | `tools/zzzbench/ssh_*.zig`, `ssh_check_scripts/`, `remote_digest.zig` | SSH transport, logins, staging, lifecycle checks, on-device digests |
 | `tools/zzzbench/model_catalog.zig`, `config_file.zig` | Model-file discovery; the lists in the user's `config.toml` |
-| `tools/zzzbench/tty.zig` | The one way out to the terminal: exact output, filtered diagnostics, entering and leaving a screen |
+| `tools/zzzbench/tty.zig`, `held_messages.zig` | The one way out to the terminal: exact output, filtered diagnostics, entering and leaving a screen, and the diagnostics that wait for it to close |
 | `tools/zzzbench/ui/`, `viewport.zig` | Terminal screens, and the sizes they are laid out for |
 | `shared/proto.zig`, `engine_contract.zig` | Probe wire format and zzz executable identity contract |
 | `shared/gguf_metadata.zig`, `mmap_reader.zig` | Metadata-only inspection of a mapped model file |
@@ -144,6 +144,7 @@ under [Known Limits](#known-limits).
 | An SSH session gone quiet | 20 s | It is closed and connected again |
 | A run of the host engine | 5 minutes between reports, 5 s to finish after the last | The engine is killed and the run has no result |
 | Text kept from a run | The first 1 KiB of stderr, the last 4 KiB generated | The rest is read and dropped; the panel says that text is missing |
+| What stderr is told while a screen covers it | 64 messages, 16 KiB | The oldest make way; how many is said once the screen has closed |
 | A session; a comparison | 5 devices; `zzz` with 4 other engines, 16 repetitions | The command line or picker refuses more |
 | One repetition | 5 minutes on the device, 30 s more for its probe to say so | It has failed, and its engine publishes no aggregate |
 | Output parsed from one repetition | 256 KiB | It has failed as `output_too_large` |
@@ -245,7 +246,8 @@ this section says otherwise. Remove an entry with the change that makes it untru
   it. Two independent users in one process would share them.
 - The terminal belongs to the process too. `tty.zig` knows of one screen, and while
   that is up it handles `SIGTERM`, `SIGHUP`, `SIGINT`, and `SIGQUIT` for the whole
-  process, on the thread that draws. Nothing else may handle them meanwhile.
+  process, on the thread that draws. Nothing else may handle them meanwhile. It
+  also keeps back what any thread says on stderr, if that is the same terminal.
 - `pushed.json`, the record of uploaded models, is not locked. Of two benches at
   once the later can drop an entry of the other, which costs one checksum on the
   device and never a wrong model.
@@ -278,6 +280,9 @@ this section says otherwise. Remove an entry with the change that makes it untru
   leaves a receipt without a result.
 - `SIGKILL`, and a crash that is no panic, such as a bad memory access, leave the
   terminal in the mode of the screen. `reset` repairs it.
+- What was said on stderr under a screen is lost when a signal or a panic ends the
+  bench, as any thread may be in the middle of adding to it. A stderr that leads to
+  a file has it.
 
 **Costs**
 
