@@ -688,24 +688,34 @@ fn drawParams(
     // As in the race header, devices without a column are counted.
     if (shown_devices < policies.len) {
         var note: std.Io.Writer = .fixed(&canvas.scratch);
-        try note.print("{s}{s}{d} of {d} devices shown — widen the terminal to edit the rest{s}", .{
+        try note.print("{s}{s}{d} of {d} devices shown — widen to edit the rest{s}", .{
             theme.margin_pad,
             theme.orange,
             shown_devices,
             policies.len,
             theme.reset,
         });
-        try canvas.row(note.buffered());
+        try canvas.row(tui.cell.truncate(note.buffered(), budget));
     }
     var legend: std.Io.Writer = .fixed(&canvas.scratch);
-    try legend.print("{s}{s}", .{ theme.margin_pad, theme.faint });
+    try legend.writeAll(theme.margin_pad);
     try writeKey(&legend, "↑/↓", "row");
     try writeKey(&legend, "←/→", "adjust");
     try writeKey(&legend, "space", "device");
+    const editing = legend.end;
     try writeKey(&legend, "enter", "apply");
     try writeKey(&legend, "q", "cancel");
-    try legend.writeAll(theme.reset);
-    try canvas.writeRaw(legend.buffered());
+    // The keys that end the screen go on a row of their own where one row
+    // cannot hold them all: cut, it would lose cancel first.
+    const all = std.mem.trimEnd(u8, legend.buffered(), " ");
+    if (tui.cell.width(all) <= budget) {
+        try canvas.writeRaw(all);
+    } else {
+        try canvas.row(all[0..editing]);
+        try canvas.writeRaw(theme.margin_pad);
+        try canvas.writeRaw(all[editing..]);
+    }
+    try canvas.writeRaw(theme.reset);
     try canvas.finish();
 }
 
@@ -1189,25 +1199,34 @@ test "the params grid never draws more columns than fit" {
     try std.testing.expectEqual(@as(usize, 2), paramColumns(1, 200));
 }
 
-test "a params frame stays inside its viewport with five devices" {
-    const labels = [_][]const u8{ "one", "two", "three", "four", "five" };
-    const policies = [_]run_policy.RunPolicy{.{}} ** 5;
-    var buf: [frame_buf_size]u8 = undefined;
-    var out: std.Io.Writer = .fixed(&buf);
-    const v = tui.Viewport.fromWinsize(
-        .{ .col = 86, .row = 30, .xpixel = 0, .ypixel = 0 },
-        theme.limits,
-    );
-    const managed = [_]bool{true} ** 5;
-    try drawParams(&labels, &policies, &managed, 0, 0, v, &out);
+test "a params frame shows every key and note inside its viewport, however narrow" {
+    const labels = [_][]const u8{ "one", "two", "three", "four", "a phone with a long name" };
+    // The notes there can be, each on its own and all at once.
+    const plain = [_]run_policy.RunPolicy{.{}} ** 5;
+    const pinned = [_]run_policy.RunPolicy{.{ .kernel = .sdot }} ** 5;
+    for ([_]u16{ 56, 57, 60, 64, 65, 66, 67, 68, 80, 86, 102, 107, 200 }) |cols| {
+        for ([_][]const run_policy.RunPolicy{ plain[0..1], &plain, &pinned }) |policies| {
+            errdefer std.debug.print("{d} columns, {d} devices\n", .{ cols, policies.len });
+            const managed = [_]bool{policies.ptr != &pinned} ** 5;
+            var buf: [frame_buf_size]u8 = undefined;
+            var out: std.Io.Writer = .fixed(&buf);
+            const v = tui.Viewport.fromWinsize(.{ .col = cols, .row = 20, .xpixel = 0, .ypixel = 0 }, theme.limits);
+            try drawParams(labels[0..policies.len], policies, managed[0..policies.len], 0, 0, v, &out);
 
-    var widest: usize = 0;
-    var lines = std.mem.splitScalar(u8, out.buffered(), '\n');
-    while (lines.next()) |line| {
-        widest = @max(widest, tui.cell.width(line));
+            const budget = theme.margin + v.content_w;
+            var rows = std.mem.splitScalar(u8, out.buffered(), '\n');
+            var count: usize = 0;
+            while (rows.next()) |row| : (count += 1) try std.testing.expect(tui.cell.width(row) <= budget);
+            try std.testing.expect(count <= 20);
+            inline for (.{ "row", "adjust", "device", "apply", "cancel" }) |action| {
+                try std.testing.expect(std.mem.indexOf(u8, out.buffered(), theme.faint ++ action) != null);
+            }
+            const shown = paramColumns(policies.len, v.content_w) - 1;
+            var note_buf: [64]u8 = undefined;
+            const note = try std.fmt.bufPrint(&note_buf, "{d} of {d} devices shown — widen to edit the rest", .{ shown, policies.len });
+            try std.testing.expectEqual(shown < policies.len, std.mem.indexOf(u8, out.buffered(), note) != null);
+        }
     }
-    try std.testing.expect(widest <= theme.margin + v.content_w);
-    try std.testing.expect(std.mem.indexOf(u8, out.buffered(), "devices shown") != null);
 }
 
 test "the kernel row renders as a name, not a tag number" {
