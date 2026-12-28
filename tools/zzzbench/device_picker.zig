@@ -795,27 +795,64 @@ test "the frame of a folded group shows its header and summary, not its hosts" {
     while (lines.next()) |line| try std.testing.expect(tui.cell.width(line) < 140);
 }
 
-test "a signal ends the picker at startup once the terminal is as it was" {
+/// The built bench on a terminal, showing the picker at startup with two hosts
+/// of an SSH config.
+const BuiltPicker = struct {
     const process = @import("process.zig");
     const Terminal = @import("stand_in.zig").Terminal;
     const io = std.testing.io;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    try tmp.dir.createDirPath(io, ".ssh");
-    try tmp.dir.writeFile(io, .{ .sub_path = ".ssh/config", .data = "Host example-pi\nHost example-board\n" });
-    const home = try tmp.dir.realPathFileAlloc(io, ".", std.testing.allocator);
-    defer std.testing.allocator.free(home);
-    var environ: std.process.Environ.Map = .init(std.testing.allocator);
-    defer environ.deinit();
-    try environ.put("PATH", "/no-such-zzzbench-test-path");
-    try environ.put("HOME", home);
 
-    var terminal: Terminal = try .init();
-    defer terminal.deinit();
-    var child = try terminal.start(&.{ @import("test_options").zzzbench_exe, "--platform", "linux" }, &environ, .terminal);
-    defer process.cleanup(&child, io);
-    try terminal.waitFor(Terminal.frame_end);
-    try std.posix.kill(child.id.?, .TERM);
-    try std.testing.expectEqual(std.process.Child.Term{ .signal = .TERM }, try terminal.finish(&child));
-    _ = try terminal.expectLeft(1);
+    tmp: std.testing.TmpDir,
+    terminal: Terminal,
+    child: std.process.Child,
+
+    fn init() !BuiltPicker {
+        var tmp = std.testing.tmpDir(.{});
+        errdefer tmp.cleanup();
+        try tmp.dir.createDirPath(io, ".ssh");
+        try tmp.dir.writeFile(io, .{ .sub_path = ".ssh/config", .data = "Host example-pi\nHost example-board\n" });
+        const home = try tmp.dir.realPathFileAlloc(io, ".", std.testing.allocator);
+        defer std.testing.allocator.free(home);
+        var environ: std.process.Environ.Map = .init(std.testing.allocator);
+        defer environ.deinit();
+        try environ.put("PATH", "/no-such-zzzbench-test-path");
+        try environ.put("HOME", home);
+
+        var terminal: Terminal = try .init();
+        errdefer terminal.deinit();
+        var child = try terminal.start(&.{ @import("test_options").zzzbench_exe, "--platform", "linux" }, &environ, .terminal);
+        errdefer process.cleanup(&child, io);
+        try terminal.waitFor(Terminal.frame_end);
+        return .{ .tmp = tmp, .terminal = terminal, .child = child };
+    }
+
+    fn deinit(self: *BuiltPicker) void {
+        process.cleanup(&self.child, io);
+        self.terminal.deinit();
+        self.tmp.cleanup();
+    }
+};
+
+test "a signal ends the picker at startup once the terminal is as it was" {
+    var picker: BuiltPicker = try .init();
+    defer picker.deinit();
+    try std.posix.kill(picker.child.id.?, .TERM);
+    try std.testing.expectEqual(std.process.Child.Term{ .signal = .TERM }, try picker.terminal.finish(&picker.child));
+    _ = try picker.terminal.expectLeft(1);
+}
+
+test "a function key that a slow connection splits does not cancel the picker" {
+    var picker: BuiltPicker = try .init();
+    defer picker.deinit();
+    const terminal = &picker.terminal;
+    try std.testing.expectEqual(null, std.mem.indexOf(u8, terminal.drawn.written(), "▸"));
+    // Shift-F2, its last byte long after the others. Then the group is closed.
+    try terminal.press("\x1b[1;2");
+    try std.Io.sleep(BuiltPicker.io, .fromMilliseconds(3 * picker_screen.tick_ms), .awake);
+    try terminal.press("Q");
+    try terminal.press("h");
+    try terminal.waitFor("▸");
+    // Nothing follows this one, so it is Escape.
+    try terminal.press("\x1b");
+    try std.testing.expectEqual(std.process.Child.Term{ .exited = 0 }, try terminal.finish(&picker.child));
 }

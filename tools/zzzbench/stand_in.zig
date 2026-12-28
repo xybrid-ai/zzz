@@ -2,6 +2,7 @@
 //! directory of its own, for tests of what the bench makes of a tool or
 //! device that hangs, floods or fails, and of what is left behind afterwards.
 
+const builtin = @import("builtin");
 const std = @import("std");
 const net = @import("net_compat");
 
@@ -312,6 +313,23 @@ pub const Terminal = struct {
                 .pipe => .pipe,
             },
         });
+    }
+
+    /// What a user does with the window. The program is sent no signal: this is
+    /// not the terminal that controls it.
+    pub fn resize(self: *Terminal, cols: u16, rows: u16) !void {
+        const size: std.posix.winsize = .{ .col = cols, .row = rows, .xpixel = 0, .ypixel = 0 };
+        if (ioctl(self.far, set_size, &size) != 0) return error.NotResized;
+    }
+
+    /// `TIOCSWINSZ`, which std does not have for macOS. It does not fit the
+    /// signed type std gives a request either.
+    const set_size: c_ulong = if (builtin.os.tag.isDarwin()) 0x80087467 else std.c.T.IOCSWINSZ;
+    extern "c" fn ioctl(fd: std.c.fd_t, request: c_ulong, ...) c_int;
+
+    /// Types `bytes`, which arrive in one read.
+    pub fn press(self: *Terminal, bytes: []const u8) !void {
+        if (try net.write(self.far, bytes) != bytes.len) return error.ShortWrite;
     }
 
     /// Reads until `text` has been drawn.

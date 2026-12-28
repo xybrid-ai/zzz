@@ -158,7 +158,7 @@ const BuiltDashboard = struct {
             try self.terminal.waitFor(stand_in.Terminal.frame_end);
             switch (event) {
                 .signal => |signal| try std.posix.kill(child.id.?, signal),
-                .key => |key| if (std.c.write(self.terminal.far, &.{key}, 1) != 1) return error.KeyNotSent,
+                .key => |key| try self.terminal.press(&.{key}),
             }
         }
         const term = try self.terminal.finish(&child);
