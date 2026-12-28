@@ -562,8 +562,8 @@ fn writeColumn(self: Column, writer: *std.Io.Writer) std.Io.Writer.Error!void {
 
 /// What another program printed, for `{f}` in a message: `safe`, but its lines
 /// stay lines. Each after the first is marked `|`, so that none passes for one
-/// of the bench's own. Past `bytes_max` it is cut, and says by how much.
-/// Borrows `text`.
+/// of the bench's own. Past `bytes_max` its middle is left out, and it says how
+/// much: such text names its subject first and its reason last. Borrows `text`.
 pub fn quoted(text: []const u8, bytes_max: usize) std.fmt.Alt(Quoted, writeQuoted) {
     return .{ .data = .{ .text = text, .bytes_max = bytes_max } };
 }
@@ -574,18 +574,26 @@ const Quoted = struct {
 };
 
 fn writeQuoted(quote: Quoted, writer: *std.Io.Writer) std.Io.Writer.Error!void {
-    const kept = if (quote.text.len <= quote.bytes_max)
-        quote.text
-    else
-        tui.cell.trimPartialCodepoint(quote.text[0..quote.bytes_max]);
-    var lines = std.mem.splitScalar(u8, kept, '\n');
+    if (quote.text.len <= quote.bytes_max) return writeMarked(quote.text, writer);
+    const first = tui.cell.trimPartialCodepoint(quote.text[0 .. quote.bytes_max / 2]);
+    var last = quote.text[quote.text.len - (quote.bytes_max - quote.bytes_max / 2) ..];
+    // The rest of a character that begins before it, three bytes at most.
+    for (0..3) |_| {
+        if (last.len > 0 and last[0] & 0xc0 == 0x80) last = last[1..];
+    }
+    try writeMarked(first, writer);
+    try writer.print(" [{d} B left out] ", .{quote.text.len - first.len - last.len});
+    try writeMarked(last, writer);
+}
+
+fn writeMarked(quoted_text: []const u8, writer: *std.Io.Writer) std.Io.Writer.Error!void {
+    var lines = std.mem.splitScalar(u8, quoted_text, '\n');
     var line: ?[]const u8 = lines.first();
     while (line) |text| {
         try tui.sanitize.write(writer, std.mem.trimEnd(u8, text, "\r"));
         line = lines.next();
         if (line != null) try writer.writeAll("\n  | ");
     }
-    if (kept.len < quote.text.len) try writer.print(" [{d} B more]", .{quote.text.len - kept.len});
 }
 
 fn writeFd(fd: std.posix.fd_t, bytes: []const u8) !void {
@@ -682,12 +690,16 @@ test "quoted text keeps its lines, marked, and says how much of it is missing" {
     for ([_]Case{
         .{ .text = "", .bytes_max = 8, .expected = "" },
         .{ .text = "one line", .bytes_max = 8, .expected = "one line" },
-        .{ .text = "one line", .bytes_max = 7, .expected = "one lin [1 B more]" },
+        .{ .text = "one line", .bytes_max = 7, .expected = "one [1 B left out] line" },
+        .{ .text = "a: b\nc: d\ne: f", .bytes_max = 8, .expected = "a: b [6 B left out] e: f" },
+        .{ .text = "a\nbcdef\ng", .bytes_max = 6, .expected = "a\n  | b [3 B left out] f\n  | g" },
         .{ .text = "first\r\n\x1b[2Jsecond\n", .bytes_max = 64, .expected = "first\n  | ?[2Jsecond\n  | " },
-        // Cut inside a character, which goes whole.
-        .{ .text = "42°C", .bytes_max = 3, .expected = "42 [3 B more]" },
-        // The text's own last byte, malformed, is not a cut.
-        .{ .text = "42\xc2", .bytes_max = 3, .expected = "42?" },
+        // Cut inside a character, which goes whole, at either end.
+        .{ .text = "4°C 4°C", .bytes_max = 4, .expected = "4 [7 B left out] C" },
+        // The text's own first and last bytes, malformed, are not a cut.
+        .{ .text = "\xb042\xc2", .bytes_max = 4, .expected = "?42?" },
+        .{ .text = "", .bytes_max = 0, .expected = "" },
+        .{ .text = "\xb0" ** 9, .bytes_max = 8, .expected = "???? [4 B left out] ?" },
     }) |case| {
         try std.testing.expectEqualStrings(case.expected, try std.fmt.bufPrint(&buf, "{f}", .{quoted(case.text, case.bytes_max)}));
     }

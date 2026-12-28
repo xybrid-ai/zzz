@@ -413,7 +413,7 @@ text was lost, cut without saying so, or shown as it came:
 | `devices`, `models`, `engines`, `compare`, and `--help` in a file that already holds text, as in `(date; zzzbench engines) > FILE` | Replaced that text | Follows it |
 | The tables of `devices`, `models`, and `engines` | An accented or wide name shifted the rest of its row, and control characters reached the terminal | The columns line up, and a control character shows as `?`; scripts should read `--json` |
 | A device's label in `--probe-test` | Cut at 48 characters | Whole |
-| A message that quotes `adb`, `devicectl`, `ssh`, or a probe | Ran its lines together, and cut long text without saying so | Starts each line after the first with `\|`, and says how much it cut, as in `[88 B more]` |
+| A message that quotes `adb`, `devicectl`, `ssh`, or a probe | Ran its lines together, and cut long text without saying so | Starts each line after the first with `\|`, and leaves out the middle of a long text, as in `[88 B left out]` |
 | The name of a command that ran out of time | Cut without saying so when too long to print | Ends in `...` when cut |
 | A phone or SSH host that could not be set up | The name of an error, as in `device setup failed: AdbTimeout` | Says what to do about it, unless the message above it has |
 | An upload to an SSH host that cannot check it, as without `sha256sum` | Said that the file arrived with a different SHA-256 | Says what the host said |
