@@ -19,6 +19,8 @@ const TimeoutReport = stand_in.TimeoutReport;
 /// On-device port the probe is expected to listen on: zzzprobe's default,
 /// and the one `bootstrap_android` starts it on.
 const device_port: u16 = 7779;
+/// The same, as adb takes and lists it.
+const device_socket = std.fmt.comptimePrint("tcp:{d}", .{device_port});
 
 /// How adb is run. Tests shorten the limits, and put a stand-in for adb on a
 /// `PATH` of their own.
@@ -206,12 +208,18 @@ fn fieldValue(detail: []const u8, prefix: []const u8) ?[]const u8 {
     return null;
 }
 
-/// Run `adb -s SERIAL forward tcp:0 tcp:7779`; adb prints the
-/// kernel-picked host port on stdout. Parse and return it.
+/// The port on this computer that adb forwards to the probe's on the phone.
+///
+/// A forward belongs to the adb server and lasts until the phone disconnects or
+/// that server ends, whatever becomes of the bench. So one that is there is
+/// used, and one is made only when there is none: a phone has at most one,
+/// however often the bench starts, unless two start at the same moment. It
+/// stays for the next start. None is removed, not even after a setup that
+/// failed, because another bench may be using it.
 pub fn setupForward(allocator: std.mem.Allocator, io: std.Io, adb: Adb, serial: []const u8) !u16 {
-    var device_port_buf: [16]u8 = undefined;
-    const device_port_str = try std.fmt.bufPrint(&device_port_buf, "tcp:{d}", .{device_port});
-    const res = try run(allocator, io, adb, &.{ "adb", "-s", serial, "forward", "tcp:0", device_port_str }, adb.query_ms, 1024);
+    if (try existingForward(allocator, io, adb, serial)) |port| return port;
+    // Port 0 has the system choose one, which adb prints.
+    const res = try run(allocator, io, adb, &.{ "adb", "-s", serial, "forward", "tcp:0", device_socket }, adb.query_ms, 1024);
     defer res.deinit(allocator);
     if (!res.succeeded()) {
         tty.diag("zzzbench:   adb forward failed for {f} (stderr: {f})\n", .{
@@ -228,6 +236,45 @@ pub fn setupForward(allocator: std.mem.Allocator, io: std.Io, adb: Adb, serial: 
         });
         return error.AdbForwardUnparseable;
     };
+}
+
+/// The port of a forward the phone already has. Null when it has none, and also
+/// when adb does not say: one more forward does no harm.
+fn existingForward(gpa: std.mem.Allocator, io: std.Io, adb: Adb, serial: []const u8) error{ OutOfMemory, Canceled }!?u16 {
+    const result = run(gpa, io, adb, &.{ "adb", "-s", serial, "forward", "--list" }, adb.query_ms, 64 * 1024) catch |err| switch (err) {
+        error.OutOfMemory, error.Canceled => |e| return e,
+        else => return null,
+    };
+    defer result.deinit(gpa);
+    return if (result.succeeded()) forwardedPort(result.stdout, serial) else null;
+}
+
+/// The port of the first forward to the probe on `serial` in what
+/// `adb forward --list` prints: a line `SERIAL LOCAL REMOTE` for each forward
+/// of every phone, whichever was asked. A line that is not that is passed over.
+fn forwardedPort(list: []const u8, serial: []const u8) ?u16 {
+    var lines = std.mem.tokenizeAny(u8, list, "\r\n");
+    while (lines.next()) |line| {
+        var fields = std.mem.tokenizeAny(u8, line, " \t");
+        const owner = fields.next() orelse continue;
+        const local = fields.next() orelse continue;
+        const remote = fields.next() orelse continue;
+        if (fields.next() != null) continue;
+        if (!std.mem.eql(u8, owner, serial) or !std.mem.eql(u8, remote, device_socket)) continue;
+        return localPort(local) orelse continue;
+    }
+    return null;
+}
+
+/// The port in `tcp:PORT`. Null for the other sockets adb forwards from, and
+/// for what is no port one can connect to.
+fn localPort(socket: []const u8) ?u16 {
+    if (!std.mem.startsWith(u8, socket, "tcp:")) return null;
+    const digits = socket["tcp:".len..];
+    // `parseInt` also takes a sign and underscores.
+    for (digits) |c| if (!std.ascii.isDigit(c)) return null;
+    const port = std.fmt.parseInt(u16, digits, 10) catch return null;
+    return if (port > 0) port else null;
 }
 
 /// Bytes in a file on the device.
@@ -448,6 +495,8 @@ test "running out of memory is not a missing adb, nor a phone without a probe" {
         const io = failing_io.spawn(failure);
         try std.testing.expectError(failure, scan(gpa, arena, io));
         try std.testing.expectError(failure, setupForward(gpa, io, .{}, "test0001"));
+        // Going on would make a forward, which ends in another error.
+        try std.testing.expectError(failure, setupForward(gpa, failing_io.spawnAfter(&.{}, failure), .{}, "test0001"));
         try std.testing.expectError(failure, probeState(gpa, io, .{}, "test0001"));
         try std.testing.expectError(failure, appendCandidates(gpa, arena, io, .{}, &entries, &candidates));
         // Only reading its SoC fails: the probe query after it finds no adb.
@@ -548,6 +597,95 @@ test "a phone that stops answering stays listed, with nothing known about it" {
     adb.hash_ms = 50;
     try std.testing.expectError(error.AdbTimeout, sha256(gpa, std.testing.io, adb, "test0001", "/data/example"));
     try std.testing.expectEqualStrings("zzzbench: `adb -s test0001 shell sha256sum /data/example` did not answer within 0 s\n", TimeoutReport.take());
+    try tool.expectNothingLeft();
+}
+
+/// An adb that remembers its forwards, in `$STAND_IN/forwards` as it lists
+/// them, and numbers new ones from 40001. Its list can go wrong.
+const forwarding_adb =
+    \\made="$STAND_IN/forwards"
+    \\case "$*" in
+    \\  *" forward --list") case "$STAND_IN_DOES" in
+    \\      fail) cat "$made"; exit 1 ;;
+    \\      hang) exec sleep 30 ;;
+    \\      flood) while :; do echo 'test0001 tcp:39001 tcp:7779'; done ;;
+    \\      garble) tr ' ' '\n' <"$made" ;;
+    \\      *) cat "$made" ;;
+    \\    esac ;;
+    \\  *" forward tcp:0 tcp:7779") port=$((40001 + $(wc -l <"$made"))); echo "$2 tcp:$port tcp:7779" >>"$made"; echo $port ;;
+    \\  *) exit 1 ;;
+    \\esac
+;
+
+test "a phone has one forward, however often the bench starts" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tool: StandIn = try .init("adb", forwarding_adb);
+    defer tool.deinit();
+    // Another phone's, and one to something else on this phone.
+    try tool.tmp.dir.writeFile(io, .{ .sub_path = "forwards", .data = "test00012 tcp:39001 tcp:7779\ntest0001 tcp:39002 tcp:8000\n" });
+    const adb = standInAdb(&tool);
+    for (0..3) |_| try std.testing.expectEqual(@as(u16, 40003), try setupForward(gpa, io, adb, "test0001"));
+    for (0..2) |_| try std.testing.expectEqual(@as(u16, 40004), try setupForward(gpa, io, adb, "test0002"));
+    try std.testing.expectEqual(@as(usize, 2), try tool.calls(" forward tcp:0 "));
+    try std.testing.expectEqual(@as(usize, 0), try tool.calls("--remove"));
+    try tool.expectNothingLeft();
+}
+
+test "a phone gets a forward of its own when adb does not say which it has" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tool: StandIn = try .init("adb", forwarding_adb);
+    defer tool.deinit();
+    try tool.tmp.dir.writeFile(io, .{ .sub_path = "forwards", .data = "test0001 tcp:39001 tcp:7779\n" });
+    var adb = standInAdb(&tool);
+    // How long the list is waited for, and the time there is to make one.
+    adb.query_ms = 1000;
+    for ([_][]const u8{ "fail", "hang", "flood", "garble" }, 40002..) |does, made| {
+        try tool.environ.put("STAND_IN_DOES", does);
+        try std.testing.expectEqual(made, try setupForward(gpa, io, adb, "test0001"));
+    }
+    try std.testing.expectEqual(@as(usize, 4), try tool.calls(" forward tcp:0 "));
+    try std.testing.expectEqualStrings("zzzbench: `adb -s test0001 forward --list` did not answer within 1 s\n", TimeoutReport.take());
+    try tool.expectNothingLeft();
+}
+
+test "only a whole line for the probe on this phone names a forward to use" {
+    const Case = struct { list: []const u8, port: ?u16 };
+    for ([_]Case{
+        .{ .list = "", .port = null },
+        .{ .list = "\n", .port = null },
+        .{ .list = "test0001 tcp:39001 tcp:7779", .port = 39001 },
+        .{ .list = "test0001\ttcp:39001\ttcp:7779\r\n", .port = 39001 },
+        // The first of two, whatever else is listed.
+        .{ .list = "test0002 tcp:1 tcp:7779\ntest0001 tcp:39001 tcp:7779\ntest0001 tcp:39002 tcp:7779\n", .port = 39001 },
+        // Another phone whose serial begins or ends alike.
+        .{ .list = "test00011 tcp:39001 tcp:7779\n0001 tcp:39001 tcp:7779\nxtest0001 tcp:39001 tcp:7779\n", .port = null },
+        // Another port on the phone, and a forward the other way.
+        .{ .list = "test0001 tcp:39001 tcp:77790\ntest0001 tcp:7779 tcp:39001\n(reverse) tcp:39001 tcp:7779\n", .port = null },
+        // The lowest and the highest port, and one past either.
+        .{ .list = "test0001 tcp:1 tcp:7779\n", .port = 1 },
+        .{ .list = "test0001 tcp:65535 tcp:7779\n", .port = 65535 },
+        .{ .list = "test0001 tcp:0 tcp:7779\n", .port = null },
+        .{ .list = "test0001 tcp:65536 tcp:7779\n", .port = null },
+        // Not a port, and then one.
+        .{ .list = "test0001 tcp: tcp:7779\ntest0001 tcp:+80 tcp:7779\ntest0001 tcp:8_0 tcp:7779\ntest0001 39001 tcp:7779\ntest0001 localabstract:example tcp:7779\ntest0001 tcp:39001 tcp:7779\n", .port = 39001 },
+        // Less than a line, and more.
+        .{ .list = "test0001\ntest0001 tcp:39001\ntest0001 tcp:39001 tcp:7779 tcp:1\n", .port = null },
+    }) |case| try std.testing.expectEqual(case.port, forwardedPort(case.list, "test0001"));
+}
+
+fn useForward(gpa: std.mem.Allocator, adb: Adb) !void {
+    try std.testing.expectEqual(@as(u16, 39001), try setupForward(gpa, std.testing.io, adb, "test0001"));
+}
+
+test "a list of forwards there is no memory for is not an empty one" {
+    const failing_allocator = @import("../failing_allocator.zig");
+    var tool: StandIn = try .init("adb", forwarding_adb);
+    defer tool.deinit();
+    try tool.tmp.dir.writeFile(std.testing.io, .{ .sub_path = "forwards", .data = "test0001 tcp:39001 tcp:7779\n" });
+    try failing_allocator.checkEach(useForward, .{standInAdb(&tool)});
+    try std.testing.expectEqual(@as(usize, 0), try tool.calls(" forward tcp:0 "));
     try tool.expectNothingLeft();
 }
 

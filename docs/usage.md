@@ -54,6 +54,11 @@ makes no progress for five minutes. What a failed upload left there is removed,
 unless the device is out of reach. Checksums of files on a phone or an SSH host
 have 10 minutes.
 
+zzzbench reaches the probe on a phone through a port that `adb` forwards. It uses
+one that is there already, makes one when there is none, and leaves it in place
+when it exits, because another zzzbench may be using it. `adb forward --list` shows
+it.
+
 When `adb` or `devicectl` is installed but fails to list its devices, the picker
 opens and says so, even if your Mac is the only device found. Without a terminal,
 choose with `--devices` or `--platform`.
