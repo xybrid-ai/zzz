@@ -38,7 +38,7 @@ pub fn interactive(
         try picker_screen.renderParams(labels, editing, managed, field, column);
         var pfd = [_]std.posix.pollfd{.{ .fd = std.posix.STDIN_FILENO, .events = std.posix.POLL.IN, .revents = 0 }};
         _ = try std.posix.poll(&pfd, -1);
-        var input: [32]u8 = undefined;
+        var input: [keys.read_max]u8 = undefined;
         const n = try std.posix.read(std.posix.STDIN_FILENO, &input);
         if (n == 0) return false;
         var burst: keys.Iterator = .{ .bytes = input[0..n] };
