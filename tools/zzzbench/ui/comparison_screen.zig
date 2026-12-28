@@ -11,6 +11,7 @@ const tui = @import("tuiz");
 const plan_mod = @import("../comparison/plan.zig");
 const result_mod = @import("../comparison/result.zig");
 const table = @import("../comparison/table.zig");
+const test_viewport = @import("test_viewport.zig");
 const theme = @import("theme.zig");
 const title_bar = @import("title_bar.zig");
 const tty = @import("../tty.zig");
@@ -753,6 +754,19 @@ test "a frame fits a terminal of any size, and says which key ends what it shows
             // The heading of the numbers is the last of the others to go.
             try testing.expectEqual(rows >= needed + 1, std.mem.indexOf(u8, frame, "PREFILL") != null);
         };
+    };
+}
+
+test "a frame fits at both sides of every width and height at which a screen changes" {
+    var buf: [frame_buf_size]u8 = undefined;
+    // Two columns are the margin alone.
+    for (test_viewport.widths[1..]) |cols| for (test_viewport.heights) |rows| {
+        inline for (.{ .running, .done, .failed }) |stage| {
+            var out: std.Io.Writer = .fixed(&buf);
+            const port = test_viewport.viewport(cols, rows);
+            try draw(stagedView(stage, 5), port, &out);
+            try test_viewport.expectFits(out.buffered(), port, "comparison " ++ @tagName(stage));
+        }
     };
 }
 
