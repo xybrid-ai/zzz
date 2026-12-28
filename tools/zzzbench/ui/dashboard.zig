@@ -293,7 +293,12 @@ fn raceEntries(snap: Snapshot, buf: []race.Entry) []race.Entry {
     buf[0] = .{
         .name = primaryName(snap),
         .soc = proto.Hello.nameSlice(&snap.hello.soc_name),
-        .rate = if (engine_mod.validTokS(p.decode_tok_s)) p.decode_tok_s else snap.engine.tok_s,
+        .rate = if (p.state() == .failed)
+            std.math.nan(f32)
+        else if (engine_mod.validTokS(p.decode_tok_s))
+            p.decode_tok_s
+        else
+            snap.engine.tok_s,
         .tokens = p.token_index,
         .tokens_total = p.tokens_total,
         .elapsed_ns = p.elapsed_ns,
@@ -311,7 +316,7 @@ fn raceEntries(snap: Snapshot, buf: []race.Entry) []race.Entry {
         buf[n] = .{
             .name = peerName(peer),
             .soc = if (peer.have_hello) proto.Hello.nameSlice(&peer.helloPtr().soc_name) else "",
-            .rate = if (!peer.have_engine_report)
+            .rate = if (!peer.have_engine_report or pp.state() == .failed)
                 std.math.nan(f32)
             else if (engine_mod.validTokS(pp.decode_tok_s))
                 pp.decode_tok_s
@@ -441,6 +446,84 @@ test "comparison shows a loading peer and omits synthetic load measurements" {
         try std.testing.expect(std.mem.indexOf(u8, text, "● starting") != null);
         try std.testing.expect(std.mem.indexOf(u8, text, theme.disabled ++ "[r]") != null);
         try std.testing.expect(std.mem.indexOf(u8, text, theme.disabled ++ "[c]") != null);
+    }
+}
+
+test "a run that failed has no rate to lead, sort or show" {
+    const frame = proto.sentinelFrame(0);
+    const series: Series = .{};
+    var hello: proto.Hello = .{};
+    fillName(&hello.device_name, "example-phone");
+    var report: proto.EngineReport = .{ .phase = engine_mod.phase_decode, .ts_ns = 1_000_000_000, .token_index = 30, .tokens_total = 64, .decode_tok_s = 30, .prefill_tok_s = 0 };
+    var decoding: engine_mod.Progress = .{};
+    decoding.update(report);
+    var done = decoding;
+    done.phase = engine_mod.phase_done;
+    done.decode_tok_s = 24.5;
+
+    var ends: [3]Peer = @splat(.{ .label = "example-pi", .endpoint = "tcp:7780", .sock_opt = 0 });
+    for (&ends) |*peer| _ = peer.applyFrame(.{ .telemetry = frame });
+    // A run given up, one that broke off, and a rate with no tokens behind it.
+    for (ends[0..2]) |*peer| _ = peer.applyFrame(.{ .engine_report = report });
+    const still_running = ends[0];
+    ends[0].engine_progress.markAbandoned();
+    ends[1].engine_progress.markFailed();
+    report.phase = engine_mod.phase_done;
+    report.token_index = 0;
+    report.decode_tok_s = 250_000;
+    _ = ends[2].applyFrame(.{ .engine_report = report });
+
+    var snap: Snapshot = .{
+        .frame = &frame,
+        .tok_lane = &series,
+        .prime_lane = &series,
+        .engine = .{ .name = "zzz", .tok_s = 24.5, .progress = done },
+        .compare = .{ .name = "llama.cpp", .tok_s = 20 },
+        .hello = &hello,
+        .hardware_info = null,
+        .peers = &.{},
+    };
+    const view = tui.Viewport.fromWinsize(.{ .col = 110, .row = 40, .xpixel = 0, .ypixel = 0 }, theme.limits);
+    const figure = theme.label ++ "avg" ++ theme.reset;
+    var ui: UiState = .{ .sort_race = true };
+    var buf: [frame_buf_size]u8 = undefined;
+    var entry_buf: [2]race.Entry = undefined;
+    for (ends) |peer| {
+        snap.peers = &.{peer};
+        const entries = raceEntries(snap, &entry_buf);
+        try std.testing.expectEqual(engine_mod.State.failed, entries[1].state);
+        try std.testing.expect(!engine_mod.validTokS(entries[1].rate));
+        std.sort.insertion(race.Entry, entries, {}, race.fasterFirst);
+        try std.testing.expectEqualStrings("example-phone", entries[0].name);
+        // One figure among the columns, the primary's, and none in the bands.
+        for ([_]cli.Multi{ .race, .bands }, [_]usize{ 1, 0 }) |multi, figures| {
+            snap.multi = multi;
+            var out: std.Io.Writer = .fixed(&buf);
+            try draw(snap, &ui, view, &out);
+            try std.testing.expectEqual(figures, std.mem.count(u8, out.buffered(), figure));
+            try std.testing.expect(std.mem.indexOf(u8, out.buffered(), "✗ failed") != null);
+        }
+    }
+
+    // A run still going leads on the average it has so far.
+    snap.peers = &.{still_running};
+    try std.testing.expectEqual(@as(f32, 30), raceEntries(snap, &entry_buf)[1].rate);
+    snap.multi = .bands;
+    var out: std.Io.Writer = .fixed(&buf);
+    try draw(snap, &ui, view, &out);
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, out.buffered(), figure));
+
+    // The same of the primary, and of its ratio to the engine compared with.
+    snap.peers = &.{};
+    for ([_]bool{ false, true }) |failed| {
+        var progress = decoding;
+        if (failed) progress.markFailed();
+        snap.engine = .{ .name = "zzz", .tok_s = 30, .progress = progress };
+        try std.testing.expectEqual(!failed, engine_mod.validTokS(raceEntries(snap, &entry_buf)[0].rate));
+        out = .fixed(&buf);
+        try draw(snap, &ui, view, &out);
+        try std.testing.expect(std.mem.indexOf(u8, out.buffered(), "20.00 tok/s") != null);
+        try std.testing.expectEqual(!failed, std.mem.indexOf(u8, out.buffered(), "1.50×") != null);
     }
 }
 

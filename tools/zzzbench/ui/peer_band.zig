@@ -203,7 +203,8 @@ fn writeBar(lw: anytype, p: *const Peer) !void {
     });
 }
 
-/// `24.76 avg`, the run's average so far.
+/// `24.76 avg`, the run's average so far, or a dash. What a failed run got to
+/// is no result.
 fn writeRate(lw: anytype, p: *const Peer) !void {
     const progress = p.engine_progress;
     const rate = if (engine_mod.validTokS(progress.decode_tok_s))
@@ -211,7 +212,7 @@ fn writeRate(lw: anytype, p: *const Peer) !void {
     else
         p.last_tok_s;
 
-    if (engine_mod.validTokS(rate)) {
+    if (progress.state() != .failed and engine_mod.validTokS(rate)) {
         try lw.print("{s}{s}{d: >6.2}{s} {s}avg{s}", .{
             theme.bold, theme.text, rate, theme.reset, theme.label, theme.reset,
         });

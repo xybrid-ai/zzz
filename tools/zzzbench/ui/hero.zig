@@ -648,12 +648,13 @@ fn writeIdleHint(lw: anytype, frame: *const proto.TelemetryFrame, needs_model: b
     try lw.writeAll(theme.reset);
 }
 
-/// `vs NAME N tok/s · R×`, for the engine `--compare` names.
+/// `vs NAME N tok/s · R×`, for the engine `--compare` names. A failed run has
+/// no rate to give a ratio of.
 fn writeCompare(lw: anytype, engine: engine_mod.Engine, c: engine_mod.Engine) !void {
     var name_buf: [4 * theme.limits.max_cols]u8 = undefined;
     try lw.print(" {s}vs {s}", .{ theme.faint, tty.fitted(&name_buf, c.name, theme.limits.max_cols) });
     try lw.print(" {d:.2} tok/s", .{c.tok_s});
-    if (engine_mod.validTokS(c.tok_s) and engine_mod.validTokS(engine.tok_s)) {
+    if (engine.progress.state() != .failed and engine_mod.validTokS(c.tok_s) and engine_mod.validTokS(engine.tok_s)) {
         // Two rates can still be too far apart for their ratio to be finite.
         const ratio = engine.tok_s / c.tok_s;
         if (std.math.isFinite(ratio)) try lw.print("{s} · {d:.2}×", .{ theme.sub, ratio });

@@ -58,7 +58,8 @@ pub const Entry = struct {
     name: []const u8,
     /// `SOC001`, or empty when the probe has not said.
     soc: []const u8,
-    /// Running average tok/s. NaN when the device has not produced one.
+    /// Running average tok/s. NaN when the device has not produced one, and
+    /// after a run that failed, whose partial average is no result.
     rate: f32,
     tokens: u32,
     tokens_total: u32,
