@@ -286,6 +286,8 @@ this section says otherwise. Remove an entry with the change that makes it untru
   its own mode, but still shows the screen, without a cursor. `reset` repairs it. A
   bench that leaves a screen for another reason waits for the terminal without a
   limit, as any command does; Ctrl-C ends that.
+- `SIGTSTP` or `SIGSTOP` sent to the bench stops it with the terminal in the mode of
+  the screen, until `SIGCONT`. No key does it: on a screen Ctrl-Z is not a signal.
 - What was said on stderr under a screen is lost when a signal or a panic ends the
   bench, as any thread may be in the middle of adding to it. A stderr that leads to
   a file has it.
