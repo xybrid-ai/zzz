@@ -402,7 +402,8 @@ with exit status `2`, and a few other command lines have changed:
 | `zzzbench devices help` listed the devices | Prints the help, as `--help` does wherever it stands |
 | `zzzbench ssh check --json my-pi` was refused | Runs, as `zzzbench ssh check my-pi --json` does |
 | `zzzbench ssh check @pi --json` printed a report of a check that could not run | Give the user too, or leave out the `@`: `zzzbench ssh check pi --json`. `@pi`, `pi@`, and a host with control characters or invalid UTF-8 are refused in any endpoint |
-| `ZZZBENCH_RUNS_DIR=DIR zzzbench compare ...` exited with `2` and ran nothing when it could not create its receipt in `DIR` | Runs, prints its numbers, and exits with `0`; a script that needs the receipt checks for it: `ls DIR/*/result.json` |
+| `ZZZBENCH_RUNS_DIR=DIR zzzbench compare ...` exited with `2` and ran nothing when it could not create its receipt in `DIR` | Runs, prints its numbers, and [exits](#exit-codes) as it would with a receipt; a script that needs one checks for it: `ls DIR/*/result.json` |
+| `zzzbench compare ...` exited with `0` when no engine had a result | Exits with `1`, and prints what went wrong as before |
 
 ### Output Changes
 
@@ -496,15 +497,20 @@ so and the model is used all the same.
 
 | Exit | Meaning |
 |------|---------|
-| `0` | The command finished, or you closed the device picker without choosing |
-| `1` | The work ran and failed, such as an `ssh check` case, a `--probe-test`, or a broken dashboard session |
-| `2` | Bad usage, or something the command needs is missing, unreadable, or refused |
+| `0` | The command finished, or you closed the device picker without choosing. A comparison has a result for at least one engine |
+| `1` | The work ran and failed, such as an `ssh check` case, a `--probe-test`, a broken dashboard session, or a comparison with no result for any engine |
+| `2` | Bad usage, or something the command needs is missing, unreadable, or refused. A comparison could not run, or could not print its result |
 | `130` | `ssh check` was interrupted |
 
 When `devices`, `models`, or `engines` exits with `2`, the reason is on stderr and
-stdout stays empty, so a script never reads part of a list. `compare` exits with
-`0` once it prints a result; check the result for repetitions that failed, were
-void, or were not run. That holds even if its [receipt](#results) could not be
-saved: a script that needs the evidence should check that `result.json` is there,
-and stderr for anything else that is missing. [`ssh check`](#check-an-ssh-host)
-lists what each code means for its cases.
+stdout stays empty, so a script never reads part of a list.
+
+`compare` and `--vs` exit with `0` when at least one engine has a rate; check the
+result for engines without one, and for repetitions that failed, were void, or
+were not run. They exit with `1` when none has, including when you stopped the
+comparison or its probe was lost before any engine was done. What went wrong is
+then in the same table, JSON, and receipt as any result. Neither code says whether
+the [receipt](#results) could be saved: a script that needs the evidence should
+check that `result.json` is there, and stderr for anything else that is missing.
+
+[`ssh check`](#check-an-ssh-host) lists what each code means for its cases.

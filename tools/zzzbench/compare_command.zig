@@ -33,20 +33,24 @@ pub const View = enum { screen, table, json };
 /// `ssh:HOST`, which is staged. It serves one client at a time, so a
 /// comparison never shares its device with a dashboard.
 pub fn compareEngines(init: std.process.Init, argv0: []const u8, wanted: cli.Comparison, view: View) !cli.ExitStatus {
-    const workspace_path = try std.process.currentPathAlloc(init.io, init.gpa);
+    const workspace_path = std.process.currentPathAlloc(init.io, init.gpa) catch |err| {
+        tty.diag("zzzbench compare: cannot tell the current directory: {s}\n", .{@errorName(err)});
+        return .setup;
+    };
     defer init.gpa.free(workspace_path);
     const engine = host_engine.find(init, argv0, workspace_path, wanted.engine_bin) orelse return .setup;
     var opts = wanted;
     opts.engine_bin = engine.path;
     opts.engine_bin_override = engine.named;
-    runComparison(init, workspace_path, opts, view) catch |err| {
+    return runComparison(init, workspace_path, opts, view) catch |err| {
         reportError(err);
         return .setup;
     };
-    return .success;
 }
 
-fn runComparison(init: std.process.Init, workspace_path: []const u8, opts: cli.Comparison, view: View) !void {
+/// An error means that it could not run, or not print its result. The status says
+/// whether there is a number in that result.
+fn runComparison(init: std.process.Init, workspace_path: []const u8, opts: cli.Comparison, view: View) !cli.ExitStatus {
     const arena = init.arena.allocator();
     var prepared = try prepare.prepareComparison(init.gpa, arena, init.io, init.environ_map, workspace_path, opts);
     defer prepared.deinit();
@@ -64,6 +68,7 @@ fn runComparison(init: std.process.Init, workspace_path: []const u8, opts: cli.C
     };
     // After a screen too, which takes with it all that was on it.
     try printResult(init.io, result, receipt, if (view == .json) .json else .table);
+    return if (result.anyRate()) .success else .failed;
 }
 
 /// Runs the comparison behind a screen that shows it, and leaves the screen
@@ -342,6 +347,8 @@ const StandInProbe = struct {
     said: []const u8 = "",
     /// The first engine never answers.
     stalls: bool = false,
+    /// The programs that exit with 1 and no output.
+    failing: []const []const u8 = &.{},
     /// On a Linux device whose conditions are judged, the frames it sends
     /// around each engine's run, which takes no time. On an Android one, null,
     /// it sends none.
@@ -408,9 +415,12 @@ const StandInProbe = struct {
             if (reports != null) try probe.sendTelemetry(.{});
             try probe.sendEvent(.{ .kind = .accepted, .run_id = request.run_id });
             if (self.stalls and answer.len > 0) continue;
-            try probe.sendOutput(request.run_id, 0, .stdout, answer);
+            const fails = for (self.failing) |program| {
+                if (std.mem.eql(u8, command, program)) break true;
+            } else false;
+            if (!fails) try probe.sendOutput(request.run_id, 0, .stdout, answer);
             if (reports == .before_and_after) try probe.sendTelemetry(.{});
-            try probe.sendEvent(.{ .kind = .exited, .run_id = request.run_id });
+            try probe.sendEvent(.{ .kind = .exited, .run_id = request.run_id, .exit_code = @intFromBool(fails) });
         }
     }
 
@@ -645,6 +655,66 @@ test "a run on a Linux device counts however short it is, but not if its probe r
             try testing.expectEqual(@as(usize, if (reported) 0 else 4), std.mem.count(u8, text, reason));
         }
         try testing.expectEqual(reported, std.mem.indexOf(u8, result.stdout, "zzz                     128.00           32.00 ") != null);
+    }
+}
+
+test "a comparison exits with 1 when no engine has a result, and with 0 when one does" {
+    const testing = std.testing;
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const Case = struct { failing: []const []const u8, status: cli.ExitStatus };
+
+    for (std.enums.values(BuiltComparison.FrontEnd)) |front_end| {
+        for ([_]Case{
+            .{ .failing = &.{ "zzz", "llama-bench" }, .status = .failed },
+            .{ .failing = &.{"zzz"}, .status = .success },
+            .{ .failing = &.{"llama-bench"}, .status = .success },
+        }) |case| {
+            errdefer std.debug.print("with the {t} front end, expecting {t}\n", .{ front_end, case.status });
+            var comparison: BuiltComparison = try .init(arena, front_end);
+            defer comparison.deinit();
+            comparison.probe.failing = case.failing;
+            const thread = try std.Thread.spawn(.{}, StandInProbe.work, .{&comparison.probe});
+            const output = BuiltComparison.process.capture(testing.allocator, testing.io, comparison.argv, 10_000, &comparison.env);
+            thread.join();
+            const result = try output;
+            defer result.deinit(testing.allocator);
+            errdefer std.debug.print("{any}\n{s}\n{s}\n", .{ result.term, result.stdout, result.stderr });
+
+            try testing.expectEqual(null, comparison.probe.failure);
+            // Either way there is a table, a whole receipt and nothing on stderr.
+            const receipt = try std.fmt.allocPrint(arena, "\nreceipt  {s}\n", .{try comparison.receiptPath(arena)});
+            try testing.expect(std.mem.endsWith(u8, result.stdout, receipt));
+            try testing.expectEqual(2 * case.failing.len, std.mem.count(u8, result.stdout, "nonzero_exit"));
+            try testing.expectEqualStrings("", result.stderr);
+            try testing.expectEqual(@intFromEnum(case.status), result.term.exited);
+        }
+    }
+}
+
+test "a comparison that cannot start for want of a current directory exits with 2" {
+    const testing = std.testing;
+    const process = @import("process.zig");
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const exe = try std.Io.Dir.cwd().realPathFileAlloc(testing.io, @import("test_options").zzzbench_exe, arena);
+    const root = try tmp.dir.realPathFileAlloc(testing.io, ".", arena);
+
+    for ([_][]const []const u8{ &.{"compare"}, &.{} }) |command| {
+        const result = try process.capture(arena, testing.io, try std.mem.concat(arena, []const u8, &.{
+            &.{ "/bin/sh", "-c", "mkdir \"$1\" && cd \"$1\" && rmdir \"$1\" && shift && exec \"$@\"", "sh" },
+            &.{ try std.fs.path.join(arena, &.{ root, "gone" }), exe },
+            command,
+            &.{ "./probe.sock", "--vs", "llamacpp", "--model", "/m.gguf" },
+        }), 10_000, null);
+        errdefer std.debug.print("{any}\n{s}\n{s}\n", .{ result.term, result.stdout, result.stderr });
+        try testing.expectEqual(@intFromEnum(cli.ExitStatus.setup), result.term.exited);
+        try testing.expectEqualStrings("", result.stdout);
+        try testing.expectStringStartsWith(result.stderr, "zzzbench compare: cannot tell the current directory: ");
     }
 }
 

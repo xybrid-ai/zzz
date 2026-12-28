@@ -187,7 +187,7 @@ fn Repeated(comptime T: type, comptime max: usize) type {
 pub const ExitStatus = enum(u8) {
     success = 0,
     /// The work was done and its answer is a failure: a check that did not
-    /// hold, a run that broke off.
+    /// hold, a run that broke off, a comparison in which no engine has a rate.
     failed = 1,
     /// Nothing to answer with: bad usage, or something the command needs is
     /// missing, unreadable or refused.
