@@ -95,7 +95,7 @@ fn drawPicker(
     var canvas = tui.Canvas.init(out, theme.margin, theme.canvas_style);
     try canvas.home();
     if (v.too_small) return resizeHint(&canvas, v);
-    try header(&canvas, "select model");
+    try header(&canvas, v, "select model");
 
     // The two leading spaces are the cursor marker's column.
     var lw: std.Io.Writer = .fixed(&canvas.scratch);
@@ -216,7 +216,7 @@ pub fn renderCompareSearching() !void {
     var canvas = tui.Canvas.init(&out, theme.margin, theme.canvas_style);
     const v = view();
     try canvas.home();
-    if (!v.too_small) try header(&canvas, "compare devices");
+    if (!v.too_small) try header(&canvas, v, "compare devices");
     try canvas.writeRaw(theme.sub);
     const text = if (v.too_small) "Compare devices · Searching…" else theme.margin_pad ++ "Searching for connected devices…";
     try canvas.writeRaw(tui.cell.truncate(text, @as(usize, v.cols) -| 1));
@@ -235,7 +235,7 @@ pub fn renderComparePreparing(name: []const u8) !void {
 fn drawComparePreparing(name: []const u8, v: tui.Viewport, out: *std.Io.Writer) !void {
     var canvas = tui.Canvas.init(out, theme.margin, theme.canvas_style);
     try canvas.home();
-    if (!v.too_small) try header(&canvas, "compare devices");
+    if (!v.too_small) try header(&canvas, v, "compare devices");
     const width = if (v.too_small) @as(usize, v.cols) -| 1 else v.content_w;
     var safe: [512]u8 = undefined;
     var message: std.Io.Writer = .fixed(&canvas.scratch);
@@ -278,7 +278,7 @@ pub fn drawDeviceList(
     var canvas = tui.Canvas.init(out, theme.margin, theme.canvas_style);
     try canvas.home();
     if (v.too_small) return resizeHint(&canvas, v);
-    try header(&canvas, if (comparison_mode) "compare devices" else "select devices");
+    try header(&canvas, v, if (comparison_mode) "compare devices" else "select devices");
     if (comparison_mode) try compareIntro(&canvas, list.candidates, v.content_w);
     const columns = DeviceColumns.fit(v.content_w);
     try deviceHead(&canvas, columns);
@@ -607,7 +607,7 @@ fn drawParams(
     var canvas = tui.Canvas.init(out, theme.margin, theme.canvas_style);
     try canvas.home();
     if (v.too_small) return resizeHint(&canvas, v);
-    try header(&canvas, "run params");
+    try header(&canvas, v, "run params");
 
     const columns = paramColumns(policies.len, v.content_w);
     const shown_devices = columns - 1;
@@ -758,14 +758,24 @@ fn rightPadded(lw: *std.Io.Writer, text: []const u8, cells: usize) !void {
 
 const spinner = [_][]const u8{ "⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏" };
 
+/// Rows of the sync screen: the title, what is synced, the phase, its progress
+/// and the note, with a blank between each.
+const sync_rows: usize = 9;
+
+/// Not `resizeHint` where there is little room: no key is read, and what goes
+/// on here is said nowhere else. A terminal short of `sync_rows` gets the three
+/// rows in the middle, and one of a row or two the phase alone.
 fn drawSync(status: model_sync.Status, v: tui.Viewport, out: *std.Io.Writer) !void {
     var canvas = tui.Canvas.init(out, theme.margin, theme.canvas_style);
     try canvas.home();
-    try header(&canvas, "syncing model");
+    const rows = v.rowsOr(24);
+    const whole = rows >= sync_rows;
+    const content_w = theme.rowWidth(v);
+    const budget = theme.margin + content_w;
+    if (whole) try header(&canvas, v, "syncing model");
 
     var name: std.Io.Writer = .fixed(&canvas.scratch);
     try name.print("{s}{s}{s}", .{ theme.margin_pad, theme.text, theme.bold });
-    const content_w = theme.rowWidth(v);
     var text_buf: [512]u8 = undefined;
     try name.writeAll(tty.fitted(&text_buf, status.model, content_w));
     try name.writeAll(theme.reset);
@@ -774,8 +784,8 @@ fn drawSync(status: model_sync.Status, v: tui.Viewport, out: *std.Io.Writer) !vo
         try name.writeAll(tty.fitted(&text_buf, status.device, content_w));
         try name.writeAll(theme.reset);
     }
-    try canvas.row(tui.cell.truncate(name.buffered(), theme.margin + content_w));
-    try canvas.blank();
+    if (rows >= 3) try canvas.row(tui.cell.truncate(name.buffered(), budget));
+    if (whole) try canvas.blank();
 
     var phase: std.Io.Writer = .fixed(&canvas.scratch);
     try phase.print("{s}{s}{s} {s}{s}", .{
@@ -786,8 +796,12 @@ fn drawSync(status: model_sync.Status, v: tui.Viewport, out: *std.Io.Writer) !vo
         status.phase.label(),
     });
     try phase.writeAll(theme.reset);
-    try canvas.row(phase.buffered());
-    try canvas.blank();
+    if (rows < 3) {
+        try canvas.writeRaw(tui.cell.truncate(phase.buffered(), budget));
+        return canvas.finish();
+    }
+    try canvas.row(tui.cell.truncate(phase.buffered(), budget));
+    if (whole) try canvas.blank();
 
     var bar: std.Io.Writer = .fixed(&canvas.scratch);
     try bar.writeAll(theme.margin_pad);
@@ -807,7 +821,11 @@ fn drawSync(status: model_sync.Status, v: tui.Viewport, out: *std.Io.Writer) !vo
         // hash until it is done.
         try bar.print("{s}{Bi:.2}{s}", .{ theme.faint, status.total_bytes, theme.reset });
     }
-    try canvas.row(bar.buffered());
+    if (!whole) {
+        try canvas.writeRaw(tui.cell.truncate(bar.buffered(), budget));
+        return canvas.finish();
+    }
+    try canvas.row(tui.cell.truncate(bar.buffered(), budget));
     try canvas.blank();
 
     // No keys are listed: syncing blocks, and nothing reads the keyboard.
@@ -817,17 +835,17 @@ fn drawSync(status: model_sync.Status, v: tui.Viewport, out: *std.Io.Writer) !vo
         theme.faint,
         theme.reset,
     });
-    try canvas.writeRaw(note.buffered());
+    try canvas.writeRaw(tui.cell.truncate(note.buffered(), budget));
     try canvas.finish();
 }
 
-fn header(canvas: *tui.Canvas, title: []const u8) !void {
+fn header(canvas: *tui.Canvas, v: tui.Viewport, title: []const u8) !void {
     var lw: std.Io.Writer = .fixed(&canvas.scratch);
     try lw.print("{s}{s}", .{ theme.margin_pad, theme.bold });
     try title_bar.writeWordmark(&lw);
     try lw.print("{s} {s}·{s} {s}", .{ theme.reset, theme.sep, theme.sub, title });
     try lw.writeAll(theme.reset);
-    try canvas.row(lw.buffered());
+    try canvas.row(tui.cell.truncate(lw.buffered(), theme.margin + theme.rowWidth(v)));
     try canvas.blank();
 }
 
@@ -1247,6 +1265,23 @@ test "a sync frame names the phase, the model, and the device" {
     try std.testing.expect(std.mem.indexOf(u8, frame, "Example-0.8B") != null);
     try std.testing.expect(std.mem.indexOf(u8, frame, "PHONE01") != null);
     try std.testing.expect(std.mem.indexOf(u8, frame, "50%") != null);
+}
+
+test "a sync says what it is doing on a terminal of any size, and scrolls none" {
+    for ([_][2]u16{ .{ 120, 9 }, .{ 120, 8 }, .{ 40, 24 }, .{ 30, 4 }, .{ 56, 3 }, .{ 56, 2 }, .{ 30, 1 } }) |size| {
+        errdefer std.debug.print("{d}x{d}\n", .{ size[0], size[1] });
+        var buf: [frame_buf_size]u8 = undefined;
+        var out: std.Io.Writer = .fixed(&buf);
+        const v = tui.Viewport.fromWinsize(.{ .col = size[0], .row = size[1], .xpixel = 0, .ypixel = 0 }, theme.limits);
+        try drawSync(.{ .phase = .uploading, .model = "Sample-8B", .device = "PHONE01", .done_bytes = 3 << 40, .total_bytes = 4 << 40 }, v, &out);
+        try std.testing.expect(std.mem.count(u8, out.buffered(), "\n") < size[1]);
+        var rows = std.mem.splitScalar(u8, out.buffered(), '\n');
+        while (rows.next()) |row| try std.testing.expect(tui.cell.width(row) < size[0]);
+        try std.testing.expect(std.mem.indexOf(u8, out.buffered(), "uploading to the device") != null);
+        for ([_][]const u8{ "Sample-8B", "PHONE01", " 75%" }) |text| {
+            try std.testing.expectEqual(size[1] >= 3, std.mem.indexOf(u8, out.buffered(), text) != null);
+        }
+    }
 }
 
 test "a sync frame's names are cut to its row, and shown on a terminal of any size" {
