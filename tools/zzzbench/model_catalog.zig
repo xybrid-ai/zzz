@@ -747,11 +747,12 @@ test "a scan that runs out of memory fails rather than list fewer models" {
     try tmp.dir.createDirPath(io, "more");
     try tmp.dir.createDirPath(io, ".config/zzzbench");
     try tmp.dir.writeFile(io, .{ .sub_path = "fixtures/models/Demo-1B-Q4_0.gguf", .data = empty_gguf });
-    // Files that are not models are skipped, as is a second link to one.
+    // Files that are not models are skipped, as is a second link to one. That
+    // is under the later root: within one, the first name the system lists wins.
     try tmp.dir.writeFile(io, .{ .sub_path = "fixtures/models/truncated.gguf", .data = empty_gguf[0 .. empty_gguf.len - 1] });
     try tmp.dir.symLink(io, "nowhere.gguf", "fixtures/models/dangling.gguf", .{});
     try tmp.dir.writeFile(io, .{ .sub_path = "more/Demo-2B-Q8_0.gguf", .data = empty_gguf });
-    try tmp.dir.symLink(io, "Demo-2B-Q8_0.gguf", "more/again.gguf", .{});
+    try tmp.dir.symLink(io, "../fixtures/models/Demo-1B-Q4_0.gguf", "more/again.gguf", .{});
     try tmp.dir.writeFile(io, .{ .sub_path = ".config/zzzbench/config.toml", .data = "model_dirs = [\"~/more\"]\n" });
     const root = try tmp.dir.realPathFileAlloc(io, ".", std.testing.allocator);
     defer std.testing.allocator.free(root);
