@@ -412,6 +412,7 @@ saying so, or shown as it came:
 | A phone or SSH host that could not be set up | The name of an error, as in `device setup failed: AdbTimeout` | Says what to do about it, unless the message above it has |
 | `compare` with an engine it cannot use | The name of an error, as in `zzzbench compare: FileNotFound` | Names the engine, and `--engine-bin` |
 | `compare` with a run an engine does not support | Gave the reason twice | Gives it once |
+| `--reps`, `--threads`, or a token count that is too large | `requires a positive integer` | Names the largest number the option takes |
 | `--logos` when its output cannot be written, as on a full disk | `SocketError` | The reason, as in `NoSpaceLeft` |
 | DEL and the characters U+0080 to U+009F in `result.json`, `plan.json`, and the `--json` of `compare`, `devices`, `models`, `engines`, and `ssh check` | Written as they came | Written as `\u` escapes, which a JSON reader turns back into the same characters |
 | `devices` with a host such as `@pi` or `pi@` in `~/.ssh/config` or `ssh_hosts` | Listed, though ssh cannot reach it | Left out, and stderr says how many were |
