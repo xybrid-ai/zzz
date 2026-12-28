@@ -21,16 +21,16 @@ pub fn write(writer: *std.Io.Writer, result: result_mod.Result) std.Io.Writer.Er
         try tui.sanitize.write(writer, result.model_sha256);
     }
     try writer.print(
-        "\npolicy   {d} reps ({s}), warm-up {s}, {d} threads, pp{d}/tg{d}\n\n",
+        "\npolicy   {d} reps ({s}), warm-up {s}, {d} threads, ",
         .{
             result.policy.reps,
             result.policy.stat.label(),
             if (result.policy.warmup) "excluded" else "off",
             result.policy.threads,
-            result.policy.n_prompt,
-            result.policy.n_generate,
         },
     );
+    try writeWorkload(writer, result.policy.promptTokens(), result.policy.n_generate);
+    try writer.writeAll("\n\n");
     try writer.writeAll("engine           prefill tok/s   decode tok/s   vs baseline\n");
     for (result.arms) |arm| {
         try writeColumn(writer, arm.label, 16);
@@ -80,6 +80,13 @@ pub fn write(writer: *std.Io.Writer, result: result_mod.Result) std.Io.Writer.Er
     }
 }
 
+/// The tokens each engine was asked to process and then to generate, by the
+/// short names `llama-bench` has for them. `n_prompt` is null for text.
+pub fn writeWorkload(writer: *std.Io.Writer, n_prompt: ?u32, n_generate: u32) std.Io.Writer.Error!void {
+    if (n_prompt) |count| try writer.print("pp{d}/", .{count}) else try writer.writeAll("text prompt, ");
+    try writer.print("tg{d}", .{n_generate});
+}
+
 /// One line on how far the measured repetitions of `phase` lie apart.
 pub fn writeSpread(writer: *std.Io.Writer, phase: result_mod.Phase, stats: result_mod.Stats) std.Io.Writer.Error!void {
     try writer.print("  {s}: {d} measured, range {d:.2}–{d:.2} tok/s; spread ", .{
@@ -113,6 +120,18 @@ test "a table is byte for byte what it has been" {
     defer out.deinit();
     try write(&out.writer, fixture.result);
     try std.testing.expectEqualStrings(@embedFile("../testdata/comparison-table.txt"), out.written());
+}
+
+test "a table of a text prompt does not give a prompt length that was not used" {
+    const fixture = @import("fixture.zig");
+    var out: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer out.deinit();
+    var result = fixture.result;
+    result.policy.prompt_kind = .text;
+    try write(&out.writer, result);
+    const expected = try std.mem.replaceOwned(u8, std.testing.allocator, @embedFile("../testdata/comparison-table.txt"), "pp128/tg32", "text prompt, tg32");
+    defer std.testing.allocator.free(expected);
+    try std.testing.expectEqualStrings(expected, out.written());
 }
 
 test "text zzzbench did not write cannot drive the terminal from the table" {

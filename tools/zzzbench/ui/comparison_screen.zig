@@ -116,7 +116,8 @@ pub const View = struct {
     reps: u8 = 3,
     stat: []const u8 = "mean",
     threads: u32 = 0,
-    n_prompt: u32 = 0,
+    /// Null for a text prompt.
+    n_prompt: ?u32 = 0,
     n_generate: u32 = 0,
     arms: [max_arms]Arm = @splat(.{}),
     arm_count: usize = 0,
@@ -401,16 +402,16 @@ fn metaRow(canvas: *tui.Canvas, key: []const u8, value: []const u8, content_w: u
 fn policyRow(canvas: *tui.Canvas, v: View, content_w: usize) !void {
     const cells = content_w -| key_cells;
     var buf: [128]u8 = undefined;
-    var policy: []const u8 = "";
+    var policy: std.Io.Writer = .fixed(&buf);
     for ([_][]const u8{ "warm-up excluded, ", "" }) |warm_up| {
-        policy = try std.fmt.bufPrint(
-            &buf,
-            "{d} reps ({s}), {s}{d} threads, pp{d}/tg{d}",
-            .{ v.reps, v.stat, warm_up, v.threads, v.n_prompt, v.n_generate },
-        );
-        if (policy.len <= cells) break;
+        policy.end = 0;
+        try policy.print("{d} reps ({s}), {s}{d} threads, ", .{ v.reps, v.stat, warm_up, v.threads });
+        try table.writeWorkload(&policy, v.n_prompt, v.n_generate);
+        if (policy.end <= cells) break;
     }
-    try metaRow(canvas, "policy", wholeWords(policy, cells), content_w);
+    // Without the comma of what was cut off.
+    const shown = std.mem.trimEnd(u8, wholeWords(policy.buffered(), cells), ",");
+    try metaRow(canvas, "policy", shown, content_w);
 }
 
 /// The column a row's key stands in.

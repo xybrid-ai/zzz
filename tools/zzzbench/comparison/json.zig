@@ -58,8 +58,7 @@ pub fn writeResult(writer: *std.Io.Writer, result: result_mod.Result) std.Io.Wri
     try json.objectField("model_sha256");
     try tty.writeJson(&json, result.model_sha256);
 
-    try json.objectField("policy");
-    try json.write(result.policy);
+    try writePolicy(&json, result.policy);
 
     try json.objectField("conditions");
     try json.write(result.conditions.label());
@@ -179,8 +178,7 @@ pub fn writePlan(
     try tty.writeJson(&json, plan.model_path);
     try json.objectField("model_sha256");
     try tty.writeJson(&json, plan.model_sha256);
-    try json.objectField("policy");
-    try json.write(plan.policy);
+    try writePolicy(&json, plan.policy);
     try json.objectField("conditions");
     try json.write(plan.conditions.label());
     try json.objectField("manifest_sources");
@@ -243,6 +241,22 @@ pub fn writePlan(
     try json.endArray();
     try json.endObject();
     try writer.writeByte('\n');
+}
+
+/// `n_prompt` is null for a text prompt, whose length the engines work out.
+fn writePolicy(json: *std.json.Stringify, policy: plan_mod.Policy) std.Io.Writer.Error!void {
+    try json.objectField("policy");
+    try json.write(.{
+        .reps = policy.reps,
+        .warmup = policy.warmup,
+        .stat = policy.stat,
+        .threads = policy.threads,
+        .n_prompt = policy.promptTokens(),
+        .n_generate = policy.n_generate,
+        .timeout_ms = policy.timeout_ms,
+        .prompt_kind = policy.prompt_kind,
+        .kernel = policy.kernel,
+    });
 }
 
 /// A Raspberry Pi firmware's view of the run, or null where no frame
@@ -359,6 +373,36 @@ test "a result is recorded byte for byte, each phase under its own name" {
     defer out.deinit();
     try writeResult(&out.writer, fixture.result);
     try std.testing.expectEqualStrings(@embedFile("../testdata/comparison-fixture-result.json"), out.written());
+}
+
+test "a text prompt is recorded as one, without a prompt length that was not used" {
+    const fixture = @import("fixture.zig");
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var plan = fixture.plan;
+    plan.policy.prompt_kind = .text;
+    plan.policy.kernel = .scalar;
+    var plan_out: std.Io.Writer.Allocating = .init(arena);
+    try writePlan(&plan_out.writer, plan, &fixture.sources);
+    var result = fixture.result;
+    result.policy = plan.policy;
+    var result_out: std.Io.Writer.Allocating = .init(arena);
+    try writeResult(&result_out.writer, result);
+
+    const Case = struct { text: []const u8, synthetic: []const u8 };
+    for ([_]Case{
+        .{ .text = plan_out.written(), .synthetic = @embedFile("../testdata/comparison-plan.json") },
+        .{ .text = result_out.written(), .synthetic = @embedFile("../testdata/comparison-fixture-result.json") },
+    }) |case| {
+        var expected = case.synthetic;
+        for ([_][2][]const u8{
+            .{ "\"n_prompt\": 128", "\"n_prompt\": null" },
+            .{ "\"prompt_kind\": \"synthetic\"", "\"prompt_kind\": \"text\"" },
+            .{ "\"kernel\": \"auto\"", "\"kernel\": \"scalar\"" },
+        }) |pair| expected = try std.mem.replaceOwned(u8, arena, expected, pair[0], pair[1]);
+        try std.testing.expectEqualStrings(expected, case.text);
+    }
 }
 
 /// `value` is a string and holds `expected`. Reading it as a `[]const u8`

@@ -10,7 +10,9 @@
     "threads": 4,
     "n_prompt": 128,
     "n_generate": 32,
-    "timeout_ms": 300000
+    "timeout_ms": 300000,
+    "prompt_kind": "synthetic",
+    "kernel": "auto"
   },
   "conditions": "linux",
   "manifest_sources": [

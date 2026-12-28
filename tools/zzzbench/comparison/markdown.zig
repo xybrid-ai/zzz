@@ -21,12 +21,12 @@ pub fn write(out: *std.Io.Writer, result: result_mod.Result, missing: Missing) s
     try out.print("\n\nRun: `{x}`. {d} measured repetitions per engine; statistic: {s}. ", .{
         result.run_id, result.policy.reps, result.policy.stat.label(),
     });
-    try out.print("Warm-up: {s}. {d} threads, {d} prompt tokens, {d} generated tokens.\n\n", .{
+    try out.print("Warm-up: {s}. {d} threads, ", .{
         if (result.policy.warmup) "recorded and excluded" else "disabled",
         result.policy.threads,
-        result.policy.n_prompt,
-        result.policy.n_generate,
     });
+    if (result.policy.promptTokens()) |count| try out.print("{d} prompt tokens", .{count}) else try out.writeAll("a text prompt");
+    try out.print(", {d} generated tokens.\n\n", .{result.policy.n_generate});
     try conditions(out, result);
     try out.print("Commands, environment and available file digests: {s}. ", .{
         if (missing.plan) "not saved" else "[plan.json](plan.json)",
@@ -279,6 +279,18 @@ test "a report is byte for byte what it has been" {
     defer out.deinit();
     try write(&out.writer, fixture.result, .{});
     try std.testing.expectEqualStrings(@embedFile("../testdata/comparison-summary.md"), out.written());
+}
+
+test "a report of a text prompt does not give a prompt length that was not used" {
+    const fixture = @import("fixture.zig");
+    var out: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer out.deinit();
+    var result = fixture.result;
+    result.policy.prompt_kind = .text;
+    try write(&out.writer, result, .{});
+    const expected = try std.mem.replaceOwned(u8, std.testing.allocator, @embedFile("../testdata/comparison-summary.md"), " 128 prompt tokens,", " a text prompt,");
+    defer std.testing.allocator.free(expected);
+    try std.testing.expectEqualStrings(expected, out.written());
 }
 
 test "a report does not send its reader to what was not saved" {

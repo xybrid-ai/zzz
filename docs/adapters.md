@@ -169,7 +169,9 @@ Their raw rates remain available. The comparison table and `SUMMARY.md` explain
 withheld ratios. The interactive view leaves them blank. In `result.json` and
 `compare --json`, see `prefill_ratio_reason` and `decode_ratio_reason` and the
 per-repetition `prefill_work` and `decode_work` fields for reported evidence.
-Unknown values remain null. A ratio checks the available phase information,
+Unknown values remain null. `policy.prompt_kind` is `text` for a run with explicit
+prompt text, and `policy.n_prompt` is then null, since each engine encodes the text
+to a length of its own. A ratio checks the available phase information,
 without certifying identical tokenization or internal warmup behavior.
 
 Document tokenization, context depth, warmup behavior, threads, and what time the

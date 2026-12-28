@@ -413,6 +413,8 @@ text was lost, cut without saying so, or shown as it came:
 | `compare` with an engine it cannot use | The name of an error, as in `zzzbench compare: FileNotFound` | Names the engine, and `--engine-bin` |
 | `compare` with a run an engine does not support | Gave the reason twice | Gives it once |
 | `--reps`, `--threads`, or a token count that is too large | `requires a positive integer` | Names the largest number the option takes |
+| A comparison with `--prompt`, which [some adapters](adapters.md#fields-and-templates) take | Gave the length of the synthetic prompt, which was not used, as in `pp16/tg32` and `"n_prompt": 16` | The table, `SUMMARY.md`, and the screen say `text prompt`, and `policy.n_prompt` is null in `result.json`, `plan.json`, and `compare --json` |
+| `policy` in the same JSON | Did not say what the prompt was, nor the `--kernel` asked for | Ends with two more fields: `prompt_kind`, which is `synthetic` or `text`, and `kernel` |
 | `--logos` when its output cannot be written, as on a full disk | `SocketError` | The reason, as in `NoSpaceLeft` |
 | DEL and the characters U+0080 to U+009F in `result.json`, `plan.json`, and the `--json` of `compare`, `devices`, `models`, `engines`, and `ssh check` | Written as they came | Written as `\u` escapes, which a JSON reader turns back into the same characters |
 | A name or path that is not valid UTF-8, in the same JSON | An array of numbers where a string belongs | Always a string, with U+FFFD for each byte that is not UTF-8. Such a path [does not name its file exactly](#results) |

@@ -164,14 +164,7 @@ pub fn prepareComparison(
         .host => workspace_path,
     };
 
-    const policy: plan_mod.Policy = .{
-        .reps = opts.reps,
-        .warmup = true,
-        .stat = opts.stat,
-        .threads = opts.workload.policy().threads,
-        .n_prompt = opts.workload.n_prompt,
-        .n_generate = opts.workload.n_generate,
-    };
+    const policy = policyOf(opts);
     const arms = try arena.alloc(plan_mod.ArmPlan, 1 + opts.comparators.len);
     const sources = try arena.alloc([]const u8, arms.len);
     const engine_ids = try arena.alloc([]const u8, arms.len);
@@ -195,7 +188,7 @@ pub fn prepareComparison(
             .n_prompt = policy.n_prompt,
             .n_generate = policy.n_generate,
             .prompt = opts.workload.prompt,
-            .kernel = opts.workload.kernel.label(),
+            .kernel = policy.kernel.label(),
             .workspace = workspace,
         });
     }
@@ -256,6 +249,30 @@ pub fn prepareComparison(
         .receipt_root = receipt_root,
         .stamp = stamp,
     };
+}
+
+/// What `opts` ask of every engine alike.
+fn policyOf(opts: cli.Comparison) plan_mod.Policy {
+    return .{
+        .reps = opts.reps,
+        .warmup = true,
+        .stat = opts.stat,
+        .threads = opts.workload.policy().threads,
+        .n_prompt = opts.workload.n_prompt,
+        .n_generate = opts.workload.n_generate,
+        .prompt_kind = if (opts.workload.prompt.len > 0) .text else .synthetic,
+        .kernel = opts.workload.kernel,
+    };
+}
+
+test "a policy says whether the prompt was typed, and which kernel was asked for" {
+    const typed = policyOf(.{ .model = "m", .workload = .{ .prompt = "Explain gravity", .n_prompt = 512, .kernel = .scalar } });
+    try std.testing.expectEqual(null, typed.promptTokens());
+    try std.testing.expectEqual(.scalar, typed.kernel);
+    // An empty prompt asks for none.
+    const synthetic = policyOf(.{ .model = "m", .workload = .{ .prompt = "", .n_prompt = 512 } });
+    try std.testing.expectEqual(512, synthetic.promptTokens());
+    try std.testing.expectEqual(.auto, synthetic.kernel);
 }
 
 /// Prepares a comparison on a probe that is not there, with the user's engines

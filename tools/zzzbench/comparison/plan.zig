@@ -3,6 +3,7 @@
 
 const std = @import("std");
 const engine_manifest = @import("../engine_manifest.zig");
+const run_policy = @import("../run_policy.zig");
 
 pub const Stat = enum {
     mean,
@@ -21,6 +22,10 @@ pub const Stat = enum {
 pub const reps_max: u8 = 16;
 pub const arms_max: usize = 8;
 
+/// What the engines are given to continue: a sequence of tokens of their own
+/// making, `n_prompt` of them, or text someone typed.
+pub const PromptKind = enum { synthetic, text };
+
 pub const Policy = struct {
     reps: u8 = 3,
     warmup: bool = true,
@@ -30,6 +35,18 @@ pub const Policy = struct {
     n_generate: u32 = 32,
     /// Enforced on the device, per repetition.
     timeout_ms: u32 = 300_000,
+    prompt_kind: PromptKind = .synthetic,
+    kernel: run_policy.Kernel = .auto,
+
+    /// How many tokens each engine is asked to process before it generates.
+    /// Null for text, which every engine encodes in its own way: `n_prompt`
+    /// then says nothing about the run.
+    pub fn promptTokens(self: Policy) ?u32 {
+        return switch (self.prompt_kind) {
+            .synthetic => self.n_prompt,
+            .text => null,
+        };
+    }
 };
 
 /// Only the built-in synthetic invocations have known phase boundaries

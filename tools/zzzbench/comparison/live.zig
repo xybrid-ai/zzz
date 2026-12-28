@@ -57,7 +57,7 @@ pub const LiveComparison = struct {
         self.view.reps = plan.policy.reps;
         self.view.stat = plan.policy.stat.label();
         self.view.threads = plan.policy.threads;
-        self.view.n_prompt = plan.policy.n_prompt;
+        self.view.n_prompt = plan.policy.promptTokens();
         self.view.n_generate = plan.policy.n_generate;
         self.view.arm_count = @min(plan.arms.len, comparison_screen.max_arms);
         self.showReceipt();
@@ -223,6 +223,24 @@ test "the finished screen is byte for byte what it has been" {
     defer out.deinit();
     try comparison_screen.draw(view, .{ .cols = 100, .rows = 30, .content_w = 92 }, &out.writer);
     try testing.expectEqualStrings(@embedFile("../testdata/comparison-screen.golden"), out.written());
+}
+
+test "the screen of a text prompt does not give a prompt length that is not used" {
+    var receipt: receipt_mod.Receipt = .{ .gpa = testing.allocator, .io = testing.io, .root = "", .engine_ids = &.{} };
+    var plan = fixture.plan;
+    plan.policy.prompt_kind = .text;
+    var live: LiveComparison = .{ .io = testing.io, .receipt = &receipt };
+    live.seed(plan);
+    // The usual width, and the least the layout is drawn for: that has no room
+    // for the generated tokens.
+    for ([_]u16{ 100, 56 }, [_][]const u8{ "4 threads, text prompt, tg32\x1b", "4 threads, text prompt\x1b" }) |cols, expected| {
+        var out: std.Io.Writer.Allocating = .init(testing.allocator);
+        defer out.deinit();
+        try comparison_screen.draw(live.snapshot(), .{ .cols = cols, .rows = 30, .content_w = cols - 5 }, &out.writer);
+        errdefer std.debug.print("{d} columns\n{s}\n", .{ cols, out.written() });
+        try testing.expect(std.mem.indexOf(u8, out.written(), expected) != null);
+        try testing.expectEqual(null, std.mem.indexOf(u8, out.written(), "pp128"));
+    }
 }
 
 test "a run's screen says from its start that the receipt is lost, and nothing while it is not" {
