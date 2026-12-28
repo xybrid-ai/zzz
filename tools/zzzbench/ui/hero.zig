@@ -373,7 +373,13 @@ pub fn render(canvas: *tui.Canvas, m: Metrics, view: View, ui: *UiState) !void {
 
         if (r >= m.left_top) {
             try tui.cell.padTo(&lw, m.leftX());
-            try writeLeftRow(&lw, m, view, ui, r - m.left_top, num, num_color);
+            var left_buf: [tui.scratch_len]u8 = undefined;
+            var left: std.Io.Writer = .fixed(&left_buf);
+            try writeLeftRow(&left, m, view, ui, r - m.left_top, num, num_color);
+            // A longer one would push the chart out of its column.
+            const kept = tui.cell.truncate(left.buffered(), m.left_w);
+            try lw.writeAll(kept);
+            if (kept.len < left.buffered().len) try lw.writeAll(theme.reset);
         }
 
         var lane_idx: usize = 0;
@@ -389,8 +395,7 @@ pub fn render(canvas: *tui.Canvas, m: Metrics, view: View, ui: *UiState) !void {
         }
 
         if (m.plate_side == .right) try writePlateRow(&lw, m, view, r);
-        // Counts and rates have no width worth assuming, and a row wider
-        // than the terminal wraps. One that fits is passed through whole.
+        // A lane's caption can be wider than the narrowest chart.
         try canvas.row(tui.cell.truncate(lw.buffered(), theme.margin + m.content_w));
     }
 }
@@ -518,6 +523,9 @@ fn fitsReservation(s: []const u8) bool {
     return tui.bigtext.measure(s, 1) <= tui.bigtext.measure(number_template, 1);
 }
 
+/// One row of the left column, into a buffer of its own. `render` cuts it to
+/// `left_w`, so what may not fit is left out here: a number cut short reads as
+/// another number.
 fn writeLeftRow(
     lw: anytype,
     m: Metrics,
@@ -540,13 +548,13 @@ fn writeLeftRow(
         return;
     }
 
-    if (lr == m.statsRow()) return writeRunStats(lw, view);
+    if (lr == m.statsRow()) return writeRunStats(lw, view, m.left_w);
     if (lr == m.actionRow()) {
-        if (view.running) return writeProgress(lw, view.engine, m.left_w -| 12);
+        if (view.running) return writeProgress(lw, view.engine, m.left_w);
         return writeIdleHint(lw, view.frame, view.needs_model);
     }
     if (lr == m.compareRow() and m.compare_rows == 1) {
-        return writeCompare(lw, view.engine, view.compare.?);
+        return writeCompare(lw, view.engine, view.compare.?, m.left_w);
     }
 }
 
@@ -580,21 +588,19 @@ fn writeHeadlineCaption(lw: anytype, view: View, ui: *UiState) !void {
 }
 
 /// The two measurements the headline rate is derived from, so a reader can
-/// divide one by the other and get it back.
+/// divide one by the other and get it back, and the prefill rate where `cells`
+/// leave room for it.
 ///
 /// There is no peak rate to show: the engine reports a running average, whose
 /// maximum is only what it reached while the run was still short.
-fn writeRunStats(lw: anytype, view: View) !void {
+fn writeRunStats(lw: anytype, view: View, cells: usize) !void {
     const progress = view.engine.progress;
     if (progress.state() == .never_ran) return;
     if (progress.state() == .failed) {
         if (progress.producedTokens() > 0) {
-            try lw.print(" {s}stopped after {d} tok · {d:.2} s{s}", .{
-                theme.faint,
-                progress.producedTokens(),
-                progress.elapsedSeconds(),
-                theme.reset,
-            });
+            try lw.print(" {s}stopped after {d} tok", .{ theme.faint, progress.producedTokens() });
+            try writeWhole(lw, cells, " · {d:.2} s", .{progress.elapsedSeconds()});
+            try lw.writeAll(theme.reset);
         } else {
             try lw.print(" {s}the engine produced no tokens{s}", .{ theme.faint, theme.reset });
         }
@@ -609,17 +615,28 @@ fn writeRunStats(lw: anytype, view: View) !void {
         theme.sub, progress.elapsedSeconds(), theme.label,
     });
     if (engine_mod.validTokS(progress.prefill_tok_s)) {
-        try lw.print(" · prefill {s}{d:.1}{s}", .{ theme.sub, progress.prefill_tok_s, theme.label });
+        try writeWhole(lw, cells, " · prefill {s}{d:.1}{s}", .{ theme.sub, progress.prefill_tok_s, theme.label });
     }
     try lw.writeAll(theme.reset);
 }
 
-/// Token progress bar; width follows the hero column.
-fn writeProgress(lw: anytype, engine: engine_mod.Engine, width: usize) !void {
+/// Adds to the row in `lw`, or nothing when that would make it wider than
+/// `cells`.
+fn writeWhole(lw: anytype, cells: usize, comptime fmt: []const u8, args: anytype) !void {
+    var buf: [128]u8 = undefined;
+    const text = try std.fmt.bufPrint(&buf, fmt, args);
+    if (tui.cell.width(lw.buffered()) + tui.cell.width(text) <= cells) try lw.writeAll(text);
+}
+
+/// Token progress bar, and the count behind it, in `cells`. The bar has the
+/// same length from the first token to the last, and gives up some of it only
+/// for a count of more than ten cells.
+fn writeProgress(lw: anytype, engine: engine_mod.Engine, cells: usize) !void {
     const progress = engine.progress;
     if (progress.tokens_total > 0) {
-        const bar_w: usize = @max(width, 20);
         const done = @min(progress.token_index, progress.tokens_total);
+        const count_w: usize = 2 * std.fmt.count("{d}", .{progress.tokens_total}) + 1;
+        const bar_w = cells -| (2 + @max(count_w, 10));
         const filled = @as(usize, done) * bar_w / @as(usize, progress.tokens_total);
         try lw.print(" {s}", .{theme.accent});
         var i: usize = 0;
@@ -648,18 +665,20 @@ fn writeIdleHint(lw: anytype, frame: *const proto.TelemetryFrame, needs_model: b
     try lw.writeAll(theme.reset);
 }
 
-/// `vs NAME N tok/s · R×`, for the engine `--compare` names. A failed run has
-/// no rate to give a ratio of.
-fn writeCompare(lw: anytype, engine: engine_mod.Engine, c: engine_mod.Engine) !void {
-    var name_buf: [4 * theme.limits.max_cols]u8 = undefined;
-    try lw.print(" {s}vs {s}", .{ theme.faint, tty.fitted(&name_buf, c.name, theme.limits.max_cols) });
-    try lw.print(" {d:.2} tok/s", .{c.tok_s});
+/// `vs NAME N tok/s · R×`, for the engine `--compare` names, whose name gets
+/// the `cells` the figures leave. A failed run has no rate to give a ratio of.
+fn writeCompare(lw: anytype, engine: engine_mod.Engine, c: engine_mod.Engine, cells: usize) !void {
+    var figures_buf: [160]u8 = undefined;
+    var figures: std.Io.Writer = .fixed(&figures_buf);
+    try figures.print(" {d:.2} tok/s", .{c.tok_s});
     if (engine.progress.state() != .failed and engine_mod.validTokS(c.tok_s) and engine_mod.validTokS(engine.tok_s)) {
         // Two rates can still be too far apart for their ratio to be finite.
         const ratio = engine.tok_s / c.tok_s;
-        if (std.math.isFinite(ratio)) try lw.print("{s} · {d:.2}×", .{ theme.sub, ratio });
+        if (std.math.isFinite(ratio)) try figures.print("{s} · {d:.2}×", .{ theme.sub, ratio });
     }
-    try lw.writeAll(theme.reset);
+    var name_buf: [4 * left_w_max]u8 = undefined;
+    const name_w = cells -| (" vs ".len + tui.cell.width(figures.buffered()));
+    try lw.print(" {s}vs {s}{s}{s}", .{ theme.faint, tty.fitted(&name_buf, c.name, name_w), figures.buffered(), theme.reset });
 }
 
 test "measure bottom-aligns the left column against the last baseline" {
@@ -836,7 +855,7 @@ test "the compare line shows a ratio only when two rates give a finite one" {
     }) |case| {
         var buf: [256]u8 = undefined;
         var w: std.Io.Writer = .fixed(&buf);
-        try writeCompare(&w, .{ .name = "zzz", .tok_s = case.engine }, .{ .name = "other", .tok_s = case.compare });
+        try writeCompare(&w, .{ .name = "zzz", .tok_s = case.engine }, .{ .name = "other", .tok_s = case.compare }, left_w_max);
         const line = w.buffered();
         if (case.ratio) |ratio| {
             try std.testing.expect(std.mem.indexOf(u8, line, ratio) != null);
@@ -849,9 +868,121 @@ test "the compare line shows a ratio only when two rates give a finite one" {
 test "a compare engine's name of any length leaves its row to be drawn" {
     var buf: [row_buf_len]u8 = undefined;
     var w: std.Io.Writer = .fixed(&buf);
-    try writeCompare(&w, .{ .name = "zzz", .tok_s = 30 }, .{ .name = "\x1b[31m" ++ "x" ** row_buf_len, .tok_s = 20 });
+    try writeCompare(&w, .{ .name = "zzz", .tok_s = 30 }, .{ .name = "\x1b[31m" ++ "x" ** row_buf_len, .tok_s = 20 }, left_w_max);
     try std.testing.expect(std.mem.indexOf(u8, w.buffered(), "vs ?[31mxxx") != null);
     try std.testing.expect(std.mem.indexOf(u8, w.buffered(), "x 20.00 tok/s") != null);
+}
+
+test "the chart starts in its own column whatever the row to its left holds" {
+    const frame = proto.sentinelFrame(0);
+    const series: Series = .{};
+    var ui: UiState = .{};
+    var engine: engine_mod.Engine = .{ .name = "zzz", .tok_s = 30 };
+    engine.progress = .{ .have_report = true, .phase = engine_mod.phase_done, .token_index = 60, .decode_tok_s = 30, .elapsed_ns = 2_000_000_000 };
+    const names = [_][]const u8{
+        "",
+        "llama.cpp",
+        "x" ** 18,
+        "x" ** 19,
+        "x" ** 40,
+        "x" ** 200,
+        "模" ** 20,
+        "模" ** 200,
+        "e\u{301}" ** 400,
+        "\x1b[31m" ** 40,
+    };
+    // Terminals of 80, 132 and 200 columns.
+    for ([_]usize{ 75, 127, 195 }) |content_w| {
+        const m = measure(.{ .content_w = content_w, .chart_rows = 13, .term_rows = 47, .show_compare = true });
+        try std.testing.expect(m.chart_w > 0);
+        for (names) |name| {
+            var buf: [64 * 1024]u8 = undefined;
+            var out: std.Io.Writer = .fixed(&buf);
+            var canvas = tui.Canvas.init(&out, theme.margin, theme.canvas_style);
+            try render(&canvas, m, .{
+                .frame = &frame,
+                .tok_lane = &series,
+                .prime_lane = &series,
+                .engine = engine,
+                .compare = .{ .name = name, .tok_s = 25 },
+                .running = false,
+            }, &ui);
+            // The line stands beside the axis of the last lane.
+            const line_end = std.mem.trimEnd(u8, out.buffered(), "\n");
+            const line = line_end[std.mem.lastIndexOfScalar(u8, line_end, '\n').? + 1 ..];
+            errdefer std.debug.print("{d} cells: {s}\n", .{ content_w, line });
+            try std.testing.expect(std.mem.indexOf(u8, line, " 25.00 tok/s") != null);
+            try std.testing.expect(std.mem.indexOf(u8, line, " · 1.20×") != null);
+            try std.testing.expectEqual(m.chartX(), tui.cell.width(line[0..std.mem.indexOf(u8, line, "─").?]));
+            try std.testing.expectEqual(theme.margin + content_w, tui.cell.width(line));
+        }
+    }
+}
+
+test "a long run leaves out words and bar before part of a number" {
+    const frame = proto.sentinelFrame(0);
+    const series: Series = .{};
+    var ui: UiState = .{};
+    const m = measure(.{ .content_w = 75, .chart_rows = 13, .term_rows = 47, .show_compare = false });
+    try std.testing.expectEqual(@as(usize, 40), m.left_w);
+    const Case = struct { tokens: u32, total: u32, elapsed_ns: u64 = 123_450_000_000, prefill: f32, stats: []const u8, stopped: []const u8, count: []const u8 };
+    for ([_]Case{
+        .{ .tokens = 30, .total = 60, .prefill = 96.4, .stats = " 30 tok · 123.45 s · prefill 96.4", .stopped = " stopped after 30 tok · 123.45 s", .count = " 30/60" },
+        // The first is as wide as the column, the second a cell wider.
+        .{ .tokens = 1024, .total = 2048, .prefill = 1_234_567.5, .stats = " 1024 tok · 123.45 s · prefill 1234567.5", .stopped = " stopped after 1024 tok · 123.45 s", .count = " 1024/2048" },
+        .{ .tokens = 1024, .total = 2048, .prefill = 12_345_678, .stats = " 1024 tok · 123.45 s", .stopped = " stopped after 1024 tok · 123.45 s", .count = " 1024/2048" },
+        .{ .tokens = 12_345, .total = 20_000, .prefill = 96.4, .stats = " 12345 tok · 123.45 s · prefill 96.4", .stopped = " stopped after 12345 tok · 123.45 s", .count = " 12345/20000" },
+        .{
+            .tokens = std.math.maxInt(u32),
+            .total = std.math.maxInt(u32),
+            .elapsed_ns = std.math.maxInt(u64),
+            .prefill = std.math.floatMax(f32),
+            .stats = " 4294967295 tok · 18446744073.71 s",
+            .stopped = " stopped after 4294967295 tok",
+            .count = " 4294967295/4294967295",
+        },
+    }) |case| {
+        var view: View = .{
+            .frame = &frame,
+            .tok_lane = &series,
+            .prime_lane = &series,
+            .engine = .{ .name = "zzz", .tok_s = 30, .progress = .{
+                .have_report = true,
+                .phase = engine_mod.phase_decode,
+                .token_index = case.tokens,
+                .tokens_total = case.total,
+                .decode_tok_s = 30,
+                .prefill_tok_s = case.prefill,
+                .elapsed_ns = case.elapsed_ns,
+            } },
+            .compare = null,
+            .running = true,
+        };
+        var rows: [3][tui.scratch_len]u8 = undefined;
+        const stats_row = try leftRowText(&rows[0], m, view, &ui, m.statsRow());
+        try std.testing.expectEqualStrings(case.stats, stats_row);
+        const progress_row = try leftRowText(&rows[1], m, view, &ui, m.actionRow());
+        try std.testing.expect(std.mem.endsWith(u8, progress_row, case.count));
+        view.engine.progress.markFailed();
+        const stopped_row = try leftRowText(&rows[2], m, view, &ui, m.statsRow());
+        try std.testing.expectEqualStrings(case.stopped, stopped_row);
+        for ([_][]const u8{ stats_row, progress_row, stopped_row }) |row| try std.testing.expect(tui.cell.width(row) <= m.left_w);
+    }
+}
+
+/// Row `lr` of the left column without its colours, in `buf`.
+fn leftRowText(buf: []u8, m: Metrics, view: View, ui: *UiState, lr: usize) ![]const u8 {
+    var coloured: [tui.scratch_len]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&coloured);
+    try writeLeftRow(&w, m, view, ui, lr, "", "");
+    var plain: std.Io.Writer = .fixed(buf);
+    var rest: []const u8 = w.buffered();
+    while (rest.len > 0) {
+        const unit = tui.cell.step(rest);
+        if (rest[0] != 0x1b) try plain.writeAll(rest[0..unit.bytes]);
+        rest = rest[unit.bytes..];
+    }
+    return plain.buffered();
 }
 
 test "the tokens and seconds on screen divide back into the headline" {
@@ -878,7 +1009,7 @@ test "the tokens and seconds on screen divide back into the headline" {
         .engine = engine,
         .compare = null,
         .running = true,
-    });
+    }, left_w_min);
     const text = w.buffered();
     try std.testing.expect(std.mem.indexOf(u8, text, "30 tok") != null);
     try std.testing.expect(std.mem.indexOf(u8, text, "2.43 s") != null);
@@ -903,7 +1034,7 @@ test "nothing is claimed before a run has happened" {
         .compare = null,
         .running = false,
     };
-    try writeRunStats(&w, view);
+    try writeRunStats(&w, view, left_w_min);
     // The rate of `--engine zzz:20.41` is not a measurement.
     try std.testing.expectEqual(@as(usize, 0), w.buffered().len);
 

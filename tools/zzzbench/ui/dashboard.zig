@@ -1083,15 +1083,18 @@ fn renderedRowCount(rendered: []const u8) usize {
     return std.mem.count(u8, rendered, "\n") + 1;
 }
 
+/// Whether a frame only says that its terminal is too small.
+fn isTooSmall(rendered: []const u8) bool {
+    return std.mem.indexOf(u8, rendered, "too small") != null or std.mem.indexOf(u8, rendered, "need ≥") != null;
+}
+
 /// Assert a frame stays inside the viewport it was drawn for. A row wider than
 /// the terminal wraps, and a frame taller than it scrolls the header away,
 /// which a redraw from `[H` never brings back.
 fn expectFits(rendered: []const u8, cols: u16, rows: u16, content_w: usize, label: []const u8) !void {
     // Rows end at the content's edge, which leaves the gutter free. Only the
     // too-small message may use the whole width of the terminal.
-    const too_small = std.mem.indexOf(u8, rendered, "too small") != null or
-        std.mem.indexOf(u8, rendered, "need ≥") != null;
-    const budget: usize = if (too_small) cols else @min(cols, theme.margin + content_w);
+    const budget: usize = if (isTooSmall(rendered)) cols else @min(cols, theme.margin + content_w);
 
     var line_count: usize = 0;
     var it = std.mem.splitScalar(u8, rendered, '\n');
@@ -1221,6 +1224,8 @@ fn sweepViewport(viewport: usize, exhaustive: bool) !usize {
 
     // One for every branch of `formatRate`, the clamp included.
     const rates = [_]f32{ 0, 9.87, 12.34, 123.4, 1234, 999_999 };
+    // By turns, as the rates go: the name is what the user types.
+    const compare_names = [_][]const u8{ "llama.cpp", "llama.cpp-b0000-a-build-of-forty-letters", "推理引擎推理引擎推理引擎推理引擎" };
 
     const flashes = [_]?[]const u8{
         null,
@@ -1239,7 +1244,6 @@ fn sweepViewport(viewport: usize, exhaustive: bool) !usize {
         .decode_tok_s = 12.34,
         .prefill_tok_s = 96.4,
     };
-    const compare = engine_mod.Engine{ .name = "llama.cpp", .tok_s = 25.0 };
 
     // No plate and every placement of one, in both art formats. With them the
     // output panel: off, empty, and full with the gap warning.
@@ -1309,7 +1313,8 @@ fn sweepViewport(viewport: usize, exhaustive: bool) !usize {
     for ([_]usize{ 0, all_peers.len }) |peer_count| {
         for ([_]bool{ true, false }) |is_running| {
             for ([_]bool{ true, false }) |with_compare| {
-                for (rates) |rate| for (flashes) |flash| {
+                for (rates, 0..) |rate, rate_index| for (flashes) |flash| {
+                    const compare: engine_mod.Engine = .{ .name = compare_names[rate_index % compare_names.len], .tok_s = 25.0 };
                     var engine = running;
                     engine.tok_s = rate;
                     if (!is_running) engine.progress.phase = engine_mod.phase_done;
@@ -1343,6 +1348,10 @@ fn sweepViewport(viewport: usize, exhaustive: bool) !usize {
                             .{ cols, rows, peer_count, is_running, with_compare, rate, flash != null, @tagName(plate.at), @tagName(multi) },
                         ) catch "case";
                         try expectFits(out.buffered(), cols, rows, view.content_w, label);
+                        if (with_compare and multi == .bands and !isTooSmall(out.buffered())) {
+                            errdefer std.debug.print("{s}: no rate to compare with\n", .{label});
+                            try std.testing.expect(std.mem.indexOf(u8, out.buffered(), " 25.00 tok/s") != null);
+                        }
                     };
                 };
             }
