@@ -389,7 +389,8 @@ const StandInProbe = struct {
         while (true) {
             var request: proto.ExecRequest.Decoded = undefined;
             probe.readRequest(&request) catch |err| switch (err) {
-                error.ClientGone => return,
+                // Whatever is left over was no request.
+                error.ClientGone => return if (probe.pos == 0) {} else error.Desync,
                 else => return err,
             };
             const command = std.fs.path.basename(request.argv()[0]);
@@ -621,6 +622,43 @@ test "both front ends say what the receipt lacks when stdout has gone away" {
         try testing.expectEqual(@intFromEnum(cli.ExitStatus.setup), try comparison.run(true, &said));
         const root = try comparison.receiptPath(arena);
         try testing.expectEqualStrings(try std.fmt.allocPrint(arena, spoiled ++ "zzzbench compare: WriteFailed\n", .{root}), said.written());
+    }
+}
+
+test "a probe is sent requests and nothing else when a comparison starts without one of its streams" {
+    const testing = std.testing;
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const Case = struct { closing: []const u8, prints: bool };
+
+    for ([_]View{ .screen, .table, .json }) |view| {
+        for ([_]Case{
+            .{ .closing = "0<&-", .prints = true },
+            .{ .closing = "1>&-", .prints = false },
+            .{ .closing = "2>&-", .prints = true },
+            .{ .closing = "0<&- 1>&- 2>&-", .prints = false },
+        }) |case| {
+            errdefer std.debug.print("with {s} and the {t} view\n", .{ case.closing, view });
+            var comparison: BuiltComparison = try .init(arena, if (view == .screen) .screen else .headless);
+            defer comparison.deinit();
+            // So that there is something to say on stderr too.
+            comparison.probe.runs = comparison.runs;
+            const thread = try std.Thread.spawn(.{}, StandInProbe.work, .{&comparison.probe});
+            const output = BuiltComparison.process.capture(testing.allocator, testing.io, try std.mem.concat(arena, []const u8, &.{
+                &.{ "/bin/sh", "-c", try std.fmt.allocPrint(arena, "exec \"$0\" \"$@\" {s}", .{case.closing}) },
+                comparison.argv,
+                if (view == .json) &.{"--json"} else &.{},
+            }), 10_000, &comparison.env);
+            thread.join();
+            const result = try output;
+            defer result.deinit(testing.allocator);
+            errdefer std.debug.print("{any}\n{s}\n{s}\n", .{ result.term, result.stdout, result.stderr });
+
+            try testing.expectEqual(null, comparison.probe.failure);
+            try testing.expectEqual(@intFromEnum(@as(cli.ExitStatus, if (case.prints) .success else .setup)), result.term.exited);
+            try testing.expectEqual(case.prints, result.stdout.len > 0);
+        }
     }
 }
 

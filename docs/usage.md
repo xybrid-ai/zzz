@@ -404,6 +404,8 @@ with exit status `2`, and a few other command lines have changed:
 | `zzzbench ssh check @pi --json` printed a report of a check that could not run | Give the user too, or leave out the `@`: `zzzbench ssh check pi --json`. `@pi`, `pi@`, and a host with control characters or invalid UTF-8 are refused in any endpoint |
 | `ZZZBENCH_RUNS_DIR=DIR zzzbench compare ...` exited with `2` and ran nothing when it could not create its receipt in `DIR` | Runs, prints its numbers, and [exits](#exit-codes) as it would with a receipt; a script that needs one checks for it: `ls DIR/*/result.json` |
 | `zzzbench compare ...` exited with `0` when no engine had a result | Exits with `1`, and prints what went wrong as before |
+| `zzzbench compare ... >&-`, which has no stdout, sent its numbers to the probe and exited with `0` | Sends the probe nothing but requests, and exits with `2` |
+| `zzzbench --help` and the dashboard exited with `1` and an error trace when stdout could not be written, as on a full disk | Exit with `2`, and stderr says why |
 
 ### Output Changes
 
@@ -499,7 +501,7 @@ so and the model is used all the same.
 |------|---------|
 | `0` | The command finished, or you closed the device picker without choosing. A comparison has a result for at least one engine |
 | `1` | The work ran and failed, such as an `ssh check` case, a `--probe-test`, a broken dashboard session, or a comparison with no result for any engine |
-| `2` | Bad usage, or something the command needs is missing, unreadable, or refused. A comparison could not run, or could not print its result |
+| `2` | Bad usage, or something the command needs is missing, unreadable, or refused. A comparison could not run, or the output of any command could not be written, as on a full disk or with stdout closed |
 | `130` | `ssh check` was interrupted |
 
 When `devices`, `models`, or `engines` exits with `2`, the reason is on stderr and

@@ -38,6 +38,10 @@ fn panicOffScreen(message: []const u8, first_trace_addr: ?usize) noreturn {
 /// Exits with a `cli.ExitStatus` code. An error nothing below explains is
 /// returned for its trace, which Zig ends with exit 1: a failed run.
 pub fn main(init: std.process.Init) !u8 {
+    tty.openMissing() catch {
+        tty.diag("zzzbench: cannot open /dev/null in place of a stdin, stdout or stderr that is closed\n", .{});
+        return @intFromEnum(cli.ExitStatus.setup);
+    };
     // This may be a login's first step on its way to ssh (`ssh_login`).
     ssh_login.terminalTrampoline(init.minimal.args.vector, init.minimal.environ.block.slice.ptr);
     // OpenSSH runs this executable as the askpass program of every ssh the
@@ -77,7 +81,7 @@ fn bench(init: std.process.Init) !cli.ExitStatus {
     };
     const argv0: []const u8 = if (args.len > 0) args[0] else "";
     return switch (command) {
-        .help => printUsage(init.io),
+        .help => showUsage(init.io),
         .logos => showLogos(init.io),
         .dashboard => |wanted| if (findSsh(init)) dashboard_command.run(init, argv0, wanted) else .setup,
         .comparison_screen => |wanted| if (findSsh(init)) compare_command.compareEngines(init, argv0, wanted, .screen) else .setup,
@@ -90,11 +94,12 @@ fn bench(init: std.process.Init) !cli.ExitStatus {
     };
 }
 
-fn printUsage(io: std.Io) !cli.ExitStatus {
-    var stdout_buf: [1024]u8 = undefined;
-    var stdout = tty.output(io, &stdout_buf);
-    try stdout.interface.writeAll(cli.usage);
-    try stdout.interface.flush();
+fn showUsage(io: std.Io) cli.ExitStatus {
+    var stdout = tty.output(io, &.{});
+    stdout.interface.writeAll(cli.usage) catch {
+        tty.diag("zzzbench --help: {s}\n", .{@errorName(stdout.err.?)});
+        return .setup;
+    };
     return .success;
 }
 

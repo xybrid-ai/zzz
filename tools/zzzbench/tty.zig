@@ -31,21 +31,38 @@ const tui = @import("tuiz");
 
 const HeldMessages = @import("held_messages.zig").HeldMessages;
 
+/// Has to come before anything else is opened. A shell's `1>&-` starts the bench
+/// without a stdout, and the next file or connection would get its number: a
+/// probe would be sent the results. stdin and stderr are no different.
+///
+/// What fills the place has nothing to read and takes no output, so a command
+/// that cannot print fails as on a full disk. Programs the bench starts get it
+/// too, as they would get the stream.
+pub fn openMissing() error{NotOpened}!void {
+    for ([_]std.posix.fd_t{ std.posix.STDIN_FILENO, std.posix.STDOUT_FILENO, std.posix.STDERR_FILENO }) |fd| {
+        if (std.c.fcntl(fd, std.c.F.GETFD) != -1) continue;
+        // The lowest number that is free. Those before it are open.
+        if (std.c.open("/dev/null", .{ .ACCMODE = .RDONLY }) != fd) return error.NotOpened;
+    }
+}
+
 /// Write every byte to stdout, tolerating short writes.
-pub fn write(bytes: []const u8) !void {
+pub fn write(bytes: []const u8) error{OutputNotWritable}!void {
     try draw(.stdout, bytes);
 }
 
 /// The same, to stderr. The device picker at startup draws here, so that
 /// `zzzbench | tee` works.
-pub fn writeErr(bytes: []const u8) !void {
+pub fn writeErr(bytes: []const u8) error{OutputNotWritable}!void {
     try draw(.stderr, bytes);
 }
 
-fn draw(on: Stream, bytes: []const u8) !void {
+/// The error is one that no connection has, so whoever draws beside one can
+/// tell what was lost.
+fn draw(on: Stream, bytes: []const u8) error{OutputNotWritable}!void {
     lockTerminal();
     defer unlockTerminal();
-    try writeFd(on.fd(), bytes);
+    writeFd(on.fd(), bytes) catch return error.OutputNotWritable;
 }
 
 /// The size of the terminal `writeErr` reaches, or null when that is none.
@@ -133,7 +150,7 @@ fn waitBriefly() void {
 /// Whether stdin is a terminal too, and so has keys to read: without one the
 /// screen is drawn all the same. An error leaves the terminal as it was; after
 /// any other return the caller owes a `leaveScreen`.
-pub fn enterScreen(on: Stream) !bool {
+pub fn enterScreen(on: Stream) error{OutputNotWritable}!bool {
     holdMessages(on);
     errdefer leaveScreen();
     const stdin = std.posix.STDIN_FILENO;
@@ -152,7 +169,7 @@ pub fn enterScreen(on: Stream) !bool {
         screen_up.store(true, .release);
         catchSignals();
         const keys = tui.RawTty.enable().enabled;
-        try writeFd(on.fd(), on.entering());
+        writeFd(on.fd(), on.entering()) catch return error.OutputNotWritable;
         break :keys keys;
     };
     if (keys) tui.terminal.drainStdin();
@@ -382,7 +399,7 @@ extern "c" fn tcgetpgrp(fd: std.c.fd_t) std.c.pid_t;
 
 /// `diag` for a command whose answer is what it says on stderr. The caller
 /// ends with the error and does no more work: nobody would learn what came of
-/// it, and a connection opened since may have the number of a closed stderr.
+/// it.
 pub fn report(comptime fmt: []const u8, args: anytype) std.Io.File.Writer.Error!void {
     if (builtin.is_test and !diagnostics_in_tests) return;
     // An ordinary message is one write, which ssh's own output on the same

@@ -93,6 +93,10 @@ pub fn run(init: std.process.Init, argv0: []const u8, wanted: cli.Dashboard) !cl
         error.ModelSelectionUnavailable,
         error.UnsupportedDecodeModel,
         => return .setup,
+        error.OutputNotWritable => {
+            tty.diag("zzzbench: cannot draw the dashboard: {s}\n", .{@errorName(err)});
+            return .setup;
+        },
         error.PollFailed => return .failed,
         else => return err,
     };
@@ -210,6 +214,63 @@ test "a terminal that takes no output has its mode back, and does not keep the d
     const term = try dashboard.run(&.{}, &.{ .hold, .{ .key = 'q' }, .first_mode, .release }, null);
     try std.testing.expectEqual(std.process.Child.Term{ .exited = 0 }, term);
     _ = try dashboard.terminal.expectLeft(1);
+}
+
+test "a dashboard whose stdout goes away after its first frame says so, and exits with 2" {
+    const process = BuiltDashboard.process;
+    const proto = BuiltDashboard.proto;
+    const net = @import("net_compat");
+    const io = std.testing.io;
+    var dashboard: BuiltDashboard = try .init();
+    defer dashboard.deinit();
+    var child = try process.spawn(io, .{
+        .argv = &.{ @import("test_options").zzzbench_exe, dashboard.probe.endpoint },
+        .environ_map = &dashboard.environ,
+        .stdin = .ignore,
+        .stdout = .pipe,
+        .stderr = .pipe,
+    });
+    defer process.cleanup(&child, io);
+
+    var pending = [_]std.posix.pollfd{.{ .fd = dashboard.probe.listener, .events = std.posix.POLL.IN, .revents = 0 }};
+    try std.testing.expectEqual(1, try std.posix.poll(&pending, 10_000));
+    const probe = try net.accept(dashboard.probe.listener, null, null, 0);
+    defer net.close(probe);
+    const hello: proto.Hello = .{ .capabilities = 0, .platform = proto.platform_android };
+    try std.testing.expectEqual(@sizeOf(proto.Hello), try net.write(probe, std.mem.asBytes(&hello)));
+    pending[0].fd = child.stdout.?.handle;
+    try std.testing.expectEqual(1, try std.posix.poll(&pending, 10_000));
+    child.stdout.?.close(io);
+    child.stdout = null;
+    // Something new to draw.
+    const frame = proto.sentinelFrame(1);
+    try std.testing.expectEqual(@sizeOf(proto.TelemetryFrame), try net.write(probe, std.mem.asBytes(&frame)));
+
+    const term = try process.wait(&child, io, .within(10 * std.time.ns_per_s));
+    var buf: [512]u8 = undefined;
+    const said = buf[0..try child.stderr.?.readStreaming(io, &.{&buf})];
+    try std.testing.expectEqualStrings("zzzbench: cannot draw the dashboard: OutputNotWritable\n", said);
+    try std.testing.expectEqual(std.process.Child.Term{ .exited = @intFromEnum(cli.ExitStatus.setup) }, term);
+}
+
+test "a dashboard that has no stdout to be drawn on sends its probe nothing, and exits with 2" {
+    const gpa = std.testing.allocator;
+    var dashboard: BuiltDashboard = try .init();
+    defer dashboard.deinit();
+    const hello: BuiltDashboard.proto.Hello = .{ .capabilities = 0, .platform = BuiltDashboard.proto.platform_android };
+    dashboard.probe.greeting = std.mem.asBytes(&hello);
+    const thread = try std.Thread.spawn(.{}, BuiltDashboard.stand_in.Probe.serve, .{&dashboard.probe});
+    const output = BuiltDashboard.process.capture(gpa, std.testing.io, &.{
+        "/bin/sh", "-c", "exec \"$0\" \"$1\" 1>&-", @import("test_options").zzzbench_exe, dashboard.probe.endpoint,
+    }, 5_000, &dashboard.environ);
+    thread.join();
+    const result = try output;
+    defer result.deinit(gpa);
+    try std.testing.expectEqual(null, dashboard.probe.failure);
+    // It has a request, but nothing of a screen, which starts with an escape.
+    try std.testing.expectEqual(null, std.mem.indexOfScalar(u8, dashboard.probe.received(), 0x1b));
+    try std.testing.expectEqual(@intFromEnum(cli.ExitStatus.setup), result.term.exited);
+    try std.testing.expectEqualStrings("zzzbench: cannot draw the dashboard: OutputNotWritable\n", result.stderr);
 }
 
 test "a signal the bench was started to ignore does not end the dashboard" {
