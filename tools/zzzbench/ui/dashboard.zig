@@ -548,7 +548,6 @@ fn modelName(snap: Snapshot) []const u8 {
 }
 
 fn renderRaceFooter(canvas: *tui.Canvas, ui: *UiState, content_w: usize, needs_model: bool, busy: bool) !void {
-    if (try renderExportNotice(canvas, ui, content_w)) return;
     var line_buf: [tui.scratch_len]u8 = undefined;
     var lw: std.Io.Writer = .fixed(&line_buf);
     try lw.print("{s} ", .{theme.margin_pad});
@@ -564,8 +563,7 @@ fn renderRaceFooter(canvas: *tui.Canvas, ui: *UiState, content_w: usize, needs_m
     if (content_w >= 70) try lw.print("{s}[s]{s}ort  ", .{ theme.accent, theme.label });
     if (content_w >= 70) try lw.print("{s}[e]{s}xport  ", .{ theme.accent, theme.label });
     try lw.print("{s}[q]{s}uit{s}", .{ theme.accent, theme.label, theme.reset });
-    try writeFlash(&lw, ui, content_w);
-    try canvas.writeRaw(tui.cell.truncate(lw.buffered(), theme.margin + content_w));
+    try finishFooter(canvas, ui, &lw, content_w);
 }
 
 /// The message for a viewport too small for the dashboard, in the longest of
@@ -598,10 +596,7 @@ fn renderTooSmall(canvas: *tui.Canvas, view: tui.Viewport, min_rows: usize) !voi
 /// four of separation, `« `, and ` »`.
 const flash_decoration_w: usize = 4 + 2 + 2;
 
-/// The footer is the last row of the frame, so it is written without a
-/// line break — `canvas.finish()` supplies the erase codes.
 fn renderFooter(canvas: *tui.Canvas, ui: *UiState, content_w: usize, needs_model: bool) !void {
-    if (try renderExportNotice(canvas, ui, content_w)) return;
     var line_buf: [tui.scratch_len]u8 = undefined;
     var lw: std.Io.Writer = .fixed(&line_buf);
     try lw.print("{s} ", .{theme.margin_pad});
@@ -616,20 +611,32 @@ fn renderFooter(canvas: *tui.Canvas, ui: *UiState, content_w: usize, needs_model
         theme.label,  theme.accent, theme.label,  theme.accent, theme.label,
         theme.reset,
     });
-
-    try writeFlash(&lw, ui, content_w);
-    // With `[o]utput` the keys alone are wider than the narrowest layouts.
-    try canvas.writeRaw(tui.cell.truncate(lw.buffered(), theme.margin + content_w));
+    try finishFooter(canvas, ui, &lw, content_w);
 }
 
-fn renderExportNotice(canvas: *tui.Canvas, ui: *UiState, content_w: usize) !bool {
-    if (!ui.export_notice or ui.status_msg != null) return false;
-    const notice = ui.currentFlash() orelse return false;
-    var safe_buf: [256]u8 = undefined;
-    try canvas.writeRaw(theme.margin_pad ++ theme.sub);
-    try canvas.writeRaw(tui.cell.truncate(tui.sanitize.into(&safe_buf, notice), content_w));
-    try canvas.writeRaw(theme.reset);
-    return true;
+/// Draws every footer's row: its `keys`, and the message beside them, which
+/// can be any text, such as a line an engine wrote to stderr. One that does
+/// not fit there whole has the row to itself for the seconds it is shown. A
+/// status is cut beside the keys instead, since it lasts as long as an outage.
+///
+/// The row is the frame's last, so it is written without a line break —
+/// `canvas.finish()` supplies the erase codes.
+fn finishFooter(canvas: *tui.Canvas, ui: *UiState, keys: *std.Io.Writer, content_w: usize) !void {
+    const right_edge = theme.margin + content_w;
+    if (ui.currentFlash()) |msg| {
+        // Filtered before it is measured: an escape counts as no cells.
+        var safe_buf: [512]u8 = undefined;
+        const safe = tui.sanitize.into(&safe_buf, msg);
+        const room = right_edge -| (tui.cell.width(keys.buffered()) + flash_decoration_w);
+        if (!ui.isDisconnected() and (ui.export_notice or tui.cell.width(safe) > room)) {
+            try canvas.writeRaw(theme.margin_pad ++ theme.sub);
+            try canvas.writeRaw(tui.cell.truncate(safe, content_w));
+            return canvas.writeRaw(theme.reset);
+        }
+        if (room > 0) try keys.print("    {s}« {s} »{s}", .{ theme.sub, tui.cell.truncate(safe, room), theme.reset });
+    }
+    // With `[o]utput` the keys alone are wider than the narrowest layouts.
+    try canvas.writeRaw(tui.cell.truncate(keys.buffered(), right_edge));
 }
 
 test "export confirmation keeps its saved path visible in both narrow footers" {
@@ -646,23 +653,6 @@ test "export confirmation keeps its saved path visible in both narrow footers" {
         try std.testing.expect(tui.cell.width(out.buffered()) <= 54);
         try std.testing.expect(std.mem.indexOf(u8, out.buffered(), "[r]") == null);
     }
-}
-
-/// The message at the end of every footer, cut to what the keys leave of
-/// `content_w`. It can be any text, such as a line an engine wrote to stderr.
-fn writeFlash(lw: anytype, ui: *UiState, content_w: usize) !void {
-    const msg = ui.currentFlash() orelse return;
-    const right_edge = theme.margin + content_w;
-    const used = tui.cell.width(lw.buffered());
-    if (used + flash_decoration_w >= right_edge) return;
-
-    // Filtered before it is measured: an escape counts as no cells.
-    var safe_buf: [512]u8 = undefined;
-    const safe = tui.sanitize.into(&safe_buf, msg);
-    const room = right_edge - used - flash_decoration_w;
-    try lw.print("    {s}« ", .{theme.sub});
-    try lw.writeAll(tui.cell.truncate(safe, room));
-    try lw.print(" »{s}", .{theme.reset});
 }
 
 // --- golden test ---------------------------------------------------
@@ -1514,6 +1504,61 @@ test "the race footer shows a flash, like every other footer" {
     ), &out);
 
     try std.testing.expect(std.mem.indexOf(u8, out.buffered(), "saved bench-") != null);
+}
+
+test "a message is read whole at any width, and a lost probe leaves the keys" {
+    const prompt = "comparison still running — press r again to abandon it";
+    var buf: [frame_buf_size]u8 = undefined;
+    for ([_]bool{ false, true }) |race_view| {
+        for (theme.limits.min_cols - 1 - 2 * theme.margin..theme.limits.max_cols - 2 * theme.margin + 1) |content_w| {
+            var ui: UiState = .{};
+            ui.flash(prompt);
+            for ([_]bool{ false, true }) |lost| {
+                if (lost) ui.setStatus("probe disconnected — reconnecting...");
+                var out: std.Io.Writer = .fixed(&buf);
+                var canvas = tui.Canvas.init(&out, theme.margin, theme.canvas_style);
+                if (race_view) try renderRaceFooter(&canvas, &ui, content_w, false, false) else try renderFooter(&canvas, &ui, content_w, false);
+                const footer = out.buffered();
+                errdefer std.debug.print("{d} cells: {s}\n", .{ content_w, footer });
+                try std.testing.expect(tui.cell.width(footer) <= theme.margin + content_w);
+                const keys = std.mem.indexOf(u8, footer, "[r]") != null;
+                if (lost) {
+                    try std.testing.expect(keys);
+                    try std.testing.expect(std.mem.indexOf(u8, footer, "press r again") == null);
+                } else {
+                    // Beside the keys only when all of it fits there.
+                    try std.testing.expectEqual(keys, std.mem.indexOf(u8, footer, "« " ++ prompt ++ " »") != null);
+                    try std.testing.expect(std.mem.indexOf(u8, footer, tui.cell.truncate(prompt, content_w)) != null);
+                    try std.testing.expect(std.mem.indexOf(u8, footer, "press r again") != null);
+                }
+            }
+        }
+    }
+
+    const hello: proto.Hello = .{};
+    const frame = proto.sentinelFrame(1);
+    const series: Series = .{};
+    for ([_]cli.Multi{ .bands, .race }) |multi| {
+        for ([_]u16{ 56, 78, 80, 100 }) |cols| {
+            var ui: UiState = .{};
+            ui.flash(prompt);
+            var out: std.Io.Writer = .fixed(&buf);
+            const view = tui.Viewport.fromWinsize(.{ .col = cols, .row = 40, .xpixel = 0, .ypixel = 0 }, theme.limits);
+            try draw(.{
+                .frame = &frame,
+                .tok_lane = &series,
+                .prime_lane = &series,
+                .engine = .{ .name = "zzz", .tok_s = 0 },
+                .compare = null,
+                .hello = &hello,
+                .hardware_info = null,
+                .peers = &.{},
+                .multi = multi,
+            }, &ui, view, &out);
+            try expectFits(out.buffered(), cols, 40, view.content_w, "a message in the footer");
+            try std.testing.expect(std.mem.indexOf(u8, out.buffered(), "press r again") != null);
+        }
+    }
 }
 
 test "a dashboard without a model leads with model selection in both layouts" {
