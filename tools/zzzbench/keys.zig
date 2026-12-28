@@ -22,7 +22,7 @@ const Input = union(enum) {
     /// Any other escape sequence: a function key, or a key with a modifier.
     sequence,
 
-    fn key(self: Input) Key {
+    pub fn key(self: Input) Key {
         return switch (self) {
             .byte => |byte| switch (byte) {
                 'k', 'K' => .up,
@@ -52,14 +52,14 @@ const Input = union(enum) {
 ///
 /// It keeps how far into a sequence it is, not the bytes, so a sequence may be
 /// of any length and spread over any number of reads.
-const Splitter = struct {
+pub const Splitter = struct {
     state: enum { between, after_escape, inside } = .between,
     /// Whether the sequence can still be an arrow key's, which is `ESC [` and
     /// the final byte alone.
     plain: bool = true,
 
     /// The keypress `byte` completes, or null when it completes none.
-    fn take(self: *Splitter, byte: u8) ?Input {
+    pub fn take(self: *Splitter, byte: u8) ?Input {
         const before = self.state;
         if (byte == escape) {
             self.* = .{ .state = .after_escape, .plain = before != .after_escape };
@@ -84,6 +84,21 @@ const Splitter = struct {
         }
         self.state = .inside;
         return null;
+    }
+
+    /// Call when nothing has come for a while. True when that makes the last
+    /// byte the Escape key and not the start of a sequence, whose bytes a
+    /// terminal sends together. The caller chooses the wait: too short, and a
+    /// slow connection turns a sequence into Escape and its letters; too long,
+    /// and the key typed after Escape is taken for part of one.
+    ///
+    /// Once its second byte is here, a sequence is waited for however long it
+    /// takes: a person does not type `ESC [`, and its end would pass for a
+    /// command.
+    pub fn settle(self: *Splitter) bool {
+        if (self.state != .after_escape) return false;
+        self.state = .between;
+        return true;
     }
 
     fn arrow(final: u8) Input {

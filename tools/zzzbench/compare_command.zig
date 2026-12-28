@@ -16,6 +16,7 @@ const ProbeTransport = @import("comparison/probe_transport.zig").ProbeTransport;
 const receipt_mod = @import("comparison/receipt.zig");
 const result_mod = @import("comparison/result.zig");
 const host_engine = @import("host_engine.zig");
+const keys = @import("keys.zig");
 const run = @import("comparison/run.zig");
 const table = @import("comparison/table.zig");
 const tty = @import("tty.zig");
@@ -111,10 +112,11 @@ fn runOnScreen(
 /// Only draws the run and reads keys, so a slow terminal never stalls a
 /// measurement. A frame that cannot be drawn is no reason to abandon one.
 fn drawUntilEnded(io: std.Io, live: *live_mod.LiveComparison, keys_readable: bool) void {
+    var typed: keys.Splitter = .{};
     while (true) {
         comparison_screen.render(live.snapshot()) catch {};
         if (live.runEnded()) return;
-        if (keys_readable and readStopKey()) live.requestStop();
+        if (keys_readable and readStopKey(&typed)) live.requestStop();
         std.Io.sleep(io, .fromMilliseconds(100), .awake) catch {};
     }
 }
@@ -136,13 +138,56 @@ fn printResult(io: std.Io, result: result_mod.Result, receipt: receipt_mod.Recei
     try stdout.interface.flush();
 }
 
-fn readStopKey() bool {
-    var buf: [8]u8 = undefined;
-    const n = std.posix.read(std.posix.STDIN_FILENO, &buf) catch return false;
-    for (buf[0..n]) |byte| {
-        if (byte == 'q' or byte == 'Q' or byte == 0x1b or byte == 0x03) return true;
+fn readStopKey(typed: *keys.Splitter) bool {
+    var buf: [64]u8 = undefined;
+    // A terminal that cannot be read has no key to give.
+    const n = std.posix.read(std.posix.STDIN_FILENO, &buf) catch 0;
+    return stopRequested(typed, buf[0..n]);
+}
+
+/// Whether what was typed since the last call asks for a stop: `q`, Ctrl-C or
+/// Escape. An ESC that ends a read is Escape once the next read finds nothing.
+/// The two are a turn of `drawUntilEnded` apart, which is long enough for the
+/// rest of an arrow key, and a stop loses nothing by it: it waits for the
+/// repetition that is running.
+fn stopRequested(typed: *keys.Splitter, bytes: []const u8) bool {
+    if (bytes.len == 0) return typed.settle();
+    for (bytes) |byte| {
+        const input = typed.take(byte) orelse continue;
+        if (input.key() == .cancel) return true;
     }
     return false;
+}
+
+test "only q, Ctrl-C and Escape stop a comparison" {
+    for ([_][]const u8{
+        // Up, Home and Ctrl-Right; F1 and Shift-F2; Alt-q; other keys; none.
+        "\x1b[A", "\x1b[H", "\x1b[1;5C", "\x1bOP", "\x1b[1;2Q", "\x1bq", "x", " \r", "",
+    }) |sent| {
+        // Read whole, and split in two at every byte.
+        for (0..sent.len + 1) |cut| {
+            var typed: keys.Splitter = .{};
+            for ([_][]const u8{ sent[0..cut], sent[cut..], "" }) |bytes| {
+                try std.testing.expect(!stopRequested(&typed, bytes));
+            }
+        }
+    }
+    // The start of a sequence stops nothing, and neither does its end, much
+    // later.
+    var typed: keys.Splitter = .{};
+    for ([_][]const u8{ "\x1b[1;2", "", "", "Q" }) |bytes| try std.testing.expect(!stopRequested(&typed, bytes));
+
+    for ([_][]const u8{ "q", "Q", "\x03", "\x1b[Aq", "\x1b[1;2Qq", "\x1b[\x03" }) |sent| {
+        typed = .{};
+        try std.testing.expect(stopRequested(&typed, sent));
+    }
+    // Escape, pressed once, and held down.
+    for ([_][]const []const u8{ &.{"\x1b"}, &.{"\x1b\x1b\x1b"}, &.{ "\x1b", "\x1b" }, &.{"x\x1b"} }) |reads| {
+        typed = .{};
+        for (reads) |bytes| try std.testing.expect(!stopRequested(&typed, bytes));
+        try std.testing.expect(stopRequested(&typed, ""));
+        try std.testing.expect(!stopRequested(&typed, ""));
+    }
 }
 
 fn waitForKey() void {
