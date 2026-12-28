@@ -21,6 +21,7 @@ const tui = @import("tuiz");
 const cli = @import("../cli.zig");
 const devices = @import("devices.zig");
 const engine_mod = @import("../engine.zig");
+const keys = @import("../keys.zig");
 const models = @import("models.zig");
 const runs = @import("runs.zig");
 const ssh_login = @import("../ssh_login.zig");
@@ -98,6 +99,7 @@ pub fn run(session: *Session) !void {
     // engine's stdout and stderr, each only when there is one to poll.
     var pfds: [cli.max_peers + 4]std.posix.pollfd = undefined;
     var peer_pfd_idx: [cli.max_peers]?usize = @splat(null);
+    var keyboard: Keyboard = .{};
     var prev_flash_active = false;
 
     main_loop: while (true) {
@@ -205,12 +207,10 @@ pub fn run(session: *Session) !void {
         if (warnSlowEngine(session)) dirty = true;
 
         if (stdin_idx) |idx| {
-            if (pfds[idx].revents & std.posix.POLL.IN != 0) {
-                switch (readKeys(session)) {
-                    .quit => break :main_loop,
-                    .redraw => dirty = true,
-                    .idle => {},
-                }
+            switch (readKeys(session, &keyboard, pfds[idx].revents, now_ns)) {
+                .quit => break :main_loop,
+                .redraw => dirty = true,
+                .idle => {},
             }
         }
 
@@ -331,23 +331,53 @@ fn warnSlowEngine(session: *Session) bool {
 
 const KeyOutcome = enum { idle, redraw, quit };
 
-fn readKeys(session: *Session) KeyOutcome {
+/// What was typed at the dashboard and is not a whole key yet.
+const Keyboard = struct {
+    splitter: keys.Splitter = .{},
+    /// When the loop last read a key, or part of one.
+    read_ns: i128 = 0,
+};
+
+/// How long an ESC that ended a read waits for the rest of an arrow key. The
+/// bytes of one key arrive together, or a moment apart over a slow connection;
+/// a person takes longer than this to find the next key. Escape itself does
+/// nothing here, but without an end to the wait it would swallow that key.
+const escape_wait_ns = 100 * std.time.ns_per_ms;
+
+/// Acts on what was typed, if poll said something was. Called on every turn,
+/// since an ESC is settled by nothing having followed it.
+fn readKeys(session: *Session, keyboard: *Keyboard, revents: i16, now_ns: i128) KeyOutcome {
     var key_buf: [16]u8 = undefined;
-    const n = std.posix.read(std.posix.STDIN_FILENO, &key_buf) catch 0;
+    const typed = revents & std.posix.POLL.IN != 0;
+    const n = if (typed) std.posix.read(std.posix.STDIN_FILENO, &key_buf) catch 0 else 0;
+    return pressKeys(session, keyboard, key_buf[0..n], now_ns);
+}
+
+fn pressKeys(session: *Session, keyboard: *Keyboard, bytes: []const u8, now_ns: i128) KeyOutcome {
+    if (bytes.len == 0) {
+        if (now_ns - keyboard.read_ns >= escape_wait_ns) _ = keyboard.splitter.settle();
+        return .idle;
+    }
+    keyboard.read_ns = now_ns;
     var outcome: KeyOutcome = .idle;
-    for (key_buf[0..n]) |b| {
-        switch (b) {
+    // Keys typed ahead of a picker or a login were not meant for what is on
+    // screen after it. They are followed to their ends all the same: the last
+    // may be cut short here, and its tail is no command either.
+    var discarding = false;
+    for (bytes) |byte| {
+        const input = keyboard.splitter.take(byte) orelse continue;
+        if (discarding or input != .byte) continue;
+        switch (input.byte) {
             'q', 'Q', 0x03 => return .quit, // quit + ^C
             'c', 'C' => {
                 devices.change(session);
-                // The device set and descriptors may have changed. Discard
-                // any other keys buffered before the picker opened.
-                return .redraw;
+                outcome = .redraw;
+                discarding = true;
             },
             'l', 'L' => {
                 devices.loginAgain(session);
-                // ssh may have had the terminal: discard what was typed there.
-                return .redraw;
+                outcome = .redraw;
+                discarding = true;
             },
             's', 'S' => {
                 if (session.multi == .race) {
@@ -586,6 +616,76 @@ test "host dashboard rejects signals, missing or invalid measurements and broken
         var fixture = try RunTest.startHost(&session, body);
         defer fixture.deinit();
         try RunTest.finish(&session, .failed);
+    }
+}
+
+test "no part of an arrow or function key is a command, however the reads split it" {
+    var environ: std.process.Environ.Map = .init(std.testing.allocator);
+    defer environ.deinit();
+    var peers = [_]Peer{.{ .label = "phone", .endpoint = "tcp:8001" }};
+    for ([_][]const u8{
+        // Right, F2, F3, Ctrl-Right, Shift-F2, F3 on the Linux console, Alt-q.
+        "\x1b[C", "\x1bOQ", "\x1bOR", "\x1b[1;5C", "\x1b[1;2Q", "\x1b[[C", "\x1bq",
+    }) |sent| {
+        for (0..sent.len) |cut| {
+            var session = Session.init(.{ .endpoint = "tcp:8000", .multi = .race }, &peers, &.{}, std.testing.allocator, std.testing.io, "/workspace", "/cache", &environ);
+            // With a run going on, whatever a command would open or start is
+            // refused with a message instead.
+            session.progressFor(0).markStarted(64);
+            var keyboard: Keyboard = .{};
+            try std.testing.expectEqual(KeyOutcome.idle, pressKeys(&session, &keyboard, sent[0..cut], 1));
+            try std.testing.expectEqual(KeyOutcome.idle, pressKeys(&session, &keyboard, sent[cut..], 2));
+            try std.testing.expect(!session.ui.show_output);
+            try std.testing.expectEqual(null, session.ui.flash_msg);
+            // The next key is a command again.
+            try std.testing.expectEqual(KeyOutcome.redraw, pressKeys(&session, &keyboard, "o", 3));
+            try std.testing.expect(session.ui.show_output);
+            try std.testing.expectEqual(KeyOutcome.quit, pressKeys(&session, &keyboard, "q", 4));
+        }
+    }
+}
+
+test "Escape does nothing on the dashboard, and hides no key typed after it" {
+    var environ: std.process.Environ.Map = .init(std.testing.allocator);
+    defer environ.deinit();
+    var session = Session.init(.{ .endpoint = "tcp:8000" }, &.{}, &.{}, std.testing.allocator, std.testing.io, "/workspace", "/cache", &environ);
+    const Turn = struct { typed: []const u8, at_ns: i128, outcome: KeyOutcome = .idle };
+    const wait = escape_wait_ns;
+    for ([_][]const Turn{
+        // Nothing followed it for as long as that takes to know.
+        &.{ .{ .typed = "\x1b", .at_ns = 10 }, .{ .typed = "", .at_ns = 10 + wait }, .{ .typed = "q", .at_ns = 11 + wait, .outcome = .quit } },
+        // A nanosecond too early to know, so `q` is Alt-q. The next one counts.
+        &.{ .{ .typed = "\x1b", .at_ns = 10 }, .{ .typed = "", .at_ns = 9 + wait }, .{ .typed = "q", .at_ns = 10 + wait }, .{ .typed = "q", .at_ns = 11 + wait, .outcome = .quit } },
+        // The loop was held up, and the rest of F2 waited for it.
+        &.{ .{ .typed = "\x1b", .at_ns = 10 }, .{ .typed = "OQ", .at_ns = 10 * wait } },
+        // Nobody types this far into a sequence: its end is still to come.
+        &.{ .{ .typed = "\x1b[1;2", .at_ns = 10 }, .{ .typed = "", .at_ns = 10 * wait }, .{ .typed = "Q", .at_ns = 11 * wait } },
+        // Ctrl-C ends it, and quits.
+        &.{ .{ .typed = "\x1b[1;2", .at_ns = 10 }, .{ .typed = "\x03", .at_ns = 11, .outcome = .quit } },
+        // Right, F2, and Escape twice.
+        &.{ .{ .typed = "\x1b[C\x1bOQ\x1b", .at_ns = 10 }, .{ .typed = "\x1b", .at_ns = 11 }, .{ .typed = "", .at_ns = 11 + wait }, .{ .typed = "Q", .at_ns = 12 + wait, .outcome = .quit } },
+    }) |turns| {
+        var keyboard: Keyboard = .{};
+        for (turns) |turn| try std.testing.expectEqual(turn.outcome, pressKeys(&session, &keyboard, turn.typed, turn.at_ns));
+        try std.testing.expectEqual(null, session.ui.flash_msg);
+    }
+}
+
+test "what was typed ahead of a picker is discarded to the end of its last key" {
+    var environ: std.process.Environ.Map = .init(std.testing.allocator);
+    defer environ.deinit();
+    for ([_][]const u8{ "c", "l" }) |opens| {
+        // Neither opens anything here: a run is going on, and there is no
+        // login to renew.
+        var session = Session.init(.{ .endpoint = "tcp:8000" }, &.{}, &.{}, std.testing.allocator, std.testing.io, "/workspace", "/cache", &environ);
+        session.progressFor(0).markStarted(64);
+        var keyboard: Keyboard = .{};
+        var typed_buf: [16]u8 = undefined;
+        const typed = try std.fmt.bufPrint(&typed_buf, "{s}oq\x1b[1;2", .{opens});
+        try std.testing.expectEqual(KeyOutcome.redraw, pressKeys(&session, &keyboard, typed, 1));
+        try std.testing.expect(!session.ui.show_output);
+        try std.testing.expectEqual(KeyOutcome.idle, pressKeys(&session, &keyboard, "Q", 2));
+        try std.testing.expectEqual(KeyOutcome.quit, pressKeys(&session, &keyboard, "Q", 3));
     }
 }
 
