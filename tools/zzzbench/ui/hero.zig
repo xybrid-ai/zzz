@@ -65,8 +65,8 @@ pub const View = struct {
     compare: ?engine_mod.Engine,
     running: bool,
     needs_model: bool = false,
-    /// The credit plate, when `--logo` named one and the placement put
-    /// it in the band. Null for the `top` and `off` placements.
+    /// The credit plate, drawn at the layout's `plate_side`. Null when no
+    /// `--logo` named one, and when it has no room.
     credit: ?credit.Credit = null,
 };
 
