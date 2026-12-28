@@ -416,6 +416,8 @@ text was lost, cut without saying so, or shown as it came:
 | A message that quotes `adb`, `devicectl`, `ssh`, or a probe | Ran its lines together, and cut long text without saying so | Starts each line after the first with `\|`, and says how much it cut, as in `[88 B more]` |
 | The name of a command that ran out of time | Cut without saying so when too long to print | Ends in `...` when cut |
 | A phone or SSH host that could not be set up | The name of an error, as in `device setup failed: AdbTimeout` | Says what to do about it, unless the message above it has |
+| An upload to an SSH host that cannot check it, as without `sha256sum` | Said that the file arrived with a different SHA-256 | Says what the host said |
+| An SSH login that failed behind a long banner | `ssh-error`, and a general hint | Names the reason, such as a wrong password |
 | `compare` with an engine it cannot use | The name of an error, as in `zzzbench compare: FileNotFound` | Names the engine, and `--engine-bin` |
 | `compare` with a run an engine does not support | Gave the reason twice | Gives it once |
 | `--reps`, `--threads`, or a token count that is too large | `requires a positive integer` | Names the largest number the option takes |
@@ -431,9 +433,25 @@ text was lost, cut without saying so, or shown as it came:
 | `engines` and `compare` with a manifest that has a NUL byte in a string or an empty `bin.*` path | Took the manifest | Exits with `2`, and names the file and line |
 | A `config.toml`, a directory of models, or `~/.config/zzzbench/engines/` that you may not read | Taken for a missing one | Reported on stderr. `models` exits with `2` for the first, `engines` and `compare` for the last |
 | `engines` and `compare` with an `--engine-dir` or a manifest that cannot be read | The name of an error, as in `engine discovery failed: FileNotFound` | Names the directory or file |
-| The dashboard's status line when `adb` fails to put a model on a phone | The name of an error, as in `model sync failed: AdbCommandFailed` | What `adb` said, as in `model sync failed: No space left on device`. stderr has the whole line |
 | A model that is on the device when the [upload record](#results) cannot be written | Refused, as in `model sync failed: AccessDenied`; `--model` exited with `2` | Used, and stderr names the record |
+
+### Screen Changes
+
+| Screen | Before | Now |
+|--------|--------|-----|
+| All of them, for an arrow or function key they have no use for | Took the letters inside it for keys: F2 quit the dashboard, and any arrow stopped a live comparison | Does nothing |
+| The dashboard's footer, for a message that does not fit beside the keys | Cut the message, on a narrow terminal to nothing | Gives it the whole row for the seconds it is shown |
+| The dashboard's status line when `adb` fails to put a model on a phone | The name of an error, as in `model sync failed: AdbCommandFailed` | What `adb` said, as in `model sync failed: No space left on device`. stderr has the whole line |
+| The dashboard's title with long names | Left out the status, `reconnecting` too | Keeps the status, and cuts the names |
+| The thermal verdict when no temperature was read | `cooled — ready to run` | `thermals not reported` |
+| A run that failed, in the race and among the peers | Kept its last average, and could lead or sort first with it | Has no rate |
+| A device lost during a comparison, other than the first | Not counted, as in `1 of 2 devices ran` | Counts as failed; one that had finished keeps its result |
+| `--compare` with a long name | Pushed the rate and the ratio off the row | Cuts the name |
+| Tabs and Windows line endings in the generated text | Showed as `?` | A tab is four spaces, and the line ends |
 | What the device picker says of a host with a very long name | Nothing | Shortens the name |
+| The device picker, model list, and run parameters on a terminal under 56 by 20 | Took keys for choices they did not show | Say which size they need, and take only the keys that cancel |
+| The device picker with stdout redirected, as in `zzzbench \| tee FILE` | Drawn for 86 by 24 whatever the terminal's size | Drawn for the terminal |
+| The run parameters under 66 columns | Wrapped the row of keys | Has two rows of keys |
 | The live comparison, and the progress of a model upload | Long names and narrow terminals wrapped their rows | Names are cut to the row; on a narrow terminal the comparison closes up its columns and leaves out words, never part of a number. A path in the comparison keeps its end, where the file's name is |
 | The live comparison on a terminal with few rows | A frame taller than the terminal scrolled, and its first rows were lost | The headings go first, then everything but the line that says which key stops the run or leaves the screen |
 
