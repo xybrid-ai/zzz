@@ -451,13 +451,14 @@ test "a program that cannot be started is no exit status, and one that exits 127
     const io = std.testing.io;
     var tool: StandIn = try .init("tool", "echo 'tool: not found' >&2; exit \"$1\"");
     defer tool.deinit();
-    // Not a program, an interpreter that is not there, and no permission.
+    // Not a program, an interpreter that is not there, and no permission. A
+    // shell may go on along PATH past the second, so no system has its name.
     try tool.tmp.dir.createDir(io, "directory", .default_dir);
     try tool.tmp.dir.writeFile(io, .{ .sub_path = "data", .data = "example" });
-    const script = try tool.tmp.dir.createFile(io, "script", .{ .permissions = .fromMode(0o700) });
+    const script = try tool.tmp.dir.createFile(io, "zzzbench-without-interpreter", .{ .permissions = .fromMode(0o700) });
     try script.writeStreamingAll(io, "#!/no-such-zzzbench-interpreter\n");
     script.close(io);
-    for ([_][]const u8{ "no-such-zzzbench-tool", "/no-such-zzzbench-tool", "./", "script" }) |program| {
+    for ([_][]const u8{ "no-such-zzzbench-tool", "/no-such-zzzbench-tool", "./", "zzzbench-without-interpreter" }) |program| {
         try std.testing.expectError(error.ProgramMissing, run(gpa, io, &.{program}, .{ .environ_map = &tool.environ }));
     }
     const data = try std.fs.path.join(gpa, &.{ tool.dir, "data" });
