@@ -36,10 +36,10 @@ pub fn render(
     var st_buf: [96]u8 = undefined;
     var sw: std.Io.Writer = .fixed(&st_buf);
     try writeStatusChip(&sw, engine, ui);
+    const chip = sw.buffered();
     try writeClock(&sw, engine, ui);
 
     const st = sw.buffered();
-    const st_w = tui.cell.width(st);
     const right_edge = theme.margin + content_w;
 
     // Left out when it does not fit beside the status. The buffer also holds
@@ -53,16 +53,30 @@ pub fn render(
     }
     const policy_text = pw.buffered();
     if (policy_text.len > 0 and
-        tui.cell.width(lw.buffered()) + tui.cell.width(policy_text) + st_w < right_edge)
+        tui.cell.width(lw.buffered()) + tui.cell.width(policy_text) + tui.cell.width(st) < right_edge)
     {
         try lw.writeAll(policy_text);
     }
+    try writeRow(canvas, lw.buffered(), st, chip, content_w);
+}
 
-    if (tui.cell.width(lw.buffered()) + st_w < right_edge) {
-        try tui.cell.padTo(&lw, right_edge - st_w);
-        try lw.writeAll(st);
-    }
-    try canvas.row(tui.cell.truncate(lw.buffered(), right_edge));
+/// One title row: `names`, and `status` against the right edge. When they do
+/// not both fit, only `brief`, the part of the status that is said nowhere
+/// else, is kept, and then the end of the names is cut to make room for it.
+fn writeRow(canvas: *tui.Canvas, names: []const u8, status: []const u8, brief: []const u8, content_w: usize) !void {
+    const right_edge = theme.margin + content_w;
+    const both_fit = tui.cell.width(names) + tui.cell.width(status) < right_edge;
+    const shown = if (both_fit) status else brief;
+    const shown_x = right_edge - tui.cell.width(shown);
+    const kept = tui.cell.truncate(names, shown_x - 1);
+
+    var line_buf: [2 * tui.scratch_len]u8 = undefined;
+    var lw: std.Io.Writer = .fixed(&line_buf);
+    try lw.writeAll(kept);
+    if (kept.len < names.len) try lw.writeAll(theme.reset);
+    try tui.cell.padTo(&lw, shown_x);
+    try lw.writeAll(shown);
+    try canvas.row(lw.buffered());
 }
 
 /// Whether the devices in a race are running the same model. `unknown` until
@@ -94,22 +108,21 @@ pub fn renderRace(
     if (model.len > 0) try writeSegment(&lw, "/", theme.accent, model);
     try lw.writeAll(theme.reset);
 
+    const colour = if (agreement == .differ) theme.orange else theme.label;
+    const brief: []const u8 = switch (agreement) {
+        .same => "same model",
+        .differ => "models differ",
+        .unknown => "",
+    };
+    var brief_buf: [96]u8 = undefined;
     var st_buf: [96]u8 = undefined;
-    var sw: std.Io.Writer = .fixed(&st_buf);
-    switch (agreement) {
-        .same => try sw.print("{s}same model · avg tok/s{s}", .{ theme.label, theme.reset }),
-        .differ => try sw.print("{s}models differ · avg tok/s{s}", .{ theme.orange, theme.reset }),
-        .unknown => try sw.print("{s}avg tok/s{s}", .{ theme.label, theme.reset }),
-    }
-
-    const st = sw.buffered();
-    const st_w = tui.cell.width(st);
-    const right_edge = theme.margin + content_w;
-    if (tui.cell.width(lw.buffered()) + st_w < right_edge) {
-        try tui.cell.padTo(&lw, right_edge - st_w);
-        try lw.writeAll(st);
-    }
-    try canvas.row(tui.cell.truncate(lw.buffered(), right_edge));
+    try writeRow(
+        canvas,
+        lw.buffered(),
+        try std.fmt.bufPrint(&st_buf, "{s}{s}{s}avg tok/s{s}", .{ colour, brief, if (brief.len > 0) " · " else "", theme.reset }),
+        try std.fmt.bufPrint(&brief_buf, "{s}{s}{s}", .{ colour, brief, theme.reset }),
+        content_w,
+    );
 }
 
 /// `zzzbench` with its three `z`s in the icon's colours, as every full screen
@@ -280,6 +293,79 @@ test "identity is coloured the same in every run state" {
         try std.testing.expect(std.mem.indexOf(u8, text, theme.accent ++ "Neutrino-0.6B") != null);
         try std.testing.expect(std.mem.indexOf(u8, text, theme.sub ++ "Pixel 8") != null);
         try std.testing.expect(std.mem.indexOf(u8, text, theme.sub ++ "Tensor G3") != null);
+    }
+}
+
+test "the status stays at the right edge whatever the names beside it" {
+    const Names = struct { device: []const u8 = "", soc: []const u8 = "", model: []const u8 = "" };
+    const run: engine_mod.Progress = .{ .have_report = true, .phase = engine_mod.phase_decode, .elapsed_ns = 41_600_000_000 };
+    var row_buf: [4096]u8 = undefined;
+    for ([_]Names{
+        .{},
+        .{ .device = "Pixel 8 Pro", .soc = "Tensor G3", .model = "DeepSeek-R1-Distill-Qwen-1.5B" },
+        .{ .device = "小米手机小米手机", .soc = "骁龙", .model = "模型" ** 40 },
+        .{ .device = "\x1b[31mphone", .model = "x" ** 255 },
+    }) |names| {
+        var hello: proto.Hello = .{};
+        @memcpy(hello.device_name[0..names.device.len], names.device);
+        @memcpy(hello.soc_name[0..names.soc.len], names.soc);
+        const engine: engine_mod.Engine = .{ .name = "zzz", .tok_s = 12, .model = names.model, .progress = run };
+        for (theme.limits.min_cols - 1 - 2 * theme.margin..theme.limits.max_cols - 2 * theme.margin + 1) |content_w| {
+            const edge = theme.margin + content_w;
+            for ([_]bool{ false, true }) |lost| {
+                var ui: UiState = .{};
+                if (lost) ui.setStatus("probe disconnected");
+                var out: std.Io.Writer = .fixed(&row_buf);
+                var canvas = tui.Canvas.init(&out, theme.margin, theme.canvas_style);
+                try render(&canvas, &hello, engine, .{ .policy = .{} }, &ui, content_w);
+                const row = std.mem.trimEnd(u8, out.buffered(), "\n");
+                errdefer std.debug.print("{d} cells: {s}\n", .{ content_w, row });
+                try std.testing.expect(std.mem.indexOf(u8, row, if (lost) "○ reconnecting" else "● decoding") != null);
+                try std.testing.expect(std.mem.indexOf(u8, row, "bench") != null);
+                try std.testing.expectEqual(edge, tui.cell.width(row));
+            }
+            for ([_]ModelAgreement{ .unknown, .same, .differ }, [_][]const u8{ "", "same model", "models differ" }) |agreement, expected| {
+                var out: std.Io.Writer = .fixed(&row_buf);
+                var canvas = tui.Canvas.init(&out, theme.margin, theme.canvas_style);
+                try renderRace(&canvas, 5, 1, names.model, agreement, content_w);
+                const row = std.mem.trimEnd(u8, out.buffered(), "\n");
+                errdefer std.debug.print("{d} cells: {s}\n", .{ content_w, row });
+                try std.testing.expect(std.mem.indexOf(u8, row, expected) != null);
+                try std.testing.expect(std.mem.indexOf(u8, row, "(1 shown)") != null);
+                try std.testing.expectEqual(edge, tui.cell.width(row));
+            }
+        }
+    }
+}
+
+test "a name is cut only once the clock is gone" {
+    var hello: proto.Hello = .{};
+    @memcpy(hello.device_name[0.."phone".len], "phone");
+    const engine: engine_mod.Engine = .{ .name = "zzz", .tok_s = 12, .model = "x" ** 40, .progress = .{
+        .have_report = true,
+        .phase = engine_mod.phase_decode,
+        .elapsed_ns = 41_600_000_000,
+    } };
+    // The gutter, a space, ` · phone`, ` / ` and the model, then a blank, the
+    // chip, three spaces and the clock.
+    const names_w = 1 + "zzzbench".len + " / phone".len + " / ".len + 40;
+    const chip_w = 1 + "@ decoding".len;
+    const clock_w = "   41.6 s".len;
+    const Case = struct { content_w: usize, names: bool, clock: bool };
+    for ([_]Case{
+        .{ .content_w = names_w + chip_w + clock_w, .names = true, .clock = true },
+        .{ .content_w = names_w + chip_w + clock_w - 1, .names = true, .clock = false },
+        .{ .content_w = names_w + chip_w, .names = true, .clock = false },
+        .{ .content_w = names_w + chip_w - 1, .names = false, .clock = false },
+    }) |case| {
+        var ui: UiState = .{};
+        var buf: [1024]u8 = undefined;
+        var out: std.Io.Writer = .fixed(&buf);
+        var canvas = tui.Canvas.init(&out, theme.margin, theme.canvas_style);
+        try render(&canvas, &hello, engine, null, &ui, case.content_w);
+        try std.testing.expectEqual(case.names, std.mem.indexOf(u8, out.buffered(), "x" ** 40) != null);
+        try std.testing.expectEqual(case.clock, std.mem.indexOf(u8, out.buffered(), "41.6 s") != null);
+        try std.testing.expect(std.mem.indexOf(u8, out.buffered(), "● decoding") != null);
     }
 }
 

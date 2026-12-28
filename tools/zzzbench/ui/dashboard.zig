@@ -1506,6 +1506,33 @@ test "the race footer shows a flash, like every other footer" {
     try std.testing.expect(std.mem.indexOf(u8, out.buffered(), "saved bench-") != null);
 }
 
+test "a lost probe is said on the frame of any terminal, whatever the names" {
+    var hello: proto.Hello = .{};
+    fillName(&hello.device_name, "Pixel 8 Pro");
+    fillName(&hello.soc_name, "Tensor G3");
+    const frame = proto.sentinelFrame(1);
+    const series: Series = .{};
+    var buf: [frame_buf_size]u8 = undefined;
+    for ([_]u16{ 56, 80, 90, 132 }) |cols| {
+        var ui: UiState = .{};
+        ui.setStatus("probe disconnected — reconnecting...");
+        var out: std.Io.Writer = .fixed(&buf);
+        const view = tui.Viewport.fromWinsize(.{ .col = cols, .row = 30, .xpixel = 0, .ypixel = 0 }, theme.limits);
+        try draw(.{
+            .frame = &frame,
+            .tok_lane = &series,
+            .prime_lane = &series,
+            .engine = .{ .name = "zzz", .tok_s = 0, .model = "DeepSeek-R1-Distill-Qwen-1.5B" },
+            .compare = null,
+            .hello = &hello,
+            .hardware_info = null,
+            .peers = &.{},
+        }, &ui, view, &out);
+        try expectFits(out.buffered(), cols, 30, view.content_w, "a lost probe");
+        try std.testing.expect(std.mem.indexOf(u8, out.buffered(), "○ reconnecting") != null);
+    }
+}
+
 test "a message is read whole at any width, and a lost probe leaves the keys" {
     const prompt = "comparison still running — press r again to abandon it";
     var buf: [frame_buf_size]u8 = undefined;
