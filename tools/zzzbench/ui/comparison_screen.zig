@@ -90,9 +90,7 @@ pub const max_arms: usize = plan_mod.arms_max;
 pub const max_cells: usize = plan_mod.reps_max + 1;
 
 pub const Arm = struct {
-    id: []const u8 = "",
     label: []const u8 = "",
-    fidelity: []const u8 = "summary",
     cells: [max_cells]Cell = @splat(.pending),
     cell_count: usize = 0,
     /// Aggregates, once the run is over and the arm earned them.
@@ -465,8 +463,8 @@ fn testView() View {
         .n_generate = 32,
         .arm_count = 2,
     };
-    v.arms[0] = .{ .id = "zzz", .label = "zzz", .fidelity = "streaming", .cell_count = 4 };
-    v.arms[1] = .{ .id = "llamacpp", .label = "llama.cpp", .fidelity = "summary", .cell_count = 4 };
+    v.arms[0] = .{ .label = "zzz", .cell_count = 4 };
+    v.arms[1] = .{ .label = "llama.cpp", .cell_count = 4 };
     return v;
 }
 

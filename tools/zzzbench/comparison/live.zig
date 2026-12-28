@@ -65,9 +65,7 @@ pub const LiveComparison = struct {
             @as(usize, if (plan.policy.warmup) 1 else 0);
         for (plan.arms[0..self.view.arm_count], 0..) |arm, index| {
             self.view.arms[index] = .{
-                .id = arm.id,
                 .label = arm.label,
-                .fidelity = @tagName(arm.fidelity),
                 .cell_count = @min(cells, comparison_screen.max_cells),
             };
         }
