@@ -413,6 +413,7 @@ saying so, or shown as it came:
 | `engines` and `compare` with a manifest that has a NUL byte in a string or an empty `bin.*` path | Took the manifest | Exits with `2`, and names the file and line |
 | A `config.toml`, a directory of models, or `~/.config/zzzbench/engines/` that you may not read | Taken for a missing one | Reported on stderr. `models` exits with `2` for the first, `engines` and `compare` for the last |
 | `engines` and `compare` with an `--engine-dir` or a manifest that cannot be read | The name of an error, as in `engine discovery failed: FileNotFound` | Names the directory or file |
+| A model that is on the device when the [upload record](#results) cannot be written | Refused, as in `model sync failed: AccessDenied`; `--model` exited with `2` | Used, and stderr names the record |
 | What the device picker says of a host with a very long name | Nothing | Shortens the name |
 | The live comparison, and the progress of a model upload | Long names and narrow terminals wrapped their rows | Names are cut to the row; on a narrow terminal the comparison closes up its columns and leaves out words, never part of a number |
 
@@ -439,7 +440,8 @@ when it is the directory or the plan, so you can stop a long comparison early.
 
 The upload record lets later runs check a model's size instead of a full
 on-device checksum. Deleting it is safe: the next run verifies by checksum and
-skips unchanged uploads.
+skips unchanged uploads. When it cannot be written, as on a full disk, stderr says
+so and the model is used all the same.
 
 ## Exit Codes
 
