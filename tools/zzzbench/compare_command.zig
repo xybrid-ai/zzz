@@ -5,6 +5,7 @@
 
 const std = @import("std");
 const proto = @import("proto");
+const tui = @import("tuiz");
 
 const cli = @import("cli.zig");
 const json = @import("comparison/json.zig");
@@ -98,8 +99,7 @@ fn runOnScreen(
     try receipt.writeResult(result);
 
     live.markDone(result);
-    comparison_screen.render(live.snapshot()) catch {};
-    if (has_keys) waitForKey();
+    if (has_keys) drawUntilKey(&live) else comparison_screen.render(live.snapshot()) catch {};
     return result;
 }
 
@@ -111,7 +111,25 @@ fn drawUntilEnded(io: std.Io, live: *live_mod.LiveComparison, keys_readable: boo
         comparison_screen.render(live.snapshot()) catch {};
         if (live.runEnded()) return;
         if (keys_readable and readStopKey(&typed)) live.requestStop();
-        std.Io.sleep(io, .fromMilliseconds(100), .awake) catch {};
+        std.Io.sleep(io, .fromMilliseconds(turn_ms), .awake) catch {};
+    }
+}
+
+/// Between two looks at the keys and the size of the terminal.
+const turn_ms = 100;
+
+/// Shows the finished comparison until a key is pressed, laid out again for a
+/// terminal that changed its size.
+fn drawUntilKey(live: *live_mod.LiveComparison) void {
+    var pfd = [_]std.posix.pollfd{.{ .fd = std.posix.STDIN_FILENO, .events = std.posix.POLL.IN, .revents = 0 }};
+    var drawn_for: ?std.posix.winsize = null;
+    // Bounded: a comparison left running on a desk should not hold the
+    // alternate screen forever.
+    for (0..120 * std.time.ms_per_s / turn_ms) |turn| {
+        const size = tui.terminal.size();
+        if (turn == 0 or !std.meta.eql(size, drawn_for)) comparison_screen.render(live.snapshot()) catch {};
+        drawn_for = size;
+        if (std.posix.poll(&pfd, turn_ms) catch return != 0) return;
     }
 }
 
@@ -182,20 +200,6 @@ test "only q, Ctrl-C and Escape stop a comparison" {
         try std.testing.expect(stopRequested(&typed, ""));
         try std.testing.expect(!stopRequested(&typed, ""));
     }
-}
-
-fn waitForKey() void {
-    var pfd = [_]std.posix.pollfd{.{
-        .fd = std.posix.STDIN_FILENO,
-        .events = std.posix.POLL.IN,
-        .revents = 0,
-    }};
-    // Bounded: a comparison left running on a desk should not hold the
-    // alternate screen forever.
-    const ready = std.posix.poll(&pfd, 120_000) catch return;
-    if (ready == 0) return;
-    var buf: [8]u8 = undefined;
-    _ = std.posix.read(std.posix.STDIN_FILENO, &buf) catch {};
 }
 
 fn reportError(err: anyerror) void {
@@ -599,6 +603,29 @@ test "a signal ends a live comparison once the terminal is as it was" {
     try std.posix.kill(child.id.?, .TERM);
     try std.testing.expectEqual(std.process.Child.Term{ .signal = .TERM }, try terminal.finish(&child));
     _ = try terminal.expectLeft(1);
+}
+
+test "a finished comparison is laid out again when its terminal changes size, and any key leaves it" {
+    const Terminal = @import("stand_in.zig").Terminal;
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    var comparison: BuiltComparison = try .init(arena_state.allocator(), .screen);
+    defer comparison.deinit();
+    var terminal: Terminal = try .init();
+    defer terminal.deinit();
+    const thread = try std.Thread.spawn(.{}, StandInProbe.work, .{&comparison.probe});
+    // After the bench has gone, and its connection with it.
+    defer thread.join();
+    var child = try terminal.start(comparison.argv, &comparison.env, .terminal);
+    defer BuiltComparison.process.cleanup(&child, BuiltComparison.io);
+    // What its last row says, in a frame for each size.
+    for ([_]u16{ 100, 60, 30 }) |cols| {
+        if (cols < 100) try terminal.resize(cols, 40);
+        try terminal.waitFor("any key");
+        terminal.drawn.clearRetainingCapacity();
+    }
+    try terminal.press(" ");
+    try std.testing.expectEqual(std.process.Child.Term{ .exited = 0 }, try terminal.finish(&child));
 }
 
 test "a receipt that cannot be made is reported before the first run, and again beside the numbers" {

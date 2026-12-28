@@ -445,7 +445,7 @@ text was lost, cut without saying so, or shown as it came:
 | The dashboard's title with long names | Left out the status, `reconnecting` too | Keeps the status, and cuts the names |
 | The thermal verdict when no temperature was read | `cooled — ready to run` | `thermals not reported` |
 | A run that failed, in the race and among the peers | Kept its last average, and could lead or sort first with it | Has no rate |
-| A device lost during a comparison, other than the first | Not counted, as in `1 of 2 devices ran` | Counts as failed; one that had finished keeps its result |
+| A device lost during a comparison | Not counted, as in `1 of 2 devices ran`; losing the first device last left the footer at `1/2 finished` | Counts as failed, and the footer says when the comparison is over; one that had finished keeps its result |
 | `--compare` with a long name | Pushed the rate and the ratio off the row | Cuts the name |
 | Tabs and Windows line endings in the generated text | Showed as `?` | A tab is four spaces, and the line ends |
 | What the device picker says of a host with a very long name | Nothing | Shortens the name |
@@ -453,6 +453,7 @@ text was lost, cut without saying so, or shown as it came:
 | The device picker with stdout redirected, as in `zzzbench \| tee FILE` | Drawn for 86 by 24 whatever the terminal's size | Drawn for the terminal |
 | The run parameters under 66 columns | Wrapped the row of keys | Has two rows of keys |
 | The live comparison, and the progress of a model upload | Long names and narrow terminals wrapped their rows | Names are cut to the row; on a narrow terminal the comparison closes up its columns and leaves out words, never part of a number. A path in the comparison keeps its end, where the file's name is |
+| A finished live comparison, when the terminal changes size | Stayed as it was drawn, cut or wrapped | Is laid out again |
 | The terminal, when a signal such as `SIGTERM` ends the bench, or a panic does, while a screen is up | Stayed on that screen, with no cursor and no echo, until `reset` | Is as it was before the bench started, and the exit status is the signal's as before |
 | A message on stderr while a screen is up, such as why `--model` was refused or why the dashboard ended | Was written on that screen, and went with it | Follows once the screen has closed, one said several times only once. A stderr that leads to a file or a pipe has it at once, as before |
 | The live comparison on a terminal with few rows | A frame taller than the terminal scrolled, and its first rows were lost | The headings go first, then everything but the line that says which key stops the run or leaves the screen |
