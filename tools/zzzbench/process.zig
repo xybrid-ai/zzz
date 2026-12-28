@@ -242,10 +242,11 @@ pub fn capture(
 }
 
 /// Whether it was the launcher that exited, for want of a program to become:
-/// it says so under its own name. A program may exit with either status too.
+/// it says so under its own name. The status alone does not tell: a program may
+/// exit with 126 or 127 too, and macOS's shell with 1 when it is the program's
+/// interpreter that is not there.
 fn neverLaunched(output: Output) bool {
-    if (output.term != .exited) return false;
-    if (output.term.exited != 126 and output.term.exited != 127) return false;
+    if (output.term != .exited or output.succeeded()) return false;
     return std.mem.startsWith(u8, output.stderr, launcher_name ++ ":");
 }
 
@@ -459,6 +460,9 @@ test "a program that cannot be started is no exit status, and one that exits 127
     for ([_][]const u8{ "no-such-zzzbench-tool", "/no-such-zzzbench-tool", "./", "zzzbench-without-interpreter" }) |program| {
         try std.testing.expectError(error.ProgramMissing, run(gpa, io, &.{program}, .{ .environ_map = &tool.environ }));
     }
+    // What macOS's shell makes of the last one, on any system.
+    var said = (launcher_name ++ ": /bin/tool: /no-such-zzzbench-interpreter: bad interpreter: No such file or directory\n").*;
+    try std.testing.expect(neverLaunched(.{ .term = .{ .exited = 1 }, .stdout = &.{}, .stderr = &said }));
     const data = try std.fs.path.join(gpa, &.{ tool.dir, "data" });
     defer gpa.free(data);
     try std.testing.expectError(error.ProgramMissing, run(gpa, io, &.{data}, .{}));
