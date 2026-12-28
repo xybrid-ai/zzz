@@ -623,6 +623,48 @@ test "a probe that never answers is slow, not dead" {
     try std.testing.expect(failure.problem == .slow or failure.problem == .unknown);
 }
 
+test "a probe started here does not keep another device's connection open" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const net = @import("net_compat");
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    // Relative, so that it fits a socket address wherever the checkout is.
+    const device_endpoint = try std.fmt.allocPrint(arena, ".zig-cache/tmp/{s}/device.sock", .{tmp.sub_path});
+    const address: net.Address = try .initUnix(device_endpoint);
+    const listener = try net.socket(std.posix.AF.UNIX, std.posix.SOCK.STREAM, 0);
+    defer net.close(listener);
+    try net.bind(listener, address.ptr(), address.len());
+    try net.listen(listener, 1);
+    const bench = try wire.connectEndpoint(device_endpoint);
+    var bench_open = true;
+    defer if (bench_open) net.close(bench);
+    const device = try net.accept(listener, null, null, 0);
+    defer net.close(device);
+
+    // Outlives the bench's descriptor, and the wait below.
+    const probe = try fakeProbe(&tmp, "#!/bin/sh\nexec sleep 60\n");
+    defer std.testing.allocator.free(probe);
+    const endpoint = try std.fmt.allocPrint(arena, "tcp:{d}", .{try freePort()});
+    const failure = (try start(std.testing.allocator, arena, std.testing.io, endpoint, probe, null, 1)).?;
+    defer {
+        _ = std.c.kill(failure.started_pid, std.posix.SIG.KILL);
+        var status: c_int = 0;
+        _ = std.c.waitpid(failure.started_pid, &status, 0);
+    }
+
+    net.close(bench);
+    bench_open = false;
+    var pending = [_]std.posix.pollfd{.{ .fd = device, .events = std.posix.POLL.IN, .revents = 0 }};
+    try std.testing.expectEqual(1, try std.posix.poll(&pending, 5000));
+    var bytes: [1]u8 = undefined;
+    try std.testing.expectEqual(0, try std.posix.read(device, &bytes));
+    // The probe was running all along.
+    var status: c_int = 0;
+    try std.testing.expectEqual(0, std.c.waitpid(failure.started_pid, &status, std.c.W.NOHANG));
+}
+
 test "a port another program holds is named, with that program" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();

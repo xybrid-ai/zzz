@@ -71,28 +71,32 @@ fn libcErr(rc: anytype) ?Error {
     };
 }
 
+/// A new socket, close-on-exec whether or not `socket_type` asks for it: a
+/// connection has to end when its owner closes it, and a probe or an adb
+/// server started meanwhile can outlive the bench. `socket_type` accepts
+/// `std.posix.SOCK.NONBLOCK`.
+///
+/// Darwin sets both in a call of their own, so a child that another thread
+/// starts in between still inherits the socket.
 pub fn socket(domain: u32, socket_type: u32, protocol: u32) Error!fd_t {
     if (is_linux) {
         // Linux accepts SOCK_NONBLOCK / SOCK_CLOEXEC OR'd into the type
         // argument directly.
-        const rc = linux.socket(domain, socket_type, protocol);
+        const rc = linux.socket(domain, socket_type | std.posix.SOCK.CLOEXEC, protocol);
         if (linuxErr(rc)) |e| return e;
         return @intCast(rc);
     }
     // Darwin's socket(2) rejects the Linux-only SOCK_NONBLOCK /
     // SOCK_CLOEXEC type bits (EINVAL). Strip them, create the socket,
-    // then apply non-blocking via fcntl.
+    // then apply both via fcntl.
     const nonblock_requested = socket_type & std.posix.SOCK.NONBLOCK != 0;
     const filtered = socket_type & ~@as(u32, std.posix.SOCK.NONBLOCK | std.posix.SOCK.CLOEXEC);
     const rc = std.c.socket(@intCast(domain), @intCast(filtered), @intCast(protocol));
     if (libcErr(rc)) |e| return e;
     const fd: fd_t = rc;
-    if (nonblock_requested) {
-        setNonBlocking(fd) catch {
-            close(fd);
-            return Error.SocketError;
-        };
-    }
+    errdefer close(fd);
+    try setCloseOnExec(fd);
+    if (nonblock_requested) try setNonBlocking(fd);
     return fd;
 }
 
@@ -112,10 +116,10 @@ pub fn listen(fd: fd_t, backlog: u31) Error!void {
     if (libcErr(std.c.listen(fd, backlog))) |e| return e;
 }
 
-/// Accept a connection. `flags` accepts `std.posix.SOCK.NONBLOCK`. On
-/// Linux this maps to `accept4`'s flags argument; on Darwin (no
-/// `accept4`) the flag is applied with a follow-up `fcntl` so callers
-/// get identical non-blocking semantics on both platforms.
+/// Accept a connection, close-on-exec as `socket` makes one. `flags` accepts
+/// `std.posix.SOCK.NONBLOCK`. On Linux both map to `accept4`'s flags
+/// argument; on Darwin (no `accept4`) they are applied with a follow-up
+/// `fcntl` so callers get identical semantics on both platforms.
 pub fn accept(
     fd: fd_t,
     addr: ?*sockaddr,
@@ -123,19 +127,16 @@ pub fn accept(
     flags: u32,
 ) Error!fd_t {
     if (is_linux) {
-        const rc = linux.accept4(fd, addr, addr_len, flags);
+        const rc = linux.accept4(fd, addr, addr_len, flags | std.posix.SOCK.CLOEXEC);
         if (linuxErr(rc)) |e| return e;
         return @intCast(rc);
     }
     const rc = std.c.accept(fd, addr, addr_len);
     if (libcErr(rc)) |e| return e;
     const client: fd_t = rc;
-    if (flags & std.posix.SOCK.NONBLOCK != 0) {
-        setNonBlocking(client) catch {
-            close(client);
-            return Error.SocketError;
-        };
-    }
+    errdefer close(client);
+    try setCloseOnExec(client);
+    if (flags & std.posix.SOCK.NONBLOCK != 0) try setNonBlocking(client);
     return client;
 }
 
@@ -194,8 +195,13 @@ pub fn close(fd: fd_t) void {
     _ = std.c.close(fd);
 }
 
+/// What `SOCK_CLOEXEC` does on Linux, for Darwin, which has no such flag.
+fn setCloseOnExec(fd: fd_t) Error!void {
+    if (libcErr(std.c.fcntl(fd, std.posix.F.SETFD, @as(c_int, std.posix.FD_CLOEXEC)))) |e| return e;
+}
+
 /// Set `O_NONBLOCK` on `fd` via `fcntl`. Used by the engine-stdout pipe
-/// in zzzprobe and the Darwin `accept` path above.
+/// in zzzprobe and the Darwin paths above.
 pub fn setNonBlocking(fd: fd_t) Error!void {
     const nonblock_bit: usize = 1 << @bitOffsetOf(std.posix.O, "NONBLOCK");
     if (is_linux) {
@@ -323,4 +329,39 @@ fn parseIp4Bytes(text: []const u8) ?[4]u8 {
     }
     if (count != parts.len) return null;
     return parts;
+}
+
+test "no child inherits a socket made or accepted here, whatever flags were asked for" {
+    const testing = std.testing;
+    const SOCK = std.posix.SOCK;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    // Relative, so that it fits a socket address wherever the checkout is.
+    var path_buf: [64]u8 = undefined;
+    const address: Address = try .initUnix(try std.fmt.bufPrint(&path_buf, ".zig-cache/tmp/{s}/test.sock", .{tmp.sub_path}));
+    const listener = try socket(std.posix.AF.UNIX, SOCK.STREAM, 0);
+    defer close(listener);
+    try bind(listener, address.ptr(), address.len());
+    try listen(listener, 1);
+    try expectFlags(listener, .{ .nonblocking = false });
+
+    for ([_]u32{ 0, SOCK.CLOEXEC, SOCK.NONBLOCK, SOCK.NONBLOCK | SOCK.CLOEXEC }) |flags| {
+        const client = try socket(std.posix.AF.UNIX, SOCK.STREAM | flags, 0);
+        defer close(client);
+        try connect(client, address.ptr(), address.len());
+        const accepted = try accept(listener, null, null, flags);
+        defer close(accepted);
+        for ([_]fd_t{ client, accepted }) |fd| try expectFlags(fd, .{ .nonblocking = flags & SOCK.NONBLOCK != 0 });
+    }
+}
+
+fn expectFlags(fd: fd_t, expected: struct { nonblocking: bool }) !void {
+    const F = std.posix.F;
+    const descriptor = if (is_linux) linux.fcntl(fd, F.GETFD, 0) else std.c.fcntl(fd, F.GETFD);
+    try std.testing.expectEqual(std.posix.E.SUCCESS, std.posix.errno(descriptor));
+    try std.testing.expect(descriptor & std.posix.FD_CLOEXEC != 0);
+    const status = if (is_linux) linux.fcntl(fd, F.GETFL, 0) else std.c.fcntl(fd, F.GETFL);
+    try std.testing.expectEqual(std.posix.E.SUCCESS, std.posix.errno(status));
+    const nonblock_bit = 1 << @bitOffsetOf(std.posix.O, "NONBLOCK");
+    try std.testing.expectEqual(expected.nonblocking, status & nonblock_bit != 0);
 }
