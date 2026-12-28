@@ -9,6 +9,9 @@
 //!   it is what the command was asked for: that is `report`, which fails.
 //! - Screens are escape sequences, so `write` and `writeErr` pass them on as
 //!   they are. Whoever draws one filters the text it did not write.
+//! - A screen has the terminal from `enterScreen` until `leaveScreen`: raw mode
+//!   and the alternate screen are entered and left nowhere else. A signal that
+//!   ends the bench and a panic leave it too.
 //!
 //! No other application file writes to either stream, but for the processes
 //! that are not the bench talking to its user: ssh's askpass program
@@ -27,13 +30,19 @@ const tui = @import("tuiz");
 
 /// Write every byte to stdout, tolerating short writes.
 pub fn write(bytes: []const u8) !void {
-    try writeFd(std.posix.STDOUT_FILENO, bytes);
+    try draw(.stdout, bytes);
 }
 
 /// The same, to stderr. The device picker at startup draws here, so that
 /// `zzzbench | tee` works.
 pub fn writeErr(bytes: []const u8) !void {
-    try writeFd(std.posix.STDERR_FILENO, bytes);
+    try draw(.stderr, bytes);
+}
+
+fn draw(on: Stream, bytes: []const u8) !void {
+    lockTerminal();
+    defer unlockTerminal();
+    try writeFd(on.fd(), bytes);
 }
 
 /// The size of the terminal `writeErr` reaches, or null when that is none.
@@ -42,6 +51,214 @@ pub fn sizeErr() ?std.posix.winsize {
     var size: std.posix.winsize = undefined;
     if (std.c.ioctl(std.posix.STDERR_FILENO, std.c.T.IOCGWINSZ, &size) != 0) return null;
     return size;
+}
+
+/// Where a screen is drawn: the dashboard and the live comparison on stdout, the
+/// device picker at startup on stderr.
+pub const Stream = enum {
+    stdout,
+    stderr,
+
+    fn fd(self: Stream) std.posix.fd_t {
+        return switch (self) {
+            .stdout => std.posix.STDOUT_FILENO,
+            .stderr => std.posix.STDERR_FILENO,
+        };
+    }
+
+    fn entering(self: Stream) []const u8 {
+        return switch (self) {
+            .stdout => tui.terminal.enter_alt_screen,
+            // Not the pair for stdout, whose end turns bracketed paste on: a
+            // login may come next, and would get a pasted password in brackets.
+            .stderr => "\x1b[?1049h\x1b[?25l",
+        };
+    }
+
+    /// Plain text first: a signal may have cut a frame short in a colour.
+    fn leaving(self: Stream) []const u8 {
+        return switch (self) {
+            .stdout => "\x1b[0m" ++ tui.terminal.leave_alt_screen,
+            .stderr => "\x1b[0m\x1b[?25h\x1b[?1049l",
+        };
+    }
+};
+
+/// What it takes to give the terminal back.
+const Screen = struct {
+    on: Stream,
+    /// The mode stdin was found in; null when it is no terminal.
+    mode: ?std.posix.termios,
+    /// The one that draws. Signals are handled on it, so that nothing is left
+    /// that would go on with a frame.
+    thread: std.c.pthread_t,
+    /// A child has the bench's handlers until it executes its program, but not
+    /// its screen.
+    process: std.c.pid_t,
+    /// What `ending_signals` did before.
+    actions: [ending_signals.len]std.posix.Sigaction,
+};
+
+/// The process has one terminal, and so one screen at a time. The thread that
+/// draws writes it, before it sets `screen_up`; a handler or a panic on any
+/// thread may read it after.
+var screen: Screen = undefined;
+
+/// Whether the terminal is a screen's: set before it is changed, and cleared once
+/// it is as it was. A signal in the middle of leaving repeats what is done, which
+/// changes nothing.
+var screen_up: std.atomic.Value(bool) = .init(false);
+
+/// Taken by the thread that draws for as long as it writes to the terminal or
+/// changes it, and for good by a panic on another. A handler does without: the
+/// thread it runs on is the one that may have it.
+var terminal_taken: std.atomic.Value(bool) = .init(false);
+
+fn lockTerminal() void {
+    while (terminal_taken.swap(true, .acquire)) waitBriefly();
+}
+
+fn unlockTerminal() void {
+    terminal_taken.store(false, .release);
+}
+
+fn waitBriefly() void {
+    _ = std.c.poll(&.{}, 0, 1);
+}
+
+/// Give the terminal to a screen on `on`, from the thread that will draw it.
+/// Whether stdin is a terminal too, and so has keys to read: without one the
+/// screen is drawn all the same. An error leaves the terminal as it was; after
+/// any other return the caller owes a `leaveScreen`.
+pub fn enterScreen(on: Stream) !bool {
+    errdefer leaveScreen();
+    const stdin = std.posix.STDIN_FILENO;
+    const keys = keys: {
+        lockTerminal();
+        defer unlockTerminal();
+        screen = .{
+            .on = on,
+            // `RawTty` has a copy as well, but only once the mode has changed.
+            .mode = if (std.c.isatty(stdin) == 0) null else std.posix.tcgetattr(stdin) catch null,
+            .thread = std.c.pthread_self(),
+            .process = std.c.getpid(),
+            .actions = undefined,
+        };
+        for (ending_signals, &screen.actions) |signal, *action| std.posix.sigaction(signal, null, action);
+        screen_up.store(true, .release);
+        catchSignals();
+        const keys = tui.RawTty.enable().enabled;
+        try writeFd(on.fd(), on.entering());
+        break :keys keys;
+    };
+    if (keys) tui.terminal.drainStdin();
+    return keys;
+}
+
+/// Give the terminal back as it was found. Does nothing when that has been done.
+pub fn leaveScreen() void {
+    lockTerminal();
+    defer unlockTerminal();
+    giveBack(.leaving);
+}
+
+/// `leaveScreen` for somebody who has to ask on the terminal while a screen has
+/// it. Returns what `takeBackTerminal` needs, or null when there is no screen.
+pub fn lendTerminal() ?Stream {
+    if (!screen_up.load(.acquire)) return null;
+    leaveScreen();
+    return screen.on;
+}
+
+/// The screen's terminal again, empty. A write that fails here fails again in
+/// the next frame, which reports it.
+pub fn takeBackTerminal(on: Stream) void {
+    _ = enterScreen(on) catch return;
+    draw(on, tui.terminal.home_and_clear_below) catch {};
+}
+
+/// The first thing a panic does, whichever thread it is on. The thread that
+/// draws finishes what it is writing and then waits for the end of the process,
+/// so no frame is drawn over the message.
+pub fn leaveScreenInPanic() void {
+    if (!screen_up.load(.acquire)) return;
+    if (std.c.pthread_self() != screen.thread) {
+        var waited_ms: usize = 0;
+        while (terminal_taken.swap(true, .acquire) and waited_ms < 250) : (waited_ms += 1) waitBriefly();
+    }
+    giveBack(.ending);
+}
+
+/// Why the terminal is given back: the screen is done, or the process is.
+const Reason = enum { leaving, ending };
+
+/// How long a process that is ending waits for the terminal to take anything. One
+/// that has stalled must not keep it from ending.
+const ending_patience_ms = std.time.ms_per_s;
+
+/// Only system calls, for a handler. Called on the thread that draws, or with
+/// `terminal_taken`.
+fn giveBack(reason: Reason) void {
+    const stdin = std.posix.STDIN_FILENO;
+    if (screen_up.load(.acquire)) {
+        const fd = screen.on.fd();
+        var room = [_]std.posix.pollfd{.{ .fd = fd, .events = std.posix.POLL.OUT, .revents = 0 }};
+        const stalled = reason == .ending and std.c.poll(&room, room.len, ending_patience_ms) == 0;
+        // With the terminal gone there is no screen to leave.
+        if (!stalled) writeFd(fd, screen.on.leaving()) catch {};
+        // What was typed at the screen is dropped either way: it is not for the
+        // shell. `.FLUSH` does that too, but first waits for the terminal to
+        // take all that was written.
+        if (screen.mode) |*mode| switch (reason) {
+            .leaving => std.posix.tcsetattr(stdin, .FLUSH, mode.*) catch {},
+            .ending => {
+                _ = tcflush(stdin, tciflush);
+                _ = std.c.tcsetattr(stdin, .NOW, mode);
+            },
+        };
+        screen_up.store(false, .release);
+    }
+    releaseSignals();
+}
+
+extern "c" fn tcflush(fd: std.c.fd_t, queue: c_int) c_int;
+/// `TCIFLUSH`, which std does not have.
+const tciflush: c_int = if (builtin.os.tag == .linux) 0 else 1;
+
+/// Those that end a program which does nothing about them. In raw mode no key
+/// sends one, so they come from outside, or from a terminal that is going away.
+const ending_signals = [_]std.posix.SIG{ .TERM, .HUP, .INT, .QUIT };
+
+/// Only while a screen is up. A child starts without the handlers, since its
+/// program replaces them. A signal that is ignored stays so, for the bench and
+/// for its children, as `nohup` means it to.
+fn catchSignals() void {
+    // One signal at a time. And a bench in the background may set the terminal's
+    // mode in a handler, without being stopped for it.
+    var mask = std.posix.sigemptyset();
+    for (ending_signals ++ .{std.posix.SIG.TTOU}) |signal| std.posix.sigaddset(&mask, signal);
+    const action: std.posix.Sigaction = .{ .handler = .{ .handler = endBySignal }, .mask = mask, .flags = std.posix.SA.RESTART };
+    for (ending_signals, &screen.actions) |signal, *before| {
+        if (before.handler.handler != std.posix.SIG.IGN) std.posix.sigaction(signal, &action, null);
+    }
+}
+
+fn releaseSignals() void {
+    for (ending_signals, &screen.actions) |signal, *action| std.posix.sigaction(signal, action, null);
+}
+
+/// Gives the terminal back and lets the signal do what it does without a screen,
+/// so that whoever waits for the bench sees what ended it. It is blocked until
+/// this returns, and ends the process then.
+fn endBySignal(signal: std.posix.SIG) callconv(.c) void {
+    if (std.c.getpid() == screen.process) {
+        if (std.c.pthread_self() != screen.thread) {
+            _ = std.c.pthread_kill(screen.thread, signal);
+            return;
+        }
+        giveBack(.ending);
+    } else releaseSignals();
+    _ = std.c.raise(signal);
 }
 
 /// A writer for a command's output, through `buffer`. The caller flushes it,
@@ -424,4 +641,96 @@ test "a command's output that cannot be written is a failure" {
     try listing.interface.writeAll("DEVICE\n");
     try std.testing.expectError(error.WriteFailed, listing.interface.flush());
     try std.testing.expectEqual(error.BrokenPipe, listing.err.?);
+}
+
+test "a login has the terminal as the shell knows it, and the screen comes back after" {
+    const Terminal = @import("stand_in.zig").Terminal;
+    var terminal: Terminal = try .init();
+    defer terminal.deinit();
+    try terminal.attach();
+    defer terminal.detach();
+    try std.testing.expectEqual(null, lendTerminal());
+
+    var before: std.posix.Sigaction = undefined;
+    std.posix.sigaction(.TERM, null, &before);
+    for ([_]Stream{ .stdout, .stderr }, 0..) |on, round| {
+        try std.testing.expect(try enterScreen(on));
+        defer leaveScreen();
+        try std.testing.expectEqual(on, lendTerminal());
+        try terminal.readRest();
+        _ = try terminal.expectLeft(2 * round + 1);
+        takeBackTerminal(on);
+        try std.testing.expect(!(try std.posix.tcgetattr(terminal.near)).lflag.ICANON);
+        leaveScreen();
+        try terminal.readRest();
+        _ = try terminal.expectLeft(2 * round + 2);
+    }
+    // The last of the two was left again by its `defer`.
+    try terminal.readRest();
+    _ = try terminal.expectLeft(4);
+    var after: std.posix.Sigaction = undefined;
+    std.posix.sigaction(.TERM, null, &after);
+    try std.testing.expectEqual(before.handler.handler, after.handler.handler);
+}
+
+test "a panic leaves the screen before it prints, and no other thread draws after it" {
+    const Terminal = @import("stand_in.zig").Terminal;
+    const Drawing = struct {
+        frames: std.atomic.Value(u32) = .init(1),
+        started: std.atomic.Value(u32) = .init(0),
+        failure: ?anyerror = null,
+
+        /// Draws the first frame, and each that is asked for.
+        fn work(self: *@This()) void {
+            self.drawAll() catch |err| {
+                self.failure = err;
+            };
+        }
+
+        fn drawAll(self: *@This()) !void {
+            _ = try enterScreen(.stdout);
+            defer leaveScreen();
+            while (self.started.load(.acquire) < 2) {
+                if (self.started.load(.acquire) == self.frames.load(.acquire)) {
+                    waitBriefly();
+                    continue;
+                }
+                _ = self.started.fetchAdd(1, .acq_rel);
+                try write("a frame" ++ Terminal.frame_end);
+            }
+        }
+    };
+    var terminal: Terminal = try .init();
+    defer terminal.deinit();
+    try terminal.attach();
+    defer terminal.detach();
+
+    var drawing: Drawing = .{};
+    const thread = try std.Thread.spawn(.{}, Drawing.work, .{&drawing});
+    {
+        // It ends once it may draw again, which no thread does in a real panic.
+        defer {
+            drawing.frames.store(2, .release);
+            unlockTerminal();
+            thread.join();
+        }
+        try terminal.waitFor(Terminal.frame_end);
+        leaveScreenInPanic();
+        try writeFd(std.posix.STDERR_FILENO, "thread 1 panic: why");
+        drawing.frames.store(2, .release);
+        while (drawing.started.load(.acquire) < 2) waitBriefly();
+        try terminal.readRest();
+        try std.testing.expectStringEndsWith(try terminal.expectLeft(1), "h\x1b[?2004hthread 1 panic: why");
+    }
+    try std.testing.expectEqual(null, drawing.failure);
+    try terminal.readRest();
+    try std.testing.expectEqual(1, std.mem.count(u8, terminal.drawn.written(), "\x1b[?1049l"));
+
+    // On the thread that draws, and once more without a screen.
+    _ = try enterScreen(.stdout);
+    defer leaveScreen();
+    try write("a frame");
+    for (0..2) |_| leaveScreenInPanic();
+    try terminal.readRest();
+    _ = try terminal.expectLeft(2);
 }

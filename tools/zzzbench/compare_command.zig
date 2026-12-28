@@ -5,7 +5,6 @@
 
 const std = @import("std");
 const proto = @import("proto");
-const tui = @import("tuiz");
 
 const cli = @import("cli.zig");
 const json = @import("comparison/json.zig");
@@ -78,13 +77,8 @@ fn runOnScreen(
     var live: live_mod.LiveComparison = .{ .io = io, .receipt = receipt };
     live.seed(prepared.plan);
 
-    var raw_tty = tui.RawTty.enable();
-    defer raw_tty.disable();
-    try tty.write(tui.terminal.enter_alt_screen);
-    // Nothing to do about a stdout that has gone away: the numbers go there
-    // next, and say so.
-    defer tty.write(tui.terminal.leave_alt_screen) catch {};
-    if (raw_tty.enabled) tui.terminal.drainStdin();
+    const has_keys = try tty.enterScreen(.stdout);
+    defer tty.leaveScreen();
 
     var worker: live_mod.Worker = .{
         .gpa = gpa,
@@ -96,7 +90,7 @@ fn runOnScreen(
     const thread = try std.Thread.spawn(.{}, live_mod.Worker.work, .{&worker});
     // Returns once the worker has ended, and has no other way out: the worker
     // uses `live`, the receipt and the connection until then.
-    drawUntilEnded(io, &live, raw_tty.enabled);
+    drawUntilEnded(io, &live, has_keys);
     thread.join();
 
     if (worker.failure) |err| return err;
@@ -105,7 +99,7 @@ fn runOnScreen(
 
     live.markDone(result);
     comparison_screen.render(live.snapshot()) catch {};
-    if (raw_tty.enabled) waitForKey();
+    if (has_keys) waitForKey();
     return result;
 }
 
@@ -342,6 +336,8 @@ const StandInProbe = struct {
     stderr: ?std.Io.File = null,
     said_buf: [512]u8 = undefined,
     said: []const u8 = "",
+    /// The first engine never answers.
+    stalls: bool = false,
     failure: ?anyerror = null,
 
     fn listen(path: []const u8) !net.fd_t {
@@ -397,6 +393,7 @@ const StandInProbe = struct {
                 running = true;
             }
             try probe.sendEvent(.{ .kind = .accepted, .run_id = request.run_id });
+            if (self.stalls and answer.len > 0) continue;
             try probe.sendOutput(request.run_id, 0, .stdout, answer);
             try probe.sendEvent(.{ .kind = .exited, .run_id = request.run_id });
         }
@@ -582,6 +579,26 @@ test "both front ends say what the receipt lacks when stdout has gone away" {
         const root = try comparison.receiptPath(arena);
         try testing.expectEqualStrings(try std.fmt.allocPrint(arena, spoiled ++ "zzzbench compare: WriteFailed\n", .{root}), said.written());
     }
+}
+
+test "a signal ends a live comparison once the terminal is as it was" {
+    const Terminal = @import("stand_in.zig").Terminal;
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    var comparison: BuiltComparison = try .init(arena_state.allocator(), .screen);
+    defer comparison.deinit();
+    comparison.probe.stalls = true;
+    var terminal: Terminal = try .init();
+    defer terminal.deinit();
+    const thread = try std.Thread.spawn(.{}, StandInProbe.work, .{&comparison.probe});
+    // After the bench has gone, and its connection with it.
+    defer thread.join();
+    var child = try terminal.start(comparison.argv, &comparison.env, .terminal);
+    defer BuiltComparison.process.cleanup(&child, BuiltComparison.io);
+    try terminal.waitFor(Terminal.frame_end);
+    try std.posix.kill(child.id.?, .TERM);
+    try std.testing.expectEqual(std.process.Child.Term{ .signal = .TERM }, try terminal.finish(&child));
+    _ = try terminal.expectLeft(1);
 }
 
 test "a receipt that cannot be made is reported before the first run, and again beside the numbers" {

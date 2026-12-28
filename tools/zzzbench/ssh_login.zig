@@ -52,22 +52,6 @@ const drain_ns: i128 = std.time.ns_per_s;
 /// it has been sent SIGTERM: the session supervisor's graces.
 const exit_grace_ms: u32 = 2000;
 
-/// The view that holds the terminal, when one does: a login steps out of
-/// it while ssh asks, and back in after.
-pub const Terminal = struct {
-    context: *anyopaque,
-    leave: *const fn (context: *anyopaque) void,
-    enter: *const fn (context: *anyopaque) void,
-};
-
-/// The main thread's, which draws the view and runs every login.
-var terminal_owner: ?Terminal = null;
-
-/// The owner's context is borrowed until the next call.
-pub fn setTerminalOwner(owner: ?Terminal) void {
-    terminal_owner = owner;
-}
-
 const Master = struct {
     host: []const u8,
     /// `ControlPath=SOCKET`, the option every later ssh to `host` takes.
@@ -162,8 +146,9 @@ fn login(io: std.Io, host: []const u8, label: []const u8, address: []const u8) !
     argv_buf[0..3].* = .{ exe_buf[0..exe_len], trampoline_flag, "--" };
     @memcpy(argv_buf[3..][0..ssh_args.len], ssh_args);
 
-    if (terminal_owner) |owner| owner.leave(owner.context);
-    defer if (terminal_owner) |owner| owner.enter(owner.context);
+    // A screen makes way while ssh asks, and is back after.
+    const screen = tty.lendTerminal();
+    defer if (screen) |on| tty.takeBackTerminal(on);
     tty.diag("zzzbench: logging in to {f}{s}{f}{s} — ssh asks below; Ctrl-C skips this host\n", .{
         tty.safe(label),
         if (address.len > 0) " (" else "",

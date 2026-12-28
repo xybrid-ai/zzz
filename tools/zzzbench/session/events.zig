@@ -24,7 +24,6 @@ const engine_mod = @import("../engine.zig");
 const keys = @import("../keys.zig");
 const models = @import("models.zig");
 const runs = @import("runs.zig");
-const ssh_login = @import("../ssh_login.zig");
 const theme = @import("../ui/theme.zig");
 const tty = @import("../tty.zig");
 const wire = @import("../wire.zig");
@@ -37,31 +36,6 @@ const poll_timeout_ms: i32 = 100;
 /// The size drawn for when stdout does not say its own, as when it is a pipe.
 const default_winsize = std.posix.winsize{ .col = 86, .row = 24, .xpixel = 0, .ypixel = 0 };
 
-/// The dashboard's hold on the terminal, released while a login lets ssh
-/// ask on it (`ssh_login.Terminal`) and taken back after. A write that fails
-/// here fails again in the next frame, which reports it.
-const DashboardTerminal = struct {
-    raw: *tui.RawTty,
-
-    fn owner(self: *DashboardTerminal) ssh_login.Terminal {
-        return .{ .context = self, .leave = leave, .enter = enter };
-    }
-
-    fn leave(context: *anyopaque) void {
-        const self: *DashboardTerminal = @ptrCast(@alignCast(context));
-        tty.write(tui.terminal.leave_alt_screen) catch {};
-        self.raw.disable();
-    }
-
-    fn enter(context: *anyopaque) void {
-        const self: *DashboardTerminal = @ptrCast(@alignCast(context));
-        self.raw.* = tui.RawTty.enable();
-        tty.write(tui.terminal.enter_alt_screen) catch {};
-        if (self.raw.enabled) tui.terminal.drainStdin();
-        tty.write(tui.terminal.home_and_clear_below) catch {};
-    }
-};
-
 /// Run the dashboard until the operator quits. `session` stays connected; the
 /// caller closes it.
 pub fn run(session: *Session) !void {
@@ -69,20 +43,10 @@ pub fn run(session: *Session) !void {
     for (session.devices.peers) |*p| p.tryReconnect();
 
     // With a stdin that is no terminal the dashboard runs without keys.
-    var raw_tty = tui.RawTty.enable();
-    defer raw_tty.disable();
-
+    const has_keys = try tty.enterScreen(.stdout);
+    defer tty.leaveScreen();
+    if (has_keys) tui.terminal.watchResize();
     var view = tui.Viewport.fromWinsize(tui.terminal.size() orelse default_winsize, theme.limits);
-    if (raw_tty.enabled) tui.terminal.watchResize();
-
-    try tty.write(tui.terminal.enter_alt_screen);
-    defer tty.write(tui.terminal.leave_alt_screen) catch {};
-    if (raw_tty.enabled) tui.terminal.drainStdin();
-    // A login from here (adding a host in Compare, `l`) steps out of the
-    // dashboard while ssh asks, and back in after.
-    var terminal: DashboardTerminal = .{ .raw = &raw_tty };
-    ssh_login.setTerminalOwner(terminal.owner());
-    defer ssh_login.setTerminalOwner(null);
 
     // `--model` is applied here because its sync screen has to be drawn on the
     // alternate screen, and after the peers have had time to send the Hello
@@ -145,7 +109,7 @@ pub fn run(session: *Session) !void {
             }
         }
         var stdin_idx: ?usize = null;
-        if (raw_tty.enabled) {
+        if (has_keys) {
             stdin_idx = npfd;
             pfds[npfd] = pollIn(std.posix.STDIN_FILENO);
             npfd += 1;

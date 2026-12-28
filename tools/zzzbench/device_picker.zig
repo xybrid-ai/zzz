@@ -133,13 +133,9 @@ pub fn interactive(allocator: std.mem.Allocator, candidates: []device.Candidate,
     var picker = try Picker.init(allocator, candidates, .{ .expanded = options.expanded, .checks = options.checks, .notice = options.notice });
     defer picker.deinit(allocator);
     picker.pickFirst();
-    var raw = tui.RawTty.enable();
-    defer raw.disable();
-    if (!raw.enabled) return error.InteractiveSelectionNeedsTty;
-
-    try tty.writeErr("\x1b[?1049h\x1b[?25l");
-    // With stderr gone there is no screen to leave.
-    defer tty.writeErr("\x1b[?25h\x1b[?1049l") catch {};
+    const has_keys = try tty.enterScreen(.stderr);
+    defer tty.leaveScreen();
+    if (!has_keys) return error.InteractiveSelectionNeedsTty;
 
     var typed: keys.Splitter = .{};
     var dirty = true;
@@ -797,4 +793,29 @@ test "the frame of a folded group shows its header and summary, not its hosts" {
     try std.testing.expect(std.mem.indexOf(u8, frame, "ProxyCommand") != null);
     var lines = std.mem.splitScalar(u8, frame, '\n');
     while (lines.next()) |line| try std.testing.expect(tui.cell.width(line) < 140);
+}
+
+test "a signal ends the picker at startup once the terminal is as it was" {
+    const process = @import("process.zig");
+    const Terminal = @import("stand_in.zig").Terminal;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, ".ssh");
+    try tmp.dir.writeFile(io, .{ .sub_path = ".ssh/config", .data = "Host example-pi\nHost example-board\n" });
+    const home = try tmp.dir.realPathFileAlloc(io, ".", std.testing.allocator);
+    defer std.testing.allocator.free(home);
+    var environ: std.process.Environ.Map = .init(std.testing.allocator);
+    defer environ.deinit();
+    try environ.put("PATH", "/no-such-zzzbench-test-path");
+    try environ.put("HOME", home);
+
+    var terminal: Terminal = try .init();
+    defer terminal.deinit();
+    var child = try terminal.start(&.{ @import("test_options").zzzbench_exe, "--platform", "linux" }, &environ, .terminal);
+    defer process.cleanup(&child, io);
+    try terminal.waitFor(Terminal.frame_end);
+    try std.posix.kill(child.id.?, .TERM);
+    try std.testing.expectEqual(std.process.Child.Term{ .signal = .TERM }, try terminal.finish(&child));
+    _ = try terminal.expectLeft(1);
 }

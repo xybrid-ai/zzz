@@ -18,6 +18,7 @@ test {
     _ = @import("comparison/run.zig");
     _ = @import("comparison/table.zig");
     _ = @import("config_file.zig");
+    _ = @import("dashboard_command.zig");
     _ = @import("main.zig");
     _ = @import("open_devices.zig");
     _ = @import("session/connection.zig");

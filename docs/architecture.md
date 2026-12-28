@@ -81,7 +81,7 @@ execution paths.
 | `tools/zzzbench/discovery/`, `bundle.zig`, `model_sync.zig` | Device discovery, supplied-binary setup, model transfer |
 | `tools/zzzbench/ssh_*.zig`, `ssh_check_scripts/`, `remote_digest.zig` | SSH transport, logins, staging, lifecycle checks, on-device digests |
 | `tools/zzzbench/model_catalog.zig`, `config_file.zig` | Model-file discovery; the lists in the user's `config.toml` |
-| `tools/zzzbench/tty.zig` | The one way out to the terminal: exact output, filtered diagnostics |
+| `tools/zzzbench/tty.zig` | The one way out to the terminal: exact output, filtered diagnostics, entering and leaving a screen |
 | `tools/zzzbench/ui/`, `viewport.zig` | Terminal screens, and the sizes they are laid out for |
 | `shared/proto.zig`, `engine_contract.zig` | Probe wire format and zzz executable identity contract |
 | `shared/gguf_metadata.zig`, `mmap_reader.zig` | Metadata-only inspection of a mapped model file |
@@ -243,6 +243,9 @@ this section says otherwise. Remove an entry with the change that makes it untru
 - The SSH client, its sessions and logins, and a few flags belong to the process,
   not to a session: every `ssh` must be ended when the bench exits, whoever started
   it. Two independent users in one process would share them.
+- The terminal belongs to the process too. `tty.zig` knows of one screen, and while
+  that is up it handles `SIGTERM`, `SIGHUP`, `SIGINT`, and `SIGQUIT` for the whole
+  process, on the thread that draws. Nothing else may handle them meanwhile.
 - `pushed.json`, the record of uploaded models, is not locked. Of two benches at
   once the later can drop an entry of the other, which costs one checksum on the
   device and never a wrong model.
@@ -269,6 +272,12 @@ this section says otherwise. Remove an entry with the change that makes it untru
   receipt could not be saved during the run.
 - The dashboard cannot end a run that a probe has started. `r` pressed twice marks
   the run as failed, and the device finishes it on its own.
+- A signal that ends the bench ends nothing else. An `ssh` session leaves because its
+  input closes, but the host engine runs on until it next writes to its closed pipe,
+  a command of `adb` until it is done, and a run on a device to its end. A comparison
+  leaves a receipt without a result.
+- `SIGKILL`, and a crash that is no panic, such as a bad memory access, leave the
+  terminal in the mode of the screen. `reset` repairs it.
 
 **Costs**
 

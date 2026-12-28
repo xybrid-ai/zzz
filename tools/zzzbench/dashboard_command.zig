@@ -106,3 +106,89 @@ fn hostSelected(targets: []const model_sync.Target) bool {
     }
     return false;
 }
+
+/// The built bench on a terminal, showing the dashboard of a stand-in probe.
+const BuiltDashboard = struct {
+    const process = @import("process.zig");
+    const proto = @import("proto");
+    const stand_in = @import("stand_in.zig");
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+
+    probe: stand_in.Probe,
+    terminal: stand_in.Terminal,
+    environ: std.process.Environ.Map,
+    /// What goes ahead of the bench on its command line, and becomes it.
+    launcher: []const []const u8 = &.{},
+
+    fn init() !BuiltDashboard {
+        var probe: stand_in.Probe = try .init();
+        errdefer probe.deinit();
+        probe.stays = true;
+        var terminal: stand_in.Terminal = try .init();
+        errdefer terminal.deinit();
+        var environ: std.process.Environ.Map = .init(gpa);
+        errdefer environ.deinit();
+        try environ.put("PATH", "/no-such-zzzbench-test-path");
+        return .{ .probe = probe, .terminal = terminal, .environ = environ };
+    }
+
+    fn deinit(self: *BuiltDashboard) void {
+        self.environ.deinit();
+        self.terminal.deinit();
+        self.probe.deinit();
+    }
+
+    const Event = union(enum) { signal: std.posix.SIG, key: u8 };
+
+    /// How it ends, with `options` on its command line, once it has drawn a
+    /// frame and then got all of `sent`. With `said` its stderr is a pipe, and
+    /// what it says there goes to `said`.
+    fn run(self: *BuiltDashboard, options: []const []const u8, sent: []const Event, said: ?*std.Io.Writer.Allocating) !std.process.Child.Term {
+        const hello: proto.Hello = .{ .capabilities = 0, .platform = proto.platform_android };
+        self.probe.greeting = std.mem.asBytes(&hello);
+        const argv = try std.mem.concat(gpa, []const u8, &.{ self.launcher, &.{ @import("test_options").zzzbench_exe, self.probe.endpoint }, options });
+        defer gpa.free(argv);
+        const thread = try std.Thread.spawn(.{}, stand_in.Probe.serve, .{&self.probe});
+        // After the bench has gone, and its connection with it.
+        defer thread.join();
+        var child = try self.terminal.start(argv, &self.environ, if (said == null) .terminal else .pipe);
+        defer process.cleanup(&child, io);
+        for (sent) |event| {
+            try self.terminal.waitFor(stand_in.Terminal.frame_end);
+            switch (event) {
+                .signal => |signal| try std.posix.kill(child.id.?, signal),
+                .key => |key| if (std.c.write(self.terminal.far, &.{key}, 1) != 1) return error.KeyNotSent,
+            }
+        }
+        const term = try self.terminal.finish(&child);
+        if (said) |text| {
+            var buf: [512]u8 = undefined;
+            while (child.stderr.?.readStreaming(io, &.{&buf})) |n| {
+                try text.writer.writeAll(buf[0..n]);
+            } else |err| if (err != error.EndOfStream) return err;
+        }
+        return term;
+    }
+};
+
+test "a signal ends the dashboard once the terminal is as it was, with the status it always had" {
+    for (BuiltDashboard.stand_in.Terminal.ending_signals) |signal| {
+        errdefer std.debug.print("with {t}\n", .{signal});
+        var dashboard: BuiltDashboard = try .init();
+        defer dashboard.deinit();
+        const term = try dashboard.run(&.{}, &.{.{ .signal = signal }}, null);
+        try std.testing.expectEqual(std.process.Child.Term{ .signal = signal }, term);
+        _ = try dashboard.terminal.expectLeft(1);
+    }
+}
+
+test "a signal the bench was started to ignore does not end the dashboard" {
+    var dashboard: BuiltDashboard = try .init();
+    defer dashboard.deinit();
+    // As `nohup` does. The key would not arrive in the terminal's own mode.
+    dashboard.launcher = &.{ "/bin/sh", "-c", "trap '' HUP; exec \"$0\" \"$@\"" };
+    const term = try dashboard.run(&.{}, &.{ .{ .signal = .HUP }, .{ .key = 'q' } }, null);
+    try std.testing.expectEqual(std.process.Child.Term{ .exited = 0 }, term);
+    _ = try dashboard.terminal.expectLeft(1);
+}
