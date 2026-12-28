@@ -13,8 +13,10 @@ const proto = @import("proto");
 
 const bundle = @import("../bundle.zig");
 const exec_client = @import("../exec_client.zig");
+const failing_io = @import("../failing_io.zig");
 const ssh_store = @import("../ssh_store.zig");
 const ssh_transport = @import("../ssh_transport.zig");
+const stand_in = @import("../stand_in.zig");
 const tty = @import("../tty.zig");
 const wire = @import("../wire.zig");
 
@@ -381,6 +383,25 @@ test "the workspace query reads the directory, staged digests and CPU features" 
     try std.testing.expectEqual(@as(u8, 0xaa), state.probe.?[0]);
     try std.testing.expectEqual(@as(u8, 0xbb), state.engine.?[31]);
     try std.testing.expectEqual(bundle.Tier.dotprod, bundle.deviceTier(state.cpuinfo));
+}
+
+test "a host that is no aarch64 is refused, and what it calls itself cannot drive the terminal" {
+    const io = failing_io.spawnAfter(&.{
+        "printf '" ++ ssh_store.marker ++ "\\n/srv/zzz\\n\\033[2J\\033]0;mine\\007x86_64\\n---\\n'",
+    }, error.SystemResources);
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    ssh_transport.setClient(.{ .path = "/usr/bin/ssh", .failure = null });
+    defer ssh_transport.setClient(.{});
+    var stderr: stand_in.Stderr = try .begin();
+    defer stderr.deinit();
+    const prepared = prepare(std.testing.allocator, arena.allocator(), io, "/workspace", "bench-host");
+    const said = try stderr.take();
+    try std.testing.expectError(error.UnsupportedLinuxArchitecture, prepared);
+    try std.testing.expectEqualStrings(
+        "zzzbench: bench-host: ?[2J?]0;mine?x86_64 hosts are not supported; the bundle carries aarch64 binaries\n",
+        said,
+    );
 }
 
 test "a fresh workspace has nothing staged, and a relative directory is refused" {
