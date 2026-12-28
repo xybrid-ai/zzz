@@ -151,6 +151,13 @@ pub const Telemetry = struct {
         return self.firmware_since_boot_after & ~(self.firmware_since_boot_before orelse self.firmware_since_boot_after);
     }
 
+    /// Whether the device said anything of its firmware, also if only in the
+    /// frame from before the run, which counts against it.
+    pub fn sawFirmware(self: Telemetry) bool {
+        return self.firmware_samples > 0 or self.firmware_since_boot_before != null or
+            self.firmware_unreadable or self.firmware_read_failed;
+    }
+
     pub fn sawArmClock(self: Telemetry) bool {
         return self.arm_clock_mhz_max >= self.arm_clock_mhz_min;
     }

@@ -263,7 +263,7 @@ fn writePolicy(json: *std.json.Stringify, policy: plan_mod.Policy) std.Io.Writer
 /// carried one. Bits are `proto.firmware_*`, written as hex.
 fn writeFirmware(json: *std.json.Stringify, seen: exec_client.Telemetry) std.Io.Writer.Error!void {
     try json.objectField("firmware");
-    if (seen.firmware_samples == 0 and !seen.firmware_unreadable and !seen.firmware_read_failed) return json.write(null);
+    if (!seen.sawFirmware()) return json.write(null);
     try json.beginObject();
     try json.objectField("samples");
     try json.write(seen.firmware_samples);
@@ -277,7 +277,8 @@ fn writeFirmware(json: *std.json.Stringify, seen: exec_client.Telemetry) std.Io.
     if (seen.firmware_since_boot_before) |before| {
         try json.beginArray();
         try json.print("\"0x{x}\"", .{before});
-        try json.print("\"0x{x}\"", .{seen.firmware_since_boot_after});
+        // Only a frame of the run itself says what they were after it.
+        if (seen.firmware_samples > 0) try json.print("\"0x{x}\"", .{seen.firmware_since_boot_after}) else try json.write(null);
         try json.endArray();
     } else try json.write(null);
     try json.objectField("arm_clock_mhz");
