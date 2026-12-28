@@ -103,17 +103,20 @@ fn writeTopRow(canvas: *tui.Canvas, p: *const Peer, index: usize, content_w: usi
     try tui.cell.padTo(&lw, theme.margin + name_col + name_room);
     if (p.have_engine_report) try writeRate(&lw, p) else try writeTelemetry(&lw, p);
 
-    const chip = statusWidth(p);
+    var chip_buf: [96]u8 = undefined;
+    var chip: std.Io.Writer = .fixed(&chip_buf);
+    try writeStatus(&chip, p);
+    const chip_w = tui.cell.width(chip.buffered());
     if (p.have_engine_report) {
-        try writeDerivation(&lw, p.engine_progress, room(&lw, budget -| chip));
+        try writeDerivation(&lw, p.engine_progress, room(&lw, budget -| chip_w));
     } else {
-        try writeRam(&lw, &p.current, room(&lw, budget -| chip));
+        try writeRam(&lw, &p.current, room(&lw, budget -| chip_w));
     }
-    try writeSparkline(&lw, p, room(&lw, budget -| chip));
+    try writeSparkline(&lw, p, room(&lw, budget -| chip_w));
 
-    if (room(&lw, budget) >= chip) {
-        try tui.cell.padTo(&lw, budget - chip);
-        try writeStatus(&lw, p);
+    if (room(&lw, budget) >= chip_w) {
+        try tui.cell.padTo(&lw, budget - chip_w);
+        try lw.writeAll(chip.buffered());
     }
     try canvas.row(clip(lw.buffered(), budget));
 }
@@ -272,16 +275,6 @@ fn writeRam(lw: anytype, frame: *const proto.TelemetryFrame, avail: usize) !void
     if (tui.cell.width(text) + seg_gap > avail) return;
     try tui.padWidth(lw, seg_gap);
     try lw.print("{s}{s}{s}", .{ theme.label, text, theme.reset });
-}
-
-/// Cells `writeStatus` will take.
-fn statusWidth(p: *const Peer) usize {
-    return switch (p.engine_progress.state()) {
-        .running => "● ".len + p.engine_progress.activityLabel().len,
-        .complete => "✓ done".len,
-        .failed => "✗ failed".len,
-        .never_ran => "○ idle".len,
-    };
 }
 
 fn writeStatus(lw: anytype, p: *const Peer) !void {
@@ -534,6 +527,38 @@ test "no band overruns its width, at any accepted terminal size" {
                 return error.BandOverflowsWidth;
             }
             try testing.expectEqual(rows_per_peer, std.mem.count(u8, out.buffered(), "\n"));
+        }
+    }
+}
+
+test "a peer's status ends at the right edge in every state of its run" {
+    const Case = struct { progress: engine_mod.Progress, status: []const u8 };
+    const decoding: engine_mod.Progress = .{ .have_report = true, .phase = engine_mod.phase_decode, .token_index = 32, .decode_tok_s = 57.3 };
+    var done = decoding;
+    done.phase = engine_mod.phase_done;
+    var failed = decoding;
+    failed.failed = true;
+    for ([_]Case{
+        .{ .progress = .{}, .status = "○ idle" },
+        .{ .progress = .{ .requested = true }, .status = "● starting" },
+        .{ .progress = decoding, .status = "● decoding" },
+        .{ .progress = done, .status = "✓ done" },
+        .{ .progress = failed, .status = "✗ failed" },
+    }) |case| {
+        for ([_]bool{ false, true }) |have_engine| {
+            for ([_]usize{ 52, 80, 120 }) |content_w| {
+                var p = liveEnginePeer("Mac mini");
+                p.engine_progress = case.progress;
+                p.have_engine_report = have_engine;
+                var buf: [8192]u8 = undefined;
+                var out: std.Io.Writer = .fixed(&buf);
+                var canvas = testCanvas(&out);
+                try render(&canvas, &p, 2, .{ .policy = .{} }, content_w);
+                const row = out.buffered()[0..std.mem.indexOfScalar(u8, out.buffered(), '\n').?];
+                errdefer std.debug.print("{d} cells: {s}\n", .{ content_w, row });
+                try testing.expect(std.mem.indexOf(u8, row, case.status) != null);
+                try testing.expectEqual(theme.margin + content_w, tui.cell.width(row));
+            }
         }
     }
 }
