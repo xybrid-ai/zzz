@@ -398,9 +398,9 @@ with exit status `2`, and a few other command lines have changed:
 
 ### Output Changes
 
-What the JSON says is the same as before, except that hosts and manifests now
-refused are not in it. The rest has changed where text was lost, cut without
-saying so, or shown as it came:
+The JSON says what it said before, except where a row below names it, and except
+that hosts and manifests now refused are not in it. The rest has changed where
+text was lost, cut without saying so, or shown as it came:
 
 | Output | Before | Now |
 |--------|--------|-----|
@@ -415,6 +415,8 @@ saying so, or shown as it came:
 | `--reps`, `--threads`, or a token count that is too large | `requires a positive integer` | Names the largest number the option takes |
 | `--logos` when its output cannot be written, as on a full disk | `SocketError` | The reason, as in `NoSpaceLeft` |
 | DEL and the characters U+0080 to U+009F in `result.json`, `plan.json`, and the `--json` of `compare`, `devices`, `models`, `engines`, and `ssh check` | Written as they came | Written as `\u` escapes, which a JSON reader turns back into the same characters |
+| A name or path that is not valid UTF-8, in the same JSON | An array of numbers where a string belongs | Always a string, with U+FFFD for each byte that is not UTF-8. Such a path [does not name its file exactly](#results) |
+| The same in `SUMMARY.md` | Written as it came, which made the file invalid UTF-8 | U+FFFD, as in the JSON |
 | `devices` with a host such as `@pi` or `pi@` in `~/.ssh/config` or `ssh_hosts` | Listed, though ssh cannot reach it | Left out, and stderr says how many were |
 | `engines` and `compare` with a manifest that has a NUL byte in a string or an empty `bin.*` path | Took the manifest | Exits with `2`, and names the file and line |
 | A `config.toml`, a directory of models, or `~/.config/zzzbench/engines/` that you may not read | Taken for a missing one | Reported on stderr. `models` exits with `2` for the first, `engines` and `compare` for the last |
@@ -439,6 +441,11 @@ Each receipt holds the plan, the raw output of every process, the result JSON,
 and a `SUMMARY.md`. It has a directory of its own, named for the time in UTC and
 the run, with `-2` and so on after it if that name is taken. Receipts can contain
 local paths, device identifiers, and configuration; review them before sharing.
+
+A file's or device's name need not be valid UTF-8. The JSON files of a receipt, its
+`SUMMARY.md`, and the `--json` of every command have U+FFFD in place of each byte
+that is not, so a path with that character in it does not name its file exactly.
+The engines themselves always get the path unchanged.
 
 A comparison that cannot save all of its receipt still runs and prints its
 numbers. stderr names what is missing after them, and also before the first run

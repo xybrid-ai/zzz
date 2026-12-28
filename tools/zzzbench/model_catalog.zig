@@ -660,7 +660,7 @@ pub fn writeJson(writer: *std.Io.Writer, models: []const Model) !void {
     var json: std.json.Stringify = .{ .writer = &escaper.interface, .options = .{} };
     try json.beginArray();
     for (models) |model| {
-        try json.write(model);
+        try tty.writeJson(&json, model);
     }
     try json.endArray();
     try writer.writeByte('\n');
@@ -718,6 +718,26 @@ test "model JSON keeps scriptable metadata and the absolute path" {
     try writeJson(&writer, &models);
     try std.testing.expect(std.mem.indexOf(u8, writer.buffered(), "\"path\":\"/models/qwen.gguf\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, writer.buffered(), "\"parameter_count\":600000000") != null);
+}
+
+test "a model whose path or header is not valid UTF-8 has strings for them in the JSON" {
+    const models = [_]Model{.{
+        .path = "/models/caf\xe9.gguf",
+        .name = "caf\xe9",
+        .quant = "Q\xff",
+        .architecture = "a\xff",
+        .parameter_count = 1,
+        .size_bytes = 2,
+        .source = .config,
+    }};
+    var buf: [512]u8 = undefined;
+    var writer: std.Io.Writer = .fixed(&buf);
+    try writeJson(&writer, &models);
+    try std.testing.expectEqualStrings(
+        "[{\"path\":\"/models/caf\u{fffd}.gguf\",\"name\":\"caf\u{fffd}\",\"quant\":\"Q\u{fffd}\",\"architecture\":\"a\u{fffd}\"," ++
+            "\"parameter_count\":1,\"size_bytes\":2,\"source\":\"config\"}]\n",
+        writer.buffered(),
+    );
 }
 
 fn expandModelDirs(gpa: std.mem.Allocator) !void {

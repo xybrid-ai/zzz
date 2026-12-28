@@ -7,6 +7,7 @@ const bars = @import("recap_bars");
 const proto = @import("proto");
 
 const result_mod = @import("result.zig");
+const tty = @import("../tty.zig");
 
 /// What the receipt this report goes into does not hold in full, so that the
 /// report does not send its reader there.
@@ -204,7 +205,8 @@ fn chart(out: *std.Io.Writer, result: result_mod.Result, phase: result_mod.Phase
 }
 
 fn markdown(out: *std.Io.Writer, text: []const u8) !void {
-    for (text) |byte| switch (byte) {
+    var pieces: tty.Utf8Pieces = .{ .rest = text };
+    while (pieces.next()) |piece| for (piece) |byte| switch (byte) {
         0...31, 127 => try out.writeByte(' '),
         '&' => try out.writeAll("&amp;"),
         '<' => try out.writeAll("&lt;"),
@@ -247,6 +249,28 @@ test "report escapes metadata and preserves failed results without invented rate
     try std.testing.expect(std.mem.indexOf(u8, out.written(), "0/1 engines completed") != null);
     try std.testing.expect(std.mem.indexOf(u8, out.written(), "unavailable") != null);
     try std.testing.expect(std.mem.indexOf(u8, out.written(), "```text") == null);
+}
+
+test "a report is valid UTF-8 whatever the names in it are" {
+    const cut = "Pi \xc3";
+    var reps = [_]result_mod.Repetition{.{ .round = 1, .measured = true, .failure = .rejected, .reason = cut }};
+    var arms = [_]result_mod.ArmResult{.{
+        .id = "other",
+        .label = cut ++ "|\xff",
+        .fidelity = .summary,
+        .repetitions = &reps,
+        .metrics = .initFill(.{ .ratio_reason = cut }),
+    }};
+    var out = std.Io.Writer.Allocating.init(std.testing.allocator);
+    defer out.deinit();
+    try write(&out.writer, .{ .run_id = 1, .device = cut, .model_path = "/models/caf\xe9_1.gguf", .model_sha256 = "", .policy = .{}, .arms = &arms }, .{});
+    try std.testing.expect(std.unicode.utf8ValidateSlice(out.written()));
+    for ([_][]const u8{
+        "Device: Pi \u{fffd}\n",
+        "Model: /models/caf\u{fffd}\\_1.gguf\n",
+        "| Pi \u{fffd}\\|\u{fffd} | Prompt processing | — | Pi \u{fffd} |",
+        "round 1: rejected; reason Pi \u{fffd};",
+    }) |line| try std.testing.expect(std.mem.indexOf(u8, out.written(), line) != null);
 }
 
 test "a report is byte for byte what it has been" {

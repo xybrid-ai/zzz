@@ -214,7 +214,7 @@ pub fn writeJson(writer: *std.Io.Writer, manifests: []const Manifest) !void {
     var json: std.json.Stringify = .{ .writer = &escaper.interface, .options = .{} };
     try json.beginArray();
     for (manifests) |manifest| {
-        try json.write(Listing{
+        try tty.writeJson(&json, Listing{
             .id = manifest.id,
             .label = manifest.label,
             .parser = manifest.parser.label(),
@@ -299,6 +299,23 @@ test "a manifest's label and path cannot drive the terminal from a listing, nor 
     writer.end = 0;
     try writeJson(&writer, &.{manifest});
     try std.testing.expect(std.mem.indexOf(u8, writer.buffered(), "\"label\":\"\\u009b2JExtra\\nzzz\"") != null);
+}
+
+test "a manifest that is not valid UTF-8 has strings in the JSON listing" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    var diagnostic: manifest_mod.Diagnostic = .{};
+    const manifest = try manifest_mod.parse(arena_state.allocator(), "/engines/caf\xe9.toml", "schema = 1\n" ++
+        "id = \"extra\"\nlabel = \"Caf\xe9\"\nparser = \"llama-bench-json\"\nfidelity = \"summary\"\n" ++
+        "bin.host = \"/bench/extra\"\nargv = [\"{bin}\"]\n", &diagnostic);
+    var buffer: [512]u8 = undefined;
+    var writer: std.Io.Writer = .fixed(&buffer);
+    try writeJson(&writer, &.{manifest});
+    try std.testing.expectEqualStrings(
+        "[{\"id\":\"extra\",\"label\":\"Caf\u{fffd}\",\"parser\":\"llama-bench-json\",\"fidelity\":\"summary\"," ++
+            "\"host\":true,\"android\":false,\"linux\":false,\"source\":\"/engines/caf\u{fffd}.toml\"}]\n",
+        writer.buffered(),
+    );
 }
 
 test "JSON listing exposes parser platform availability and source" {
