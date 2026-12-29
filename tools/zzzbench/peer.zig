@@ -109,10 +109,11 @@ pub const Peer = struct {
                 // Except from a run the operator abandoned: that is
                 // not the run on screen — see `Progress.take`.
                 if (self.engine_progress.take(rep)) {
-                    if (engine.validTokS(rep.decode_tok_s) or rep.phase == engine.phase_done) {
-                        self.last_tok_s = rep.decode_tok_s;
+                    const rate = self.engine_progress.decode_tok_s;
+                    if (engine.validTokS(rate) or rep.phase == engine.phase_done) {
+                        self.last_tok_s = rate;
                     }
-                    if (engine.validTokS(rep.decode_tok_s)) self.tok_series.push(rep.decode_tok_s);
+                    if (engine.validTokS(rate)) self.tok_series.push(rate);
                     self.have_engine_report = true;
                 }
             },
@@ -200,4 +201,24 @@ test "applyFrame marks a peer live and feeds its prime history" {
     try std.testing.expect(p.have_frame);
     try std.testing.expectEqual(@as(usize, 1), p.prime_series.count);
     try std.testing.expect(!p.applyFrame(.none));
+}
+
+test "a report without a usable rate reaches neither the figure nor the history" {
+    var p = Peer{ .label = "pixel", .endpoint = "tcp:7779" };
+    var report: proto.EngineReport = .{ .phase = engine.phase_decode, .ts_ns = 1, .token_index = 1, .tokens_total = 64, .decode_tok_s = 30, .prefill_tok_s = 0 };
+    try std.testing.expect(p.applyFrame(.{ .engine_report = report }));
+    try std.testing.expectEqual(@as(f32, 30), p.last_tok_s);
+
+    // Mid-run the last good figure stands.
+    report.decode_tok_s = std.math.inf(f32);
+    try std.testing.expect(p.applyFrame(.{ .engine_report = report }));
+    try std.testing.expectEqual(@as(f32, 30), p.last_tok_s);
+    try std.testing.expectEqual(@as(usize, 1), p.tok_series.count);
+
+    // A final report settles it: no rate, no figure.
+    report.phase = engine.phase_done;
+    try std.testing.expect(p.applyFrame(.{ .engine_report = report }));
+    try std.testing.expectEqual(@as(f32, 0), p.last_tok_s);
+    try std.testing.expectEqual(@as(usize, 1), p.tok_series.count);
+    try std.testing.expectEqual(engine.State.failed, p.engine_progress.state());
 }

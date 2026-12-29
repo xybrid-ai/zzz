@@ -256,7 +256,7 @@ fn readyForSsh(gpa: std.mem.Allocator, arena: std.mem.Allocator, io: std.Io, can
     const host = ssh_discovery.hostOf(candidate.id);
     var state = candidate.transport_state;
     if (candidate.unchecked() and ssh_login.state(host) != .live) {
-        const result = ssh_discovery.check(gpa, arena, io, host, .{});
+        const result = try ssh_discovery.check(gpa, arena, io, host, .{});
         state = result.state;
         if (!result.selectable) {
             var detail_buf: [256]u8 = undefined;
@@ -278,7 +278,7 @@ fn readyForSsh(gpa: std.mem.Allocator, arena: std.mem.Allocator, io: std.Io, can
 /// follows, which reports it as it always has.
 pub fn readyForTypedSsh(gpa: std.mem.Allocator, arena: std.mem.Allocator, io: std.Io, host: []const u8) !void {
     if (ssh_login.state(host) == .live) return;
-    const result = ssh_discovery.check(gpa, arena, io, host, .{});
+    const result = try ssh_discovery.check(gpa, arena, io, host, .{});
     if (ssh_transport.Failure.isLoginState(result.state)) try ssh_login.ensure(gpa, io, host, host, "");
 }
 

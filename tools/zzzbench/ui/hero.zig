@@ -29,6 +29,7 @@ const tui = @import("tuiz");
 const credit = @import("credit.zig");
 const engine_mod = @import("../engine.zig");
 const Series = @import("../series.zig").Series;
+const stats = @import("stats.zig");
 const theme = @import("theme.zig");
 const UiState = @import("state.zig").UiState;
 
@@ -120,6 +121,8 @@ const plate_gap: usize = 2;
 /// Row-by-row geometry, resolved once per frame so the render loop
 /// stays a straight walk down the block.
 pub const Metrics = struct {
+    /// Cells a row may take past the gutter.
+    content_w: usize,
     left_w: usize,
     chart_w: usize,
     /// 0 when no plate is drawn in the band.
@@ -386,6 +389,7 @@ fn measureWith(b: Budget) Metrics {
     const lanes = splitLanes(band_rows, chart_w);
 
     return .{
+        .content_w = content_w,
         .left_w = left_w,
         .chart_w = chart_w,
         .plate_w = plate_w,
@@ -467,7 +471,9 @@ pub fn render(canvas: *tui.Canvas, m: Metrics, view: View, ui: *UiState) !void {
     // Scaled against the window the lane actually draws, not the whole
     // ring: a spike that has scrolled off the left of the panel should
     // stop holding the scale up for the samples still on it.
-    const tok_denom = @max(view.tok_lane.maxRecent(m.chart_w), 1) * tok_scale_headroom;
+    // The headroom must not carry the largest rates past what an f32 holds.
+    const tok_peak = @max(view.tok_lane.maxRecent(m.chart_w), 1);
+    const tok_denom = @min(tok_peak * tok_scale_headroom, std.math.floatMax(f32));
 
     var num_buf: [16]u8 = undefined;
     // A run that ended without a result has no figure to headline.
@@ -509,7 +515,9 @@ pub fn render(canvas: *tui.Canvas, m: Metrics, view: View, ui: *UiState) !void {
         }
 
         if (m.plate_side == .right) try writePlateRow(&lw, m, view, r);
-        try canvas.row(lw.buffered());
+        // Counts and rates have no width worth assuming, and a row wider
+        // than the terminal wraps. One that fits is passed through whole.
+        try canvas.row(tui.cell.truncate(lw.buffered(), theme.margin + m.content_w));
     }
 }
 
@@ -562,11 +570,10 @@ fn writeTokLane(
 fn writePrimeLane(lw: anytype, m: Metrics, lane: Lane, view: View, r: usize) !void {
     if (r == lane.caption_row) {
         var scale_buf: [24]u8 = undefined;
-        const util = view.frame.cpu_util_pct[0];
-        const scale = if (std.math.isNan(util))
-            "— of 100"
+        const scale = if (stats.displayPct(view.frame.cpu_util_pct[0])) |util|
+            std.fmt.bufPrint(&scale_buf, "{d:.0}% of 100", .{util}) catch ""
         else
-            std.fmt.bufPrint(&scale_buf, "{d:.0}% of 100", .{util}) catch "";
+            "— of 100";
         return writeLaneCaption(lw, m.chart_w, if (view.telemetry_available) view.prime_label else "device telemetry unavailable", theme.label, if (view.telemetry_available) scale else "");
     }
     if (r == lane.axis_row) return writeLaneAxis(lw, m.chart_w);
@@ -628,8 +635,7 @@ const max_display_rate: f32 = 9999;
 /// than `number_template`, which is what lets `measure` reserve the
 /// left column once instead of resizing it every frame.
 pub fn formatRate(buf: []u8, tok_s: f32) []const u8 {
-    const raw: f32 = if (std.math.isNan(tok_s)) 0 else tok_s;
-    const v = @min(raw, max_display_rate);
+    const v = @min(engine_mod.rateOrZero(tok_s), max_display_rate);
 
     // Precision is chosen from the *formatted* result, not from the
     // raw value. Picking on the raw value looks right and isn't:
@@ -807,8 +813,10 @@ fn writeCompare(lw: anytype, engine: engine_mod.Engine, c: engine_mod.Engine) !v
     try lw.print(" {s}vs ", .{theme.faint});
     try tui.sanitize.write(lw, c.name);
     try lw.print(" {d:.2} tok/s", .{c.tok_s});
-    if (c.tok_s > 0 and engine_mod.validTokS(engine.tok_s)) {
-        try lw.print("{s} · {d:.2}×", .{ theme.sub, engine.tok_s / c.tok_s });
+    if (engine_mod.validTokS(c.tok_s) and engine_mod.validTokS(engine.tok_s)) {
+        // Two rates can still be too far apart for their ratio to be finite.
+        const ratio = engine.tok_s / c.tok_s;
+        if (std.math.isFinite(ratio)) try lw.print("{s} · {d:.2}×", .{ theme.sub, ratio });
     }
     try lw.writeAll(theme.reset);
 }
@@ -998,7 +1006,31 @@ test "formatRate sheds decimals as the number grows" {
     try std.testing.expectEqualStrings("12.34", formatRate(&buf, 12.34));
     try std.testing.expectEqualStrings("123.4", formatRate(&buf, 123.44));
     try std.testing.expectEqualStrings("1234", formatRate(&buf, 1234.4));
-    try std.testing.expectEqualStrings("0.00", formatRate(&buf, std.math.nan(f32)));
+    // No rate at all reads as zero; a huge one stops at the display limit.
+    for ([_]f32{ std.math.nan(f32), std.math.inf(f32), -std.math.inf(f32), -7.5 }) |none| {
+        try std.testing.expectEqualStrings("0.00", formatRate(&buf, none));
+    }
+    try std.testing.expectEqualStrings("9999", formatRate(&buf, std.math.floatMax(f32)));
+}
+
+test "the compare line shows a ratio only when two rates give a finite one" {
+    const largest = std.math.floatMax(f32);
+    const Case = struct { engine: f32, compare: f32, ratio: ?[]const u8 };
+    for ([_]Case{
+        .{ .engine = 30, .compare = 20, .ratio = "1.50×" },
+        .{ .engine = 0, .compare = 20, .ratio = null },
+        .{ .engine = largest, .compare = 0.5, .ratio = null },
+    }) |case| {
+        var buf: [256]u8 = undefined;
+        var w: std.Io.Writer = .fixed(&buf);
+        try writeCompare(&w, .{ .name = "zzz", .tok_s = case.engine }, .{ .name = "other", .tok_s = case.compare });
+        const line = w.buffered();
+        if (case.ratio) |ratio| {
+            try std.testing.expect(std.mem.indexOf(u8, line, ratio) != null);
+        } else {
+            try std.testing.expect(std.mem.indexOf(u8, line, "×") == null);
+        }
+    }
 }
 
 test "the tokens and seconds on screen divide back into the headline" {

@@ -652,3 +652,53 @@ test "unknown placeholders fail during manifest validation" {
     try std.testing.expectEqual(Kind.invalid_placeholder, diagnostic.kind);
     try std.testing.expectEqualStrings("bin.host", diagnostic.field);
 }
+
+fn parseEveryField(gpa: std.mem.Allocator) !void {
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    var diagnostic: Diagnostic = .{};
+    const manifest = parse(arena_state.allocator(), "fixture.toml",
+        \\schema = 1
+        \\id = "fixture"
+        \\label = "Fixture"
+        \\parser = "json-object"
+        \\fidelity = "summary"
+        \\bin.host = "/opt/fixture"
+        \\bin.android = "/data/local/tmp/fixture"
+        \\bin.linux = "{workspace}/fixture"
+        \\env.linux = { FIXTURE_ONE = "1", FIXTURE_TWO = "{threads}" }
+        \\metrics.prefill = "prefill"
+        \\metrics.decode = "decode"
+        \\argv = ["{bin}", "{model}"]
+        \\argv_prompt = ["--prompt", "{prompt}"]
+        \\argv_kernel = ["--kernel", "{kernel}"]
+    , &diagnostic) catch |err| {
+        // Nothing is wrong with the manifest, so nothing is said about it.
+        try std.testing.expectEqual(Kind.none, diagnostic.kind);
+        return err;
+    };
+    try std.testing.expectEqual(@as(usize, 2), manifest.environment.linux.len);
+    try std.testing.expectEqualStrings("FIXTURE_TWO", manifest.environment.linux[1].key);
+    try std.testing.expectEqualStrings("{kernel}", manifest.argv_kernel[1]);
+}
+
+test "a manifest that cannot be read for want of memory is not an invalid one" {
+    const failing_allocator = @import("failing_allocator.zig");
+    try failing_allocator.checkEach(parseEveryField, .{});
+}
+
+fn parseUnknownField(gpa: std.mem.Allocator) !void {
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    var diagnostic: Diagnostic = .{};
+    _ = parse(arena_state.allocator(), "fixture.toml", "surprise = 1\n", &diagnostic) catch |err| switch (err) {
+        error.InvalidManifest => return,
+        error.OutOfMemory => return error.OutOfMemory,
+    };
+    return error.TestUnexpectedResult;
+}
+
+test "a diagnostic that cannot be recorded for want of memory is not an invalid manifest" {
+    const failing_allocator = @import("failing_allocator.zig");
+    try failing_allocator.checkEach(parseUnknownField, .{});
+}

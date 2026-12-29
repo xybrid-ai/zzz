@@ -8,6 +8,9 @@ pub const Summary = struct {
     quant: []const u8 = "unknown",
 };
 
+/// Longest `general.architecture` accepted. Real ones are a word.
+const architecture_bytes_max: usize = 128;
+
 const Cursor = struct {
     data: []const u8,
     pos: usize = 0,
@@ -63,6 +66,7 @@ pub fn parse(data: []const u8) !Summary {
         const tag = try cursor.int(u32);
         if (std.mem.eql(u8, key, "general.architecture") and tag == 8) {
             summary.architecture = try cursor.string();
+            if (summary.architecture.len > architecture_bytes_max) return error.MetadataTooLarge;
         } else try cursor.skip(tag, 0);
     }
     // Indexed by GGUF type ID; higher IDs still count toward `parameters`.
@@ -168,4 +172,60 @@ test "catalogue bounds malicious array lengths and recursive nesting" {
     try std.testing.expectError(error.MetadataTooLarge, cursor.skip(9, 9));
     cursor = .{ .data = &bytes };
     try std.testing.expectError(error.TruncatedMetadata, cursor.string());
+}
+
+/// A header with one metadata entry, `general.architecture`, of `length`
+/// bytes, and no tensors.
+fn writeArchitecture(w: *std.Io.Writer, length: usize) !void {
+    try w.writeInt(u32, 0x46554747, .little);
+    try w.writeInt(u32, 3, .little);
+    try w.writeInt(u64, 0, .little);
+    try w.writeInt(u64, 1, .little);
+    try w.writeInt(u64, "general.architecture".len, .little);
+    try w.writeAll("general.architecture");
+    try w.writeInt(u32, 8, .little);
+    try w.writeInt(u64, length, .little);
+    try w.splatByteAll('a', length);
+}
+
+test "an architecture name is bounded, so a corrupt one is not copied whole" {
+    var buffer: [512]u8 = undefined;
+    var w = std.Io.Writer.fixed(&buffer);
+    try writeArchitecture(&w, architecture_bytes_max);
+    try std.testing.expectEqual(architecture_bytes_max, (try parse(w.buffered())).architecture.len);
+    w = .fixed(&buffer);
+    try writeArchitecture(&w, architecture_bytes_max + 1);
+    try std.testing.expectError(error.MetadataTooLarge, parse(w.buffered()));
+}
+
+/// A header with no metadata and one tensor per entry of `tensors`.
+fn writeTensors(w: *std.Io.Writer, tensors: []const []const u64) !void {
+    try w.writeInt(u32, 0x46554747, .little);
+    try w.writeInt(u32, 3, .little);
+    try w.writeInt(u64, tensors.len, .little);
+    try w.writeInt(u64, 0, .little);
+    for (tensors) |dims| {
+        try w.writeInt(u64, 1, .little);
+        try w.writeAll("w");
+        try w.writeInt(u32, @intCast(dims.len), .little);
+        for (dims) |dim| try w.writeInt(u64, dim, .little);
+        try w.writeInt(u32, 0, .little);
+        try w.writeInt(u64, 0, .little);
+    }
+}
+
+test "element counts past 64 bits are refused, in one tensor and across them" {
+    const max = std.math.maxInt(u64);
+    var buffer: [512]u8 = undefined;
+    var w = std.Io.Writer.fixed(&buffer);
+    try writeTensors(&w, &.{ &.{ max - 1, 1 }, &.{1} });
+    try std.testing.expectEqual(@as(u64, max), (try parse(w.buffered())).parameters);
+    for ([_][]const []const u64{
+        &.{&.{ 1 << 32, 1 << 32 }},
+        &.{ &.{max}, &.{1} },
+    }) |tensors| {
+        w = .fixed(&buffer);
+        try writeTensors(&w, tensors);
+        try std.testing.expectError(error.Overflow, parse(w.buffered()));
+    }
 }

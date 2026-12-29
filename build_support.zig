@@ -75,14 +75,14 @@ pub fn add(b: *std.Build, core: Config) void {
         .optimize = optimize,
     });
     const recap_bars_mod = b.createModule(.{
-        .root_source_file = roots.source("shared/recap_bars.zig"),
+        .root_source_file = roots.testSource("shared/recap_bars.zig"),
         .target = target,
         .optimize = optimize,
     });
 
     // Importing a module from another does not run its tests; each tested
     // shared module needs its own artifact.
-    for ([_]*std.Build.Module{ proto_mod, engine_contract_mod, gguf_metadata_mod }) |module| {
+    for ([_]*std.Build.Module{ proto_mod, engine_contract_mod, gguf_metadata_mod, recap_bars_mod }) |module| {
         const tests = b.addTest(.{ .root_module = module, .filters = test_filters });
         const run_tests = b.addRunArtifact(tests);
         check_step.dependOn(&tests.step);

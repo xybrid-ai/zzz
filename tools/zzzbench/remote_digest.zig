@@ -32,6 +32,7 @@ pub fn sha256sumPath(platform: Platform) []const u8 {
 const timeout_ms: u32 = 10 * 60 * 1000;
 
 /// Lowercase hex per path, in order; "" where the device gave none.
+/// `error.HashIncomplete` when its answer did not arrive whole.
 pub fn hash(
     arena: std.mem.Allocator,
     connection: *exec_client.Connection,
@@ -58,6 +59,10 @@ pub fn hash(
         .telemetry_available = telemetry_available,
     }, collected.sink(), wait);
     if (outcome.kind == .rejected) return if (outcome.reason == .busy) error.DeviceBusy else error.HashRefused;
+    // A gap can join two digests into one that names neither file, and a
+    // run cut short leaves files unhashed that it could have read.
+    const ended = outcome.kind == .exited and outcome.reason == .none and outcome.signal == 0;
+    if (!ended or !outcome.outputComplete() or collected.overflow) return error.HashIncomplete;
     // Any exit status: `sha256sum` reports what it could hash even when
     // one path fails, and a failed path is simply left without a digest.
     return digestsFor(arena, collected.stdout(), paths);
@@ -68,10 +73,13 @@ pub fn hashable(path: []const u8) bool {
     return std.fs.path.isAbsolutePosix(path);
 }
 
-/// `sha256sum` output for a handful of paths: a few hundred bytes.
+/// `sha256sum` output for a handful of paths: a few hundred bytes. The
+/// request that names them is bounded by `ExecRequest.max_payload`, half of
+/// this. `overflow` marks output that did not fit, and so is not whole.
 const Collected = struct {
     buf: [16 * 1024]u8 = undefined,
     len: usize = 0,
+    overflow: bool = false,
 
     fn sink(self: *Collected) exec_client.Sink {
         return .{ .context = self, .write = write };
@@ -80,9 +88,12 @@ const Collected = struct {
     fn write(context: *anyopaque, stream: proto.RawOutput.Stream, bytes: []const u8) void {
         const self: *Collected = @ptrCast(@alignCast(context));
         if (stream != .stdout) return;
-        const n = @min(bytes.len, self.buf.len - self.len);
-        @memcpy(self.buf[self.len..][0..n], bytes[0..n]);
-        self.len += n;
+        if (bytes.len > self.buf.len - self.len) {
+            self.overflow = true;
+            return;
+        }
+        @memcpy(self.buf[self.len..][0..bytes.len], bytes);
+        self.len += bytes.len;
     }
 
     fn stdout(self: *const Collected) []const u8 {
@@ -90,10 +101,13 @@ const Collected = struct {
     }
 };
 
+/// The digests in whole lines of `sha256sum` output, matched to `paths`. A
+/// last line without its newline was cut short, and could name a shorter path.
 pub fn digestsFor(arena: std.mem.Allocator, output: []const u8, paths: []const []const u8) ![]const []const u8 {
     const digests = try arena.alloc([]const u8, paths.len);
     @memset(digests, "");
-    var lines = std.mem.splitScalar(u8, output, '\n');
+    const whole = if (std.mem.lastIndexOfScalar(u8, output, '\n')) |last| output[0..last] else "";
+    var lines = std.mem.splitScalar(u8, whole, '\n');
     while (lines.next()) |line| {
         // `<64 hex>`, a space, the mode (` ` text, `*` binary), then the
         // path exactly. A path sha256sum had to escape starts the line
@@ -151,4 +165,32 @@ test "malformed and escaped lines leave paths unhashed" {
         "\\" ++ "ab" ** 32 ++ "  /b\\nc\n", &.{ "/a", "/b\nc" });
     try std.testing.expectEqualStrings("", digests[0]);
     try std.testing.expectEqualStrings("", digests[1]);
+}
+
+test "a line cut short never names a shorter path" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const paths: []const []const u8 = &.{ "/bin/llama-bench", "/bin/llama" };
+    const line = "ab" ** 32 ++ "  /bin/llama-bench\n";
+    const whole = try digestsFor(arena.allocator(), line, paths);
+    try std.testing.expectEqualStrings("ab" ** 32, whole[0]);
+    // Cut at every byte, "/bin/llama" and the missing newline included.
+    for (0..line.len) |cut| {
+        for (try digestsFor(arena.allocator(), line[0..cut], paths)) |digest| {
+            try std.testing.expectEqualStrings("", digest);
+        }
+    }
+}
+
+test "collected output is kept whole up to the buffer's size, and marked past it" {
+    var collected: Collected = .{};
+    const sink = collected.sink();
+    const half: [8 * 1024]u8 = @splat('x');
+    sink.write(sink.context, .stdout, &half);
+    sink.write(sink.context, .stderr, &half);
+    sink.write(sink.context, .stdout, &half);
+    try std.testing.expectEqual(16 * 1024, collected.stdout().len);
+    try std.testing.expect(!collected.overflow);
+    sink.write(sink.context, .stdout, "x");
+    try std.testing.expect(collected.overflow);
 }

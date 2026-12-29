@@ -19,11 +19,17 @@ pub const Client = struct {
 
     /// Storage belongs to the caller's process-lifetime arena. Failed validation
     /// is cached too, so reconnects never repeat a failed executable launch.
-    pub fn init(arena: std.mem.Allocator, io: std.Io, path_env: ?[]const u8) Client {
-        const path = resolve(arena, io, path_env) catch |err| return .{
-            .failure = if (err == error.SshMissing) error.SshMissing else error.SshUnusable,
+    /// An error says nothing about the client, and is not cached.
+    pub fn init(arena: std.mem.Allocator, io: std.Io, path_env: ?[]const u8) error{ OutOfMemory, Canceled }!Client {
+        const path = resolve(arena, io, path_env) catch |err| switch (err) {
+            error.OutOfMemory, error.Canceled => |e| return e,
+            error.SshMissing => return .{ .failure = error.SshMissing },
+            else => return .{ .failure = error.SshUnusable },
         };
-        const output = process.capture(arena, io, &.{ path, "-V" }, 2000, null) catch return .{ .path = path, .failure = error.SshUnusable };
+        const output = process.capture(arena, io, &.{ path, "-V" }, 2000, null) catch |err| switch (err) {
+            error.OutOfMemory, error.Canceled => |e| return e,
+            else => return .{ .path = path, .failure = error.SshUnusable },
+        };
         const version = std.mem.trim(u8, if (output.stderr.len > 0) output.stderr else output.stdout, " \t\r\n");
         const openssh = output.term == .exited and output.term.exited == 0 and std.mem.startsWith(u8, version, "OpenSSH_");
         if (!openssh) return .{ .path = path, .failure = error.SshUnusable };
@@ -81,14 +87,20 @@ pub fn resolve(gpa: std.mem.Allocator, io: std.Io, path_env: ?[]const u8) ![]con
     while (entries.next()) |entry| {
         const candidate = try std.fs.path.resolve(gpa, &.{ cwd, entry, "ssh" });
         defer gpa.free(candidate);
-        const stat = std.Io.Dir.cwd().statFile(io, candidate, .{}) catch continue;
+        const stat = std.Io.Dir.cwd().statFile(io, candidate, .{}) catch |err| switch (err) {
+            error.Canceled => return error.Canceled,
+            else => continue,
+        };
         if (stat.kind != .file) {
             unusable = true;
             continue;
         }
-        std.Io.Dir.cwd().access(io, candidate, .{ .execute = true }) catch {
-            unusable = true;
-            continue;
+        std.Io.Dir.cwd().access(io, candidate, .{ .execute = true }) catch |err| switch (err) {
+            error.Canceled => return error.Canceled,
+            else => {
+                unusable = true;
+                continue;
+            },
         };
         return try gpa.dupe(u8, candidate);
     }
@@ -190,9 +202,37 @@ test "invalid client identity and missing interpreter are cached as unusable" {
         const file = try tmp.dir.createFile(io, "ssh", .{ .permissions = .fromMode(0o700) });
         try file.writeStreamingAll(io, body);
         file.close(io);
-        const client = Client.init(arena.allocator(), io, root);
+        const client = try Client.init(arena.allocator(), io, root);
         try std.testing.expectEqual(error.SshUnusable, client.failure.?);
         var args: Argv = undefined;
         for (0..100) |_| try std.testing.expectError(error.SshUnusable, client.argv(&args, "pi", "true"));
     }
+}
+
+fn findFakeClient(arena: std.mem.Allocator, root: []const u8) !void {
+    const client = try Client.init(arena, std.testing.io, root);
+    try std.testing.expectEqual(@as(?Error, null), client.failure);
+    try std.testing.expectEqualStrings("OpenSSH_9.9p1", client.version);
+}
+
+test "a client that cannot be looked up for want of memory is not an unusable one" {
+    const failing_allocator = @import("failing_allocator.zig");
+    const failing_io = @import("failing_io.zig");
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const file = try tmp.dir.createFile(io, "ssh", .{ .permissions = .fromMode(0o700) });
+    try file.writeStreamingAll(io, "#!/bin/sh\necho OpenSSH_9.9p1 >&2\n");
+    file.close(io);
+    const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(root);
+    try failing_allocator.checkEachInArena(findFakeClient, .{root});
+
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    try std.testing.expectError(error.Canceled, Client.init(arena_state.allocator(), failing_io.spawn(error.Canceled), root));
+    // A program that will not start stays the client's own fault.
+    const refused = try Client.init(arena_state.allocator(), failing_io.spawn(error.AccessDenied), root);
+    try std.testing.expectEqual(error.SshUnusable, refused.failure.?);
 }

@@ -74,8 +74,10 @@ pub fn configRows(arena: std.mem.Allocator, candidates: []const device.Candidate
     return rows.items;
 }
 
+/// One transport's failure leaves out its own devices, unless it is the one
+/// asked for or the failure is this machine's.
 fn handleScannerFailure(filter: Filter, scanner: Filter, err: anyerror) !void {
-    if (err == error.OutOfMemory or filter == scanner) return err;
+    if (err == error.OutOfMemory or err == error.Canceled or filter == scanner) return err;
 }
 
 fn endpointProbeState(endpoint: []const u8) device.ProbeState {
@@ -162,4 +164,13 @@ test "all-platform discovery tolerates one scanner failure" {
     try handleScannerFailure(.all, .android, error.AdbMissing);
     try handleScannerFailure(.all, .ios, error.DevicectlMissing);
     try std.testing.expectError(error.OutOfMemory, handleScannerFailure(.all, .android, error.OutOfMemory));
+    try std.testing.expectError(error.Canceled, handleScannerFailure(.all, .ios, error.Canceled));
+}
+
+test "an inventory that runs out of memory fails rather than list fewer devices" {
+    const failing_io = @import("../failing_io.zig");
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const io = failing_io.spawn(error.OutOfMemory);
+    try std.testing.expectError(error.OutOfMemory, scan(std.testing.allocator, arena_state.allocator(), io, .all, &.{}, &.{}));
 }

@@ -37,6 +37,7 @@ pub const Progress = struct {
     phase: u8 = 255,
     token_index: u32 = 0,
     tokens_total: u32 = 0,
+    /// Both rates are 0 until a report carries a usable one (`validTokS`).
     decode_tok_s: f32 = 0,
     prefill_tok_s: f32 = 0,
     /// Nanoseconds of decode elapsed: running total during the run,
@@ -120,8 +121,8 @@ pub const Progress = struct {
         self.phase = rep.phase;
         self.token_index = rep.token_index;
         self.tokens_total = rep.tokens_total;
-        self.decode_tok_s = rep.decode_tok_s;
-        self.prefill_tok_s = rep.prefill_tok_s;
+        self.decode_tok_s = rateOrZero(rep.decode_tok_s);
+        self.prefill_tok_s = rateOrZero(rep.prefill_tok_s);
         self.elapsed_ns = rep.ts_ns;
     }
 
@@ -171,18 +172,39 @@ pub const Progress = struct {
     }
 };
 
-/// A rate worth rendering as a number. Engines report NaN before the
-/// first timing window closes, and 0 in phases where the field has no
-/// meaning yet.
-pub fn validTokS(v: f32) bool {
-    return !std.math.isNan(v) and v > 0;
+/// The one rule for a throughput, wherever it comes from: finite and above
+/// zero, and still both as an f32, which is what reports and the dashboard
+/// hold. Engines report NaN before the first timing window closes, and 0 in
+/// phases where the field has no meaning yet.
+pub fn validTokS(rate: f64) bool {
+    const held: f32 = @floatCast(rate);
+    return std.math.isFinite(held) and held > 0;
 }
 
-/// `NAME:TOK_S`, the `--engine` / `--compare` spec.
+/// A reported rate as it is kept: 0, "no rate", when it is not one.
+pub fn rateOrZero(reported: f32) f32 {
+    return if (validTokS(reported)) reported else 0;
+}
+
+/// A rate from text, in plain or scientific decimal. `parseFloat` alone
+/// also reads `1_000`, `0x14`, `inf` and `nan`.
+pub fn parseTokS(comptime T: type, text: []const u8) ?T {
+    if (std.mem.indexOfNone(u8, text, "0123456789.eE+-") != null) return null;
+    const rate = std.fmt.parseFloat(T, text) catch return null;
+    return if (validTokS(rate)) rate else null;
+}
+
+/// What `parseSpec` takes, for the diagnostics that refuse a spec.
+pub const spec_format = "NAME:RATE, a name and its tok/s above zero, e.g. zzz:20.5";
+
+/// `NAME:RATE`, the `--engine` / `--compare` spec. The name borrows from
+/// `spec`.
 pub fn parseSpec(spec: []const u8) ?Engine {
     const colon = std.mem.indexOfScalar(u8, spec, ':') orelse return null;
-    const tok_s = std.fmt.parseFloat(f32, spec[colon + 1 ..]) catch return null;
-    return .{ .name = spec[0..colon], .tok_s = tok_s };
+    const name = std.mem.trim(u8, spec[0..colon], " \t");
+    if (name.len == 0) return null;
+    const tok_s = parseTokS(f32, spec[colon + 1 ..]) orelse return null;
+    return .{ .name = name, .tok_s = tok_s };
 }
 
 /// Wraps a spawned engine subprocess (e.g. zzz). Used for
@@ -462,12 +484,41 @@ test "local runner resolves a build-cache launch and respects bundled and instal
     try std.testing.expectEqualStrings(installed, defaultBin(io, deep_argv0, workspace, null, buf[0..installed.len]).?);
 }
 
-test "parseSpec splits name from rate, rejects malformed specs" {
-    const ok = parseSpec("zzz:20.41").?;
-    try std.testing.expectEqualStrings("zzz", ok.name);
-    try std.testing.expectApproxEqAbs(@as(f32, 20.41), ok.tok_s, 0.001);
-    try std.testing.expect(parseSpec("zzz") == null);
-    try std.testing.expect(parseSpec("zzz:fast") == null);
+test "parseSpec splits a trimmed name from its rate" {
+    const Case = struct { spec: []const u8, name: []const u8, tok_s: f32 };
+    for ([_]Case{
+        .{ .spec = "zzz:20.41", .name = "zzz", .tok_s = 20.41 },
+        .{ .spec = " llama.cpp :5", .name = "llama.cpp", .tok_s = 5 },
+        .{ .spec = "a:.5", .name = "a", .tok_s = 0.5 },
+        .{ .spec = "a:2e1", .name = "a", .tok_s = 20 },
+        .{ .spec = "a:3.4028234e38", .name = "a", .tok_s = std.math.floatMax(f32) },
+    }) |case| {
+        const engine = parseSpec(case.spec).?;
+        try std.testing.expectEqualStrings(case.name, engine.name);
+        try std.testing.expectEqual(case.tok_s, engine.tok_s);
+    }
+}
+
+test "parseSpec refuses a missing name and anything that is not a rate" {
+    for ([_][]const u8{
+        "",             "zzz",       "zzz:",      "zzz:fast",  "zzz:20 tok/s",
+        // No name, or only blanks.
+        ":20",          "  :20",     "\t:20",
+        // Numbers, but not finite ones above zero.
+            "zzz:0",     "zzz:-0",
+        "zzz:-5",       "zzz:inf",   "zzz:-inf",  "zzz:+Inf",  "zzz:nan",
+        "zzz:infinity",
+        // Finite as written, but infinite or zero as the f32 it is kept in.
+        "zzz:1e39",  "zzz:1e400", "zzz:1e-60",
+        // Zig number syntax nobody means as a rate.
+        "zzz:1_000",
+        "zzz:0x14",     "zzz:0x1p4",
+    }) |spec| {
+        if (parseSpec(spec)) |engine| {
+            std.debug.print("accepted '{s}' as {d} tok/s\n", .{ spec, engine.tok_s });
+            return error.TestUnexpectedResult;
+        }
+    }
 }
 
 test "the four run states are distinguished, not collapsed" {
@@ -629,10 +680,46 @@ test "elapsed seconds and the headline rate agree with the token count" {
     try std.testing.expectApproxEqAbs(@as(f64, 59.44), derived, 0.01);
 }
 
-test "validTokS rejects NaN and non-positive rates" {
-    try std.testing.expect(validTokS(7.5));
-    try std.testing.expect(!validTokS(0));
-    try std.testing.expect(!validTokS(std.math.nan(f32)));
+test "a rate is finite and above zero, and stays so as an f32" {
+    const largest = std.math.floatMax(f32);
+    const smallest = std.math.floatTrueMin(f32);
+    for ([_]f32{ 7.5, largest, smallest }) |rate| try std.testing.expect(validTokS(rate));
+    for ([_]f32{ 0, -0.0, -7.5, std.math.nan(f32), std.math.inf(f32), -std.math.inf(f32) }) |rate| {
+        try std.testing.expect(!validTokS(rate));
+    }
+    // An f64 answers to the same limits: one that would turn into infinity
+    // or zero in a report or on screen is no rate either.
+    for ([_]f64{ 7.5, largest, smallest }) |rate| try std.testing.expect(validTokS(rate));
+    for ([_]f64{ 0, -7.5, std.math.nan(f64), std.math.inf(f64), 1e39, 1e300, 1e-60 }) |rate| {
+        try std.testing.expect(!validTokS(rate));
+    }
+}
+
+test "progress keeps a report's rates only when they are rates" {
+    var p = Progress{};
+    var report: proto.EngineReport = .{
+        .phase = phase_decode,
+        .ts_ns = 1,
+        .token_index = 1,
+        .tokens_total = 64,
+        .decode_tok_s = 30,
+        .prefill_tok_s = 120,
+    };
+    p.update(report);
+    try std.testing.expectEqual(@as(f32, 30), p.decode_tok_s);
+    try std.testing.expectEqual(@as(f32, 120), p.prefill_tok_s);
+    for ([_]f32{ std.math.nan(f32), std.math.inf(f32), -std.math.inf(f32), -30, 0 }) |bad| {
+        report.decode_tok_s = bad;
+        report.prefill_tok_s = bad;
+        report.phase = phase_decode;
+        p.update(report);
+        try std.testing.expectEqual(@as(f32, 0), p.decode_tok_s);
+        try std.testing.expectEqual(@as(f32, 0), p.prefill_tok_s);
+        // A run that ends on one has no result.
+        report.phase = phase_done;
+        p.update(report);
+        try std.testing.expectEqual(State.failed, p.state());
+    }
 }
 
 test "the build mode is read out of the engine's own banner" {

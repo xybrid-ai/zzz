@@ -15,6 +15,7 @@ const std = @import("std");
 const proto = @import("proto");
 const net = @import("net_compat");
 const time_compat = @import("time_compat");
+const wire = @import("wire.zig");
 
 pub const Error = error{
     /// The probe did not advertise `exec_enabled`; it was started
@@ -108,7 +109,7 @@ pub const Telemetry = struct {
     }
 
     fn observe(self: *Telemetry, frame: *const proto.TelemetryFrame) void {
-        self.samples += 1;
+        self.samples +|= 1;
         if (frame.soc_temp_mc != std.math.minInt(i32)) {
             self.soc_temp_mc_min = @min(self.soc_temp_mc_min, frame.soc_temp_mc);
             self.soc_temp_mc_max = @max(self.soc_temp_mc_max, frame.soc_temp_mc);
@@ -125,7 +126,7 @@ pub const Telemetry = struct {
         if (frame.linux_flags & proto.linux_flag_firmware_unreadable != 0) self.firmware_unreadable = true;
         if (frame.linux_flags & proto.linux_flag_firmware_read_failed != 0) self.firmware_read_failed = true;
         if (frame.linux_flags & proto.linux_flag_firmware_sampled != 0) {
-            self.firmware_samples += 1;
+            self.firmware_samples +|= 1;
             self.firmware_now |= frame.firmware_throttle & proto.firmware_now_mask;
             const since_boot = frame.firmware_throttle >> proto.firmware_since_boot_shift;
             // No frame before the run: the first one in it stands in.
@@ -137,7 +138,7 @@ pub const Telemetry = struct {
             }
         }
         if (frame.linux_flags & proto.linux_flag_swap_sampled != 0) {
-            self.swap_samples += 1;
+            self.swap_samples +|= 1;
             if (frame.linux_flags & proto.linux_flag_swapped_out != 0) self.swapped_out = true;
             if (frame.linux_flags & proto.linux_flag_swapped_in != 0) self.swapped_in = true;
         }
@@ -170,8 +171,8 @@ pub const Outcome = struct {
     elapsed_ns: u64 = 0,
     stdout_bytes: u64 = 0,
     stderr_bytes: u64 = 0,
-    /// Sequence numbers seen out of order. Non-zero means the recorded
-    /// interleaving of stdout and stderr is not what the child wrote.
+    /// Chunks whose sequence number did not follow the one before:
+    /// something between them is missing, repeated or out of order.
     out_of_order: u32 = 0,
     /// Device conditions observed while this run was in flight.
     telemetry: Telemetry = .{},
@@ -181,6 +182,13 @@ pub const Outcome = struct {
     pub fn succeeded(self: Outcome) bool {
         return self.kind == .exited and self.reason == .none and
             self.exit_code == 0 and self.signal == 0;
+    }
+
+    /// Every chunk that arrived followed the one before it, from the
+    /// first. The terminal event carries no totals, so chunks lost after
+    /// the last one to arrive cannot be told from output never written.
+    pub fn outputComplete(self: Outcome) bool {
+        return self.out_of_order == 0;
     }
 };
 
@@ -263,6 +271,7 @@ fn receive(conn: *Connection, options: Options, sink: Sink, until: enum { accept
             if (conn.used < span) break;
             const frame = conn.buf[0..span];
             defer conn.consume(span);
+            if (!wire.knownVersion(frame)) return error.Desync;
 
             const accepted = conn.accepted_run_id == options.run_id;
             switch (std.mem.readInt(u32, frame[0..4], .little)) {
@@ -274,7 +283,7 @@ fn receive(conn: *Connection, options: Options, sink: Sink, until: enum { accept
                 proto.raw_output_magic => {
                     const chunk = proto.RawOutput.decode(frame) catch return error.Desync;
                     if (chunk.run_id == options.run_id and accepted) {
-                        if (chunk.seq != next_seq) outcome.out_of_order += 1;
+                        if (chunk.seq != next_seq) outcome.out_of_order +|= 1;
                         next_seq = chunk.seq +% 1;
                         switch (chunk.stream) {
                             .stdout => outcome.stdout_bytes += chunk.bytes.len,
@@ -284,7 +293,7 @@ fn receive(conn: *Connection, options: Options, sink: Sink, until: enum { accept
                     }
                 },
                 proto.exec_event_magic => {
-                    const event: *const proto.ExecEvent = @ptrCast(@alignCast(frame.ptr));
+                    const event = try readEvent(frame);
                     if (event.run_id == options.run_id) {
                         switch (event.kind) {
                             // Accepted is not terminal: it is the probe
@@ -343,6 +352,16 @@ fn receive(conn: *Connection, options: Options, sink: Sink, until: enum { accept
         if (n == 0) return error.ProbeGone;
         conn.used += n;
     }
+}
+
+/// `kind` and `reason` are exhaustive, so a byte that names neither is
+/// refused before the event is read through its struct.
+fn readEvent(frame: []const u8) error{Desync}!*const proto.ExecEvent {
+    const kind = frame[@offsetOf(proto.ExecEvent, "kind")];
+    const reason = frame[@offsetOf(proto.ExecEvent, "reason")];
+    if (std.enums.fromInt(proto.ExecEvent.Kind, kind) == null) return error.Desync;
+    if (std.enums.fromInt(proto.ExecEvent.Reason, reason) == null) return error.Desync;
+    return @ptrCast(@alignCast(frame.ptr));
 }
 
 /// How long to wait for a device that another bench's run holds.
@@ -703,13 +722,13 @@ test "exec handoff after acceptance keeps same-ID connections isolated" {
     }
 }
 
-fn checkRetryOutput(populated: bool) !void {
-    const comparison = @import("comparison.zig");
-    const Receipt = @import("comparison_receipt.zig").Receipt;
+const comparison = @import("comparison.zig");
+
+/// One measured repetition as run 7 on `conn`, scored from a JSON summary.
+fn compareOnce(arena: std.mem.Allocator, conn: *Connection, recorder: ?comparison.Recorder) !comparison.Result {
     const Transport = struct {
         fn execute(context: *anyopaque, invocation: comparison.Invocation, sink: Sink) !Outcome {
-            const conn: *Connection = @ptrCast(@alignCast(context));
-            return runWhenFree(conn, .{
+            return runWhenFree(@ptrCast(@alignCast(context)), .{
                 .run_id = 7,
                 .argv = invocation.argv,
                 .timeout_ms = invocation.timeout_ms,
@@ -717,6 +736,24 @@ fn checkRetryOutput(populated: bool) !void {
             }, sink, .{ .retry_ms = 1, .limit_ms = 1 });
         }
     };
+    return comparison.execute(arena, .{
+        .run_id = 7,
+        .device = "test",
+        .model_path = "/model",
+        .policy = .{ .warmup = false, .reps = 1 },
+        .arms = &.{.{
+            .id = "fixture",
+            .label = "fixture",
+            .parser = .json_object,
+            .metrics = .{ .prefill = "prefill", .decode = "decode" },
+            .fidelity = .summary,
+            .argv = &.{"/bin/test"},
+        }},
+    }, .{ .context = conn, .execute = Transport.execute }, recorder);
+}
+
+fn checkRetryOutput(populated: bool) !void {
+    const Receipt = @import("comparison_receipt.zig").Receipt;
 
     var probe = try FakeProbe.init();
     defer probe.deinit();
@@ -744,20 +781,7 @@ fn checkRetryOutput(populated: bool) !void {
     const root = try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}", .{tmp.sub_path});
     var receipt = try Receipt.create(alloc, testing.io, root, "retry", 7, &.{"fixture"});
     defer receipt.deinit();
-    const result = try comparison.execute(alloc, .{
-        .run_id = 7,
-        .device = "test",
-        .model_path = "/model",
-        .policy = .{ .warmup = false, .reps = 1 },
-        .arms = &.{.{
-            .id = "fixture",
-            .label = "fixture",
-            .parser = .json_object,
-            .metrics = .{ .prefill = "prefill", .decode = "decode" },
-            .fidelity = .summary,
-            .argv = &.{"/bin/test"},
-        }},
-    }, .{ .context = &probe.client, .execute = Transport.execute }, receipt.recorder());
+    const result = try compareOnce(alloc, &probe.client, receipt.recorder());
 
     const rep = result.baseline().repetitions[0];
     try testing.expectEqual(stdout.len, rep.stdout_bytes);
@@ -1239,6 +1263,20 @@ test "exec is gated on the probe advertising it" {
     try testing.expect(!available(&hello));
 }
 
+test "telemetry counters stop at their limit instead of wrapping" {
+    const limit = std.math.maxInt(u32);
+    var seen: Telemetry = .{ .samples = limit - 1, .firmware_samples = limit - 1, .swap_samples = limit - 1 };
+    var frame = proto.sentinelFrame(1);
+    frame.linux_flags = proto.linux_flag_firmware_sampled | proto.linux_flag_swap_sampled;
+    // Up to the limit, and one frame past it.
+    for (0..2) |_| {
+        seen.observe(&frame);
+        try testing.expectEqual(limit, seen.samples);
+        try testing.expectEqual(limit, seen.firmware_samples);
+        try testing.expectEqual(limit, seen.swap_samples);
+    }
+}
+
 test "a probe with no readable sensors reports absent, not zero" {
     var probe = try FakeProbe.init();
     defer probe.deinit();
@@ -1272,4 +1310,179 @@ test "a probe with no readable sensors reports absent, not zero" {
     // these together would read as a stone-cold device.
     try testing.expect(!outcome.telemetry.sawSocTemp());
     try testing.expect(!outcome.telemetry.sawPower());
+}
+
+test "an exec run is spoken in known bytes" {
+    var probe = try FakeProbe.init();
+    defer probe.deinit();
+    const options: Options = .{
+        .run_id = 42,
+        .timeout_ms = 5000,
+        .argv = &.{ "/bin/true", "x" },
+        .environment = &.{"A=b c"},
+        .client_deadline_ms = 2000,
+        .metrics = true,
+    };
+    const run_id = "\x2a\x00\x00\x00\x00\x00\x00\x00";
+    var sent: [256]u8 = undefined;
+    try sendRequest(&probe.client, options);
+    try testing.expectEqualSlices(
+        u8,
+        "Ezzz" ++ "\x01\x00" ++ "\x01\x00" ++ "\x15\x00\x00\x00" ++ "\x88\x13\x00\x00" ++ run_id ++
+            "\x02\x00" ++ "\x01\x00" ++ "\x00" ** 4 ++
+            "\x09\x00" ++ "/bin/true" ++ "\x01\x00" ++ "x" ++ "\x05\x00" ++ "A=b c" ++ "\x00" ** 3,
+        sent[0..try std.posix.read(probe.fd, &sent)],
+    );
+
+    const accepted = "Vzzz" ++ "\x01\x00" ++ "\x01\x00" ++ run_id ++ "\x00" ** 16;
+    const stdout = "Ozzz" ++ "\x01\x00" ++ "\x01\x00" ++ "\x03\x00\x00\x00" ++ "\x00\x00\x00\x00" ++ run_id ++ "out" ++ "\x00" ** 5;
+    const stderr = "Ozzz" ++ "\x01\x00" ++ "\x02\x00" ++ "\x08\x00\x00\x00" ++ "\x01\x00\x00\x00" ++ run_id ++ "8 bytes\n";
+    const timed_out = "Vzzz" ++ "\x01\x00" ++ "\x03\x05" ++ run_id ++
+        "\x15\xcd\x5b\x07\x00\x00\x00\x00" ++ "\xff\xff\xff\xff" ++ "\x09\x00" ++ "\x00\x00";
+    try probe.sendBytes(accepted ++ stdout ++ stderr ++ timed_out);
+    var capture: Capture = .{};
+    defer capture.deinit();
+    const outcome = try receive(&probe.client, options, capture.sink(), .terminal);
+    try testing.expectEqualStrings("out", capture.stdout.items);
+    try testing.expectEqualStrings("8 bytes\n", capture.stderr.items);
+    try testing.expectEqual(proto.ExecEvent.Kind.exited, outcome.kind);
+    try testing.expectEqual(proto.ExecEvent.Reason.timeout, outcome.reason);
+    try testing.expectEqual(123_456_789, outcome.elapsed_ns);
+    try testing.expectEqual(-1, outcome.exit_code);
+    try testing.expectEqual(9, outcome.signal);
+    try testing.expectEqual(0, outcome.out_of_order);
+
+    try cancel(probe.client.fd, 42);
+    try testing.expectEqualSlices(
+        u8,
+        "Czzz" ++ "\x01\x00" ++ "\x00\x00" ++ run_id ++ "\x00" ** 8,
+        sent[0..try std.posix.read(probe.fd, &sent)],
+    );
+}
+
+fn expectDesync(frame: []const u8) !void {
+    var probe = try FakeProbe.init();
+    defer probe.deinit();
+    const options: Options = .{ .run_id = 1, .timeout_ms = 1000, .argv = &.{"/bin/test"}, .client_deadline_ms = 2000 };
+    try probe.sendEvent(.{ .kind = .accepted, .run_id = 1 });
+    try probe.sendBytes(frame);
+    try probe.sendEvent(.{ .kind = .exited, .run_id = 1 });
+    try testing.expectError(error.Desync, run(&probe.client, options, discard));
+    try testing.expect(probe.client.desynced);
+}
+
+test "an exec event with an undefined kind or reason is a desync" {
+    const event: proto.ExecEvent = .{ .kind = .exited, .run_id = 1 };
+    const kind_at = 6;
+    const reason_at = 7;
+    for ([_]struct { usize, u8 }{ .{ kind_at, 0 }, .{ kind_at, 5 }, .{ kind_at, 255 }, .{ reason_at, 10 }, .{ reason_at, 255 } }) |case| {
+        var bytes = std.mem.asBytes(&event).*;
+        bytes[case[0]] = case[1];
+        try expectDesync(&bytes);
+    }
+}
+
+test "an exec client skips no frame of a version it does not know" {
+    const event: proto.ExecEvent = .{ .kind = .exited, .run_id = 1 };
+    // Hello and the engine report are frames this client otherwise skips.
+    for ([_][]const u8{
+        std.mem.asBytes(&event),
+        std.mem.asBytes(&proto.sentinelFrame(1)),
+        std.mem.asBytes(&proto.ExecMetrics{ .run_id = 1 }),
+        std.mem.asBytes(&proto.Hello{}),
+        std.mem.asBytes(&proto.EngineReport{ .ts_ns = 1, .token_index = 0, .tokens_total = 0, .decode_tok_s = 0, .prefill_tok_s = 0 }),
+    }) |frame| {
+        var bytes: [@sizeOf(proto.ExecMetrics)]u8 = undefined;
+        @memcpy(bytes[0..frame.len], frame);
+        for ([_]u16{ 0, 2 }) |version| {
+            std.mem.writeInt(u16, bytes[4..6], version, .little);
+            try expectDesync(bytes[0..frame.len]);
+        }
+    }
+}
+
+test "a run whose output skipped, repeated or swapped a chunk is not a measurement" {
+    const Chunk = struct { seq: u32, text: []const u8 };
+    const Case = struct { chunks: []const Chunk, failure: comparison.Failure };
+    for ([_]Case{
+        // All of these parse. Only the first is what the engine wrote.
+        .{ .chunks = &.{ .{ .seq = 0, .text = "{\"decode\":1" }, .{ .seq = 1, .text = "23}" } }, .failure = .none },
+        .{ .chunks = &.{ .{ .seq = 0, .text = "{\"decode\":1" }, .{ .seq = 2, .text = "3}" } }, .failure = .incomplete_output },
+        .{ .chunks = &.{.{ .seq = 1, .text = "{\"decode\":123}" }}, .failure = .incomplete_output },
+        .{ .chunks = &.{ .{ .seq = 0, .text = "{\"decode\":1" }, .{ .seq = 1, .text = "2" }, .{ .seq = 1, .text = "2" }, .{ .seq = 2, .text = "3}" } }, .failure = .incomplete_output },
+        .{ .chunks = &.{ .{ .seq = 0, .text = "{\"decode\":1" }, .{ .seq = 2, .text = "3" }, .{ .seq = 1, .text = "2" }, .{ .seq = 3, .text = "}" } }, .failure = .incomplete_output },
+    }) |case| {
+        var probe = try FakeProbe.init();
+        defer probe.deinit();
+        var arena = std.heap.ArenaAllocator.init(testing.allocator);
+        defer arena.deinit();
+        try probe.sendEvent(.{ .kind = .accepted, .run_id = 7 });
+        for (case.chunks) |chunk| try probe.sendOutput(7, chunk.seq, .stdout, chunk.text);
+        try probe.sendEvent(.{ .kind = .exited, .run_id = 7 });
+
+        const result = try compareOnce(arena.allocator(), &probe.client, null);
+        const repetition = result.baseline().repetitions[0];
+        try testing.expectEqual(case.failure, repetition.failure);
+        try testing.expectEqual(case.failure == .none, repetition.valid());
+        try testing.expectEqual(if (case.failure == .none) @as(?f64, 123) else null, result.baseline().decode_tps);
+    }
+}
+
+/// What `remote_digest.hash` makes of one run: `chunks` numbered by `seqs`,
+/// then `end`.
+fn hashOver(arena: std.mem.Allocator, paths: []const []const u8, chunks: []const []const u8, seqs: []const u32, end: proto.ExecEvent) ![]const []const u8 {
+    var probe = try FakeProbe.init();
+    defer probe.deinit();
+    const Server = struct {
+        fn serve(fake: *FakeProbe, texts: []const []const u8, numbers: []const u32, event: proto.ExecEvent) void {
+            fake.sendEvent(.{ .kind = .accepted, .run_id = event.run_id }) catch return;
+            for (texts, numbers) |text, seq| fake.sendOutput(event.run_id, seq, .stdout, text) catch return;
+            fake.sendEvent(event) catch return;
+        }
+    };
+    const thread = try std.Thread.spawn(.{}, Server.serve, .{ &probe, chunks, seqs, end });
+    defer thread.join();
+    return @import("remote_digest.zig").hash(arena, &probe.client, end.run_id, "/bin/sha256sum", paths, true, .{});
+}
+
+test "digests are read only from output that arrived whole" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const paths: []const []const u8 = &.{ "/model", "/engine" };
+    const model_line = "ab" ** 32 ++ "  /model\n";
+    const engine_line = "cd" ** 32 ++ "  /engine\n";
+    const exited: proto.ExecEvent = .{ .kind = .exited, .run_id = 3 };
+
+    // sha256sum exits 1 when a path is missing; the other digest stands.
+    const partial = try hashOver(arena, paths, &.{model_line}, &.{0}, .{ .kind = .exited, .run_id = 3, .exit_code = 1 });
+    try testing.expectEqualStrings("ab" ** 32, partial[0]);
+    try testing.expectEqualStrings("", partial[1]);
+
+    // The lost chunk joins half of one digest to half of the other.
+    try testing.expectError(error.HashIncomplete, hashOver(
+        arena,
+        paths,
+        &.{ model_line[0..32], engine_line[32..] },
+        &.{ 0, 2 },
+        exited,
+    ));
+    // Killed part way: what it had not printed is unknown, not absent.
+    for ([_]proto.ExecEvent{
+        .{ .kind = .exited, .reason = .timeout, .run_id = 3, .signal = 9 },
+        .{ .kind = .exited, .reason = .output_limit, .run_id = 3 },
+        .{ .kind = .exited, .run_id = 3, .signal = 9 },
+        .{ .kind = .cancelled, .reason = .client_cancel, .run_id = 3 },
+    }) |end| {
+        try testing.expectError(error.HashIncomplete, hashOver(arena, paths, &.{model_line}, &.{0}, end));
+    }
+    // More than the buffer holds: the engine's line would be dropped.
+    const filler = "x" ** 4095 ++ "\n";
+    try testing.expectError(error.HashIncomplete, hashOver(
+        arena,
+        paths,
+        &.{ model_line, filler, filler, filler, filler, engine_line },
+        &.{ 0, 1, 2, 3, 4, 5 },
+        exited,
+    ));
 }

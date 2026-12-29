@@ -45,7 +45,10 @@ pub fn scan(
         .argv = &.{ "adb", "devices", "-l" },
         .stdout_limit = .limited(64 * 1024),
         .stderr_limit = .limited(16 * 1024),
-    }) catch return error.AdbMissing;
+    }) catch |err| switch (err) {
+        error.OutOfMemory, error.Canceled => |e| return e,
+        else => return error.AdbMissing,
+    };
     defer gpa.free(result.stdout);
     defer gpa.free(result.stderr);
     if (result.term != .exited or result.term.exited != 0) return error.AdbDevicesFailed;
@@ -73,7 +76,10 @@ fn appendCandidates(
         const safe_model = tui.sanitize.into(&model_buf, if (entry.model.len > 0) entry.model else entry.serial);
         const safe_state = tui.sanitize.into(&state_buf, entry.state);
         const soc = if (entry.usable())
-            getProp(gpa, arena, io, entry.serial, "ro.soc.model") catch ""
+            getProp(gpa, arena, io, entry.serial, "ro.soc.model") catch |err| switch (err) {
+                error.OutOfMemory, error.Canceled => |e| return e,
+                else => "",
+            }
         else
             "";
         try candidates.append(gpa, .{
@@ -84,7 +90,7 @@ fn appendCandidates(
             .transport = if (std.mem.indexOfScalar(u8, entry.serial, ':') != null) "adb-wifi" else "adb-usb",
             .transport_state = try arena.dupe(u8, safe_state),
             .selectable = entry.usable(),
-            .probe_state = if (entry.usable()) probeState(gpa, io, entry.serial) else .unknown,
+            .probe_state = if (entry.usable()) try probeState(gpa, io, entry.serial) else .unknown,
         });
     }
 }
@@ -109,12 +115,15 @@ fn getProp(
     return try arena.dupe(u8, tui.sanitize.into(&safe_buf, value));
 }
 
-fn probeState(gpa: std.mem.Allocator, io: std.Io, serial: []const u8) device.ProbeState {
+fn probeState(gpa: std.mem.Allocator, io: std.Io, serial: []const u8) error{ OutOfMemory, Canceled }!device.ProbeState {
     const result = std.process.run(gpa, io, .{
         .argv = &.{ "adb", "-s", serial, "shell", "pidof", "zzzprobe" },
         .stdout_limit = .limited(1024),
         .stderr_limit = .limited(1024),
-    }) catch return .unknown;
+    }) catch |err| switch (err) {
+        error.OutOfMemory, error.Canceled => |e| return e,
+        else => return .unknown,
+    };
     defer gpa.free(result.stdout);
     defer gpa.free(result.stderr);
     if (result.term != .exited) return .unknown;
@@ -141,9 +150,12 @@ pub fn discover(
         .argv = &.{ "adb", "devices" },
         .stdout_limit = .limited(16 * 1024),
         .stderr_limit = .limited(16 * 1024),
-    }) catch |e| {
-        std.debug.print("zzzbench: --auto-android requires `adb` on PATH ({s})\n", .{@errorName(e)});
-        return error.AdbMissing;
+    }) catch |err| switch (err) {
+        error.OutOfMemory, error.Canceled => |e| return e,
+        else => |e| {
+            std.debug.print("zzzbench: --auto-android requires `adb` on PATH ({s})\n", .{@errorName(e)});
+            return error.AdbMissing;
+        },
     };
     defer gpa.free(devices_res.stdout);
     defer gpa.free(devices_res.stderr);
@@ -189,9 +201,12 @@ pub fn discover(
     for (discovered[0..used]) |dev| {
         var serial_buf: [64]u8 = undefined;
         const safe_serial = tui.sanitize.into(&serial_buf, dev.serial);
-        const host_port = setupForward(gpa, io, dev.serial) catch |e| {
-            std.debug.print("zzzbench:   skipping {s}: forward failed ({s})\n", .{ safe_serial, @errorName(e) });
-            continue;
+        const host_port = setupForward(gpa, io, dev.serial) catch |err| switch (err) {
+            error.OutOfMemory, error.Canceled => |e| return e,
+            else => |e| {
+                std.debug.print("zzzbench:   skipping {s}: forward failed ({s})\n", .{ safe_serial, @errorName(e) });
+                continue;
+            },
         };
         const endpoint = try std.fmt.allocPrint(arena, "tcp:{d}", .{host_port});
         // Filtered at ingress: the label outlives this function and is
@@ -362,4 +377,34 @@ test "unauthorized and offline entries remain visible candidates" {
     try std.testing.expect(!candidates.items[0].selectable);
     try std.testing.expectEqualStrings("offline", candidates.items[1].transport_state);
     try std.testing.expect(!candidates.items[1].selectable);
+}
+
+test "running out of memory is not a missing adb, nor a phone without a probe" {
+    const failing_io = @import("../failing_io.zig");
+    const gpa = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const entries = [_]Entry{.{ .serial = "test0001", .state = "device" }};
+    var candidates: std.ArrayListUnmanaged(device.Candidate) = .empty;
+    defer candidates.deinit(gpa);
+    var peers: [1]Peer = undefined;
+    inline for (.{ error.OutOfMemory, error.Canceled }) |failure| {
+        const io = failing_io.spawn(failure);
+        try std.testing.expectError(failure, scan(gpa, arena, io));
+        try std.testing.expectError(failure, discover(gpa, arena, io, &peers));
+        try std.testing.expectError(failure, probeState(gpa, io, "test0001"));
+        try std.testing.expectError(failure, appendCandidates(gpa, arena, io, &entries, &candidates));
+        // Only reading its SoC fails: the probe query after it finds no adb.
+        try std.testing.expectError(failure, appendCandidates(gpa, arena, failing_io.spawnAfter(&.{}, failure), &entries, &candidates));
+        // The phone is listed; forwarding its port fails.
+        const listed = failing_io.spawnAfter(&.{"printf 'List of devices attached\\ntest0001\\tdevice\\n'"}, failure);
+        try std.testing.expectError(failure, discover(gpa, arena, listed, &peers));
+    }
+    // Without adb the phone is still a phone, about which nothing is known.
+    const no_adb = failing_io.spawn(error.FileNotFound);
+    try std.testing.expectError(error.AdbMissing, scan(gpa, arena, no_adb));
+    try appendCandidates(gpa, arena, no_adb, &entries, &candidates);
+    try std.testing.expectEqual(device.ProbeState.unknown, candidates.items[0].probe_state);
+    try std.testing.expectEqualStrings("", candidates.items[0].soc);
 }

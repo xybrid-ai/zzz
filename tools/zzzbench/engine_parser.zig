@@ -14,6 +14,7 @@
 
 const std = @import("std");
 const proto = @import("proto");
+const engine = @import("engine.zig");
 const manifest_mod = @import("engine_manifest.zig");
 
 /// Evidence from a single phase. Unknown fields stay unknown even if the
@@ -66,6 +67,8 @@ pub const Error = error{
     /// More output than the parse buffer holds. Truncating and parsing
     /// the head would produce a plausible wrong number.
     OutputTooLarge,
+    /// This machine's failure: it says nothing about the output.
+    OutOfMemory,
 };
 
 /// Counts the run asked for. `llama-bench` reports one row per test and
@@ -201,16 +204,16 @@ pub const Parser = struct {
             .phase = report.phase,
             .token_index = report.token_index,
             .tokens_total = report.tokens_total,
-            .prefill_tps = report.prefill_tok_s,
-            .decode_tps = report.decode_tok_s,
+            .prefill_tps = engine.rateOrZero(report.prefill_tok_s),
+            .decode_tps = engine.rateOrZero(report.decode_tok_s),
         };
-        // Same finite-and-positive bar the summary parsers apply: a
-        // report carrying zero, NaN or infinity did not measure a rate,
-        // and letting one through would put it in a mean.
-        if (usableRate(report.prefill_tok_s)) self.streamed.prefill_tps = report.prefill_tok_s;
+        // Same bar the summary parsers apply: a report carrying zero, NaN
+        // or infinity did not measure a rate, and letting one through
+        // would put it in a mean.
+        if (engine.validTokS(report.prefill_tok_s)) self.streamed.prefill_tps = report.prefill_tok_s;
         if (report.phase == phase_done) {
             self.saw_final_report = true;
-            if (usableRate(report.decode_tok_s)) {
+            if (engine.validTokS(report.decode_tok_s)) {
                 self.streamed.decode_tps = report.decode_tok_s;
                 self.streamed.decode_work.tokens = report.token_index;
             }
@@ -228,8 +231,8 @@ pub const Parser = struct {
         // A prompt-only terminal can carry a prefill measurement. Never
         // turn a zero-token decode (even with a rate) into a success.
         if (report.phase == phase_done and report.token_index == 0) {
-            return report.tokens_total == 0 and !usableRate(report.decode_tok_s) and
-                usableRate(report.prefill_tok_s);
+            return report.tokens_total == 0 and !engine.validTokS(report.decode_tok_s) and
+                engine.validTokS(report.prefill_tok_s);
         }
         // EOS may stop generation before the target.
         return report.tokens_total != 0 and report.tokens_total == self.expect.n_generate;
@@ -245,12 +248,15 @@ pub const Parser = struct {
             arena,
             self.text(),
             .{ .ignore_unknown_fields = true },
-        ) catch return error.Malformed;
+        ) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return error.Malformed,
+        };
 
         var prompt: Candidates = .{};
         var generation: Candidates = .{};
         for (parsed) |row| {
-            if (!usableRate(row.avg_ts)) return error.Malformed;
+            if (!engine.validTokS(row.avg_ts)) return error.Malformed;
             if (row.n_gen == 0 and row.n_prompt > 0 and row.n_prompt == self.expect.n_prompt) {
                 prompt.add(row, self.expect.depth orelse 0);
             } else if (row.n_prompt == 0 and row.n_gen > 0 and row.n_gen == self.expect.n_generate) {
@@ -314,7 +320,10 @@ pub const Parser = struct {
             arena,
             self.text(),
             .{},
-        ) catch return error.Malformed;
+        ) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return error.Malformed,
+        };
         if (parsed != .object) return error.Malformed;
 
         // The manifest names the fields; the registry refuses a
@@ -328,10 +337,10 @@ pub const Parser = struct {
         // Zero, negative, NaN and infinity are all "the tool did not
         // measure this", and none of them belong in a mean.
         if (sample.prefill_tps) |rate| {
-            if (!usableRate(rate)) return error.Malformed;
+            if (!engine.validTokS(rate)) return error.Malformed;
         }
         if (sample.decode_tps) |rate| {
-            if (!usableRate(rate)) return error.Malformed;
+            if (!engine.validTokS(rate)) return error.Malformed;
         }
         if (!sample.any()) return error.NoResult;
         return sample;
@@ -344,17 +353,12 @@ pub const Parser = struct {
     const phase_done: u8 = 2;
 };
 
-/// A throughput a comparison can divide by: finite and above zero.
-fn usableRate(rate: f64) bool {
-    return std.math.isFinite(rate) and rate > 0;
-}
-
 fn readNumber(object: std.json.ObjectMap, field: []const u8) Error!?f64 {
     const value = object.get(field) orelse return null;
     return switch (value) {
         .float => |number| number,
         .integer => |number| @floatFromInt(number),
-        .number_string, .string => |literal| std.fmt.parseFloat(f64, literal) catch
+        .number_string, .string => |literal| engine.parseTokS(f64, literal) orelse
             return error.Malformed,
         else => error.Malformed,
     };
@@ -592,6 +596,42 @@ test "a row without a usable throughput is not a zero-throughput result" {
     try testing.expectError(error.Malformed, negative.finish(0, arena.allocator()));
 }
 
+test "a rate that would not survive as an f32 is malformed, not infinite" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    var buffer: [1024]u8 = undefined;
+
+    // The largest and smallest f32 are rates; the next power out is not.
+    const Case = struct { rate: []const u8, usable: bool };
+    for ([_]Case{
+        .{ .rate = "3.4028234e38", .usable = true },
+        .{ .rate = "1e39", .usable = false },
+        .{ .rate = "1e300", .usable = false },
+        .{ .rate = "2e-45", .usable = true },
+        .{ .rate = "1e-60", .usable = false },
+        .{ .rate = "99999999999999999999", .usable = true },
+        // Strings are read as a rate would be typed, not as Zig literals.
+        .{ .rate = "\"48.5\"", .usable = true },
+        .{ .rate = "\"1_000\"", .usable = false },
+        .{ .rate = "\"0x10\"", .usable = false },
+        .{ .rate = "\"inf\"", .usable = false },
+        .{ .rate = "\"nan\"", .usable = false },
+        .{ .rate = "\"\"", .usable = false },
+    }) |case| {
+        var text_buf: [128]u8 = undefined;
+        var object = testParser(.json_object, &buffer);
+        object.push(try std.fmt.bufPrint(&text_buf, "{{\"decode_tps\": {s}}}", .{case.rate}));
+        if (case.usable) {
+            try testing.expect((try object.finish(0, arena.allocator())).decode_tps != null);
+        } else {
+            try testing.expectError(error.Malformed, object.finish(0, arena.allocator()));
+        }
+    }
+    var rows = testParser(.llama_bench_json, &buffer);
+    rows.push("[{\"n_prompt\": 0, \"n_gen\": 32, \"avg_ts\": 1e39}]");
+    try testing.expectError(error.Malformed, rows.finish(0, arena.allocator()));
+}
+
 test "a binary report carrying a non-rate is not a result" {
     var buffer: [proto.max_frame_bytes]u8 align(8) = undefined;
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
@@ -606,6 +646,9 @@ test "a binary report carrying a non-rate is not a result" {
     var infinite = testParser(.zzz_binary, &buffer);
     infinite.push(&reportBytes(2, std.math.inf(f32), std.math.inf(f32)));
     try testing.expectError(error.NoResult, infinite.finish(0, arena.allocator()));
+    // Nor is it progress to draw on the way.
+    try testing.expectEqual(@as(f64, 0), infinite.latest.?.prefill_tps);
+    try testing.expectEqual(@as(f64, 0), infinite.latest.?.decode_tps);
 
     // A usable decode with an unusable prefill is still a decode result.
     var mixed = testParser(.zzz_binary, &buffer);
@@ -715,4 +758,19 @@ test "llama-bench comparison selects phases independently and never breaks ties 
         \\[{"n_gen":9,"avg_ts":90}]
     );
     try testing.expectError(error.Malformed, missing.finish(0, a));
+}
+
+fn finishSummary(arena: std.mem.Allocator, kind: manifest_mod.Parser, output: []const u8) !void {
+    var buffer: [16 * 1024]u8 = undefined;
+    var parser = testParser(kind, &buffer);
+    parser.push(output);
+    const sample = try parser.finish(0, arena);
+    try testing.expectEqual(@as(?f64, 236.75), sample.prefill_tps);
+    try testing.expectEqual(@as(?f64, 48.50), sample.decode_tps);
+}
+
+test "a summary that cannot be parsed for want of memory is not malformed" {
+    const failing_allocator = @import("failing_allocator.zig");
+    try failing_allocator.checkEachInArena(finishSummary, .{ .llama_bench_json, @embedFile("testdata/llama-bench.json") });
+    try failing_allocator.checkEachInArena(finishSummary, .{ .json_object, @embedFile("testdata/json-object.json") });
 }

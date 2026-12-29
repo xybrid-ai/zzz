@@ -25,6 +25,10 @@ pub const Host = struct {
     route: device.Route = .direct,
 };
 
+/// What stops a listing. Anything else wrong with a config file or an alias
+/// only leaves that one out.
+pub const Error = error{ OutOfMemory, Canceled };
+
 /// OpenSSH's own include depth limit (`READCONF_MAX_DEPTH`).
 const max_depth = 16;
 const max_file_bytes = 1024 * 1024;
@@ -48,23 +52,20 @@ pub fn hosts(
     home: ?[]const u8,
     config_home: ?[]const u8,
     configured: []const []const u8,
-) []const Host {
-    const exclude = excludePatterns(gpa, arena, io, home, config_home);
+) Error![]const Host {
+    const exclude = try excludePatterns(gpa, arena, io, home, config_home);
     var user_config_buf: [std.fs.max_path_bytes]u8 = undefined;
     const user_config: ?[]const u8 = if (home) |h|
         std.fmt.bufPrint(&user_config_buf, "{s}/.ssh/config", .{h}) catch null
     else
         null;
-    const aliases = readAliases(arena, io, .{ .home = home, .user_config = user_config }) catch |err| {
-        std.debug.print("zzzbench: ~/.ssh/config unreadable ({s}); no SSH config hosts\n", .{@errorName(err)});
-        return &.{};
-    };
+    const aliases = try readAliases(arena, io, .{ .home = home, .user_config = user_config });
     var kept: std.ArrayListUnmanaged(Host) = .empty;
     for (aliases) |alias| {
         if (contains(configured, alias) or excluded(exclude, alias)) continue;
-        kept.append(arena, .{ .alias = alias }) catch return &.{};
+        try kept.append(arena, .{ .alias = alias });
     }
-    resolveAll(gpa, arena, io, kept.items);
+    try resolveAll(gpa, arena, io, kept.items);
     var listed: usize = 0;
     for (kept.items) |host| {
         if (isForge(host.alias) or isForge(host.hostname)) continue;
@@ -82,12 +83,19 @@ fn excludePatterns(
     io: std.Io,
     home: ?[]const u8,
     config_home: ?[]const u8,
-) []const []const u8 {
-    const text = (config_file.read(gpa, io, home, config_home) catch return &.{}) orelse return &.{};
+) Error![]const []const u8 {
+    const text = (config_file.read(gpa, io, home, config_home) catch |err| switch (err) {
+        error.OutOfMemory, error.Canceled => |e| return e,
+        // Reading `ssh_hosts` from the same file has already said so.
+        else => return &.{},
+    }) orelse return &.{};
     defer gpa.free(text);
-    return config_file.stringArray(arena, text, "ssh_config_exclude") catch |err| {
-        std.debug.print("zzzbench: config.toml: ssh_config_exclude is not a list of strings ({s})\n", .{@errorName(err)});
-        return &.{};
+    return config_file.stringArray(arena, text, "ssh_config_exclude") catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => |e| {
+            std.debug.print("zzzbench: config.toml: ssh_config_exclude is not a list of strings ({s})\n", .{@errorName(e)});
+            return &.{};
+        },
     };
 }
 
@@ -120,7 +128,7 @@ pub const Sources = struct {
 };
 
 /// Every concrete alias, in file order, each once.
-pub fn readAliases(arena: std.mem.Allocator, io: std.Io, sources: Sources) ![]const []const u8 {
+pub fn readAliases(arena: std.mem.Allocator, io: std.Io, sources: Sources) Error![]const []const u8 {
     var reader: Reader = .{ .arena = arena, .io = io, .home = sources.home };
     if (sources.user_config) |path| try reader.readFile(path, .user, 0);
     try reader.readFile(sources.system_config, .system, 0);
@@ -149,14 +157,14 @@ const Reader = struct {
     stack: [max_depth + 1][]const u8 = undefined,
     stack_len: usize = 0,
 
-    fn readFile(self: *Reader, path: []const u8, scope: Scope, depth: usize) error{OutOfMemory}!void {
+    fn readFile(self: *Reader, path: []const u8, scope: Scope, depth: usize) Error!void {
         if (depth > max_depth) return;
         for (self.stack[0..self.stack_len]) |open| {
             if (std.mem.eql(u8, open, path)) return;
         }
         // A missing or unreadable file is skipped, as OpenSSH skips one.
         const text = std.Io.Dir.cwd().readFileAlloc(self.io, path, self.arena, .limited(max_file_bytes)) catch |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
+            error.OutOfMemory, error.Canceled => |e| return e,
             else => return,
         };
         self.stack[self.stack_len] = path;
@@ -166,7 +174,7 @@ const Reader = struct {
         while (lines.next()) |line| try self.readLine(line, scope, depth);
     }
 
-    fn readLine(self: *Reader, raw: []const u8, scope: Scope, depth: usize) error{OutOfMemory}!void {
+    fn readLine(self: *Reader, raw: []const u8, scope: Scope, depth: usize) Error!void {
         const directive = parseLine(raw) orelse return;
         var args = Args{ .text = directive.args };
         if (std.ascii.eqlIgnoreCase(directive.keyword, "host")) {
@@ -176,7 +184,7 @@ const Reader = struct {
         }
     }
 
-    fn addAlias(self: *Reader, pattern: []const u8) error{OutOfMemory}!void {
+    fn addAlias(self: *Reader, pattern: []const u8) Error!void {
         // A pattern names many hosts, or none: only literal names are hosts.
         if (std.mem.indexOfAny(u8, pattern, "*?") != null or pattern[0] == '!') return;
         // Not network hosts: systemd's `.host` and `machine/NAME` reach this
@@ -187,7 +195,7 @@ const Reader = struct {
         try self.aliases.append(self.arena, try self.arena.dupe(u8, pattern));
     }
 
-    fn include(self: *Reader, arg: []const u8, scope: Scope, depth: usize) error{OutOfMemory}!void {
+    fn include(self: *Reader, arg: []const u8, scope: Scope, depth: usize) Error!void {
         var base_buf: [std.fs.max_path_bytes]u8 = undefined;
         const path = expandPath(self.arena, arg, self.home, scope.base(self.home, &base_buf)) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
@@ -258,7 +266,7 @@ fn expandPath(arena: std.mem.Allocator, arg: []const u8, home: ?[]const u8, base
 /// The files an absolute pattern names, in lexical order, as glob(3) gives
 /// them: `*`, `?` and `[...]` in any component, never matching a leading
 /// dot unless the pattern has one. A path without wildcards is itself.
-fn globPaths(arena: std.mem.Allocator, io: std.Io, pattern: []const u8) error{OutOfMemory}![]const []const u8 {
+fn globPaths(arena: std.mem.Allocator, io: std.Io, pattern: []const u8) Error![]const []const u8 {
     if (std.mem.indexOfAny(u8, pattern, "*?[") == null) {
         const one = try arena.alloc([]const u8, 1);
         one[0] = pattern;
@@ -276,10 +284,16 @@ fn globPaths(arena: std.mem.Allocator, io: std.Io, pattern: []const u8) error{Ou
                 try next_prefixes.append(arena, try std.fmt.allocPrint(arena, "{s}/{s}", .{ prefix, component }));
                 continue;
             }
-            var dir = std.Io.Dir.openDirAbsolute(io, if (prefix.len == 0) "/" else prefix, .{ .iterate = true }) catch continue;
+            var dir = std.Io.Dir.openDirAbsolute(io, if (prefix.len == 0) "/" else prefix, .{ .iterate = true }) catch |err| switch (err) {
+                error.Canceled => return error.Canceled,
+                else => continue,
+            };
             defer dir.close(io);
             var entries = dir.iterate();
-            while (entries.next(io) catch null) |entry| {
+            while (entries.next(io) catch |err| switch (err) {
+                error.Canceled => return error.Canceled,
+                else => null,
+            }) |entry| {
                 if (entry.name[0] == '.' and component[0] != '.') continue;
                 if (!globMatch(component, entry.name)) continue;
                 try next_prefixes.append(arena, try std.fmt.allocPrint(arena, "{s}/{s}", .{ prefix, entry.name }));
@@ -366,22 +380,45 @@ fn classMatch(pattern: []const u8, c: u8) ?usize {
 
 /// `ssh -G` for every host at once: a few milliseconds each, and a `Match
 /// exec` that hangs costs its own row two seconds, not the whole list.
-fn resolveAll(gpa: std.mem.Allocator, arena: std.mem.Allocator, io: std.Io, list: []Host) void {
+fn resolveAll(gpa: std.mem.Allocator, arena: std.mem.Allocator, io: std.Io, list: []Host) Error!void {
     const client = ssh_transport.clientInfo();
     if (client.failure != null) return;
+    var out_of_memory: std.atomic.Value(bool) = .init(false);
     var group: std.Io.Group = .init;
-    for (list) |*host| group.async(io, resolveInto, .{ gpa, arena, io, client.path, host });
-    group.await(io) catch {};
+    for (list) |*host| group.async(io, resolveInto, .{ gpa, arena, io, client.path, host, &out_of_memory });
+    // Every task has ended by the time this returns, cancelled or not.
+    try group.await(io);
+    if (out_of_memory.load(.acquire)) return error.OutOfMemory;
 }
 
-fn resolveInto(gpa: std.mem.Allocator, arena: std.mem.Allocator, io: std.Io, ssh_path: []const u8, host: *Host) void {
-    const output = ssh_process.capture(gpa, io, &.{ ssh_path, "-G", "--", host.alias }, resolve_timeout_ms, ssh_transport.guardedEnviron()) catch return;
+/// `resolve` as a group's task, which can report nothing but its
+/// cancellation: `out_of_memory` carries the other failure to `resolveAll`.
+fn resolveInto(
+    gpa: std.mem.Allocator,
+    arena: std.mem.Allocator,
+    io: std.Io,
+    ssh_path: []const u8,
+    host: *Host,
+    out_of_memory: *std.atomic.Value(bool),
+) error{Canceled}!void {
+    resolve(gpa, arena, io, ssh_path, host) catch |err| switch (err) {
+        error.OutOfMemory => out_of_memory.store(true, .release),
+        error.Canceled => return error.Canceled,
+    };
+}
+
+/// Fill in what `ssh -G` says of `host.alias`; nothing when it says nothing.
+fn resolve(gpa: std.mem.Allocator, arena: std.mem.Allocator, io: std.Io, ssh_path: []const u8, host: *Host) Error!void {
+    const output = ssh_process.capture(gpa, io, &.{ ssh_path, "-G", "--", host.alias }, resolve_timeout_ms, ssh_transport.guardedEnviron()) catch |err| switch (err) {
+        error.OutOfMemory, error.Canceled => |e| return e,
+        else => return,
+    };
     defer output.deinit(gpa);
     if (output.term != .exited or output.term.exited != 0) return;
     const resolved = parseResolved(output.stdout);
-    host.hostname = arena.dupe(u8, resolved.hostname) catch return;
+    host.hostname = try arena.dupe(u8, resolved.hostname);
     host.route = resolved.route;
-    host.address = std.fmt.allocPrint(arena, "{s}@{s}:{s}", .{ resolved.user, resolved.hostname, resolved.port }) catch "";
+    host.address = try std.fmt.allocPrint(arena, "{s}@{s}:{s}", .{ resolved.user, resolved.hostname, resolved.port });
 }
 
 const Resolved = struct {
@@ -525,4 +562,72 @@ test "code forges and excluded aliases are not listed" {
     try std.testing.expect(excluded(&.{ "work-*", "nas" }, "work-db"));
     try std.testing.expect(excluded(&.{"*"}, "pi"));
     try std.testing.expect(!excluded(&.{ "work-*", "nas" }, "pi"));
+}
+
+fn listHosts(gpa: std.mem.Allocator, home: []const u8) !void {
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const listed = try hosts(gpa, arena_state.allocator(), std.testing.io, home, null, &.{"nas"});
+    // This machine's own /etc/ssh/ssh_config is read too: look for names.
+    var found: usize = 0;
+    for (listed) |host| {
+        if (std.mem.startsWith(u8, host.alias, "zzzbench-test-")) found += 1;
+        try std.testing.expect(!std.mem.eql(u8, host.alias, "zzzbench-test-hidden"));
+    }
+    try std.testing.expectEqual(@as(usize, 2), found);
+}
+
+test "a config that cannot be read for want of memory neither hides hosts nor shows excluded ones" {
+    const failing_allocator = @import("../failing_allocator.zig");
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, ".ssh/config.d");
+    try tmp.dir.createDirPath(io, ".config/zzzbench");
+    try tmp.dir.writeFile(io, .{ .sub_path = ".ssh/config", .data = "Include config.d/*\nHost zzzbench-test-pi zzzbench-test-hidden nas\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = ".ssh/config.d/10-board", .data = "Host zzzbench-test-board\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = ".config/zzzbench/config.toml", .data = "ssh_config_exclude = [\"*-hidden\"]\n" });
+    const home = try tmp.dir.realPathFileAlloc(io, ".", std.testing.allocator);
+    defer std.testing.allocator.free(home);
+    try failing_allocator.checkEach(listHosts, .{home});
+}
+
+fn resolveExample(arena: std.mem.Allocator) !void {
+    const failing_io = @import("../failing_io.zig");
+    const io = failing_io.spawnAfter(&.{"printf 'user pi\\nhostname 192.0.2.11\\nport 2222\\n'"}, error.AccessDenied);
+    var host: Host = .{ .alias = "example-pi" };
+    try resolve(std.testing.allocator, arena, io, "/usr/bin/ssh", &host);
+    try std.testing.expectEqualStrings("192.0.2.11", host.hostname);
+    try std.testing.expectEqualStrings("pi@192.0.2.11:2222", host.address);
+}
+
+test "resolving an alias that runs out of memory fails; one ssh cannot resolve keeps its name" {
+    const failing_allocator = @import("../failing_allocator.zig");
+    try failing_allocator.checkEachInArena(resolveExample, .{});
+    const failing_io = @import("../failing_io.zig");
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const gpa = std.testing.allocator;
+    ssh_transport.setClient(.{ .path = "/usr/bin/ssh", .failure = null });
+    defer ssh_transport.setClient(.{});
+    var list = [_]Host{ .{ .alias = "example-pi" }, .{ .alias = "test-board" } };
+    try std.testing.expectError(error.OutOfMemory, resolveAll(gpa, arena, failing_io.spawn(error.OutOfMemory), &list));
+    try resolveAll(gpa, arena, failing_io.spawn(error.AccessDenied), &list);
+    try std.testing.expectEqualStrings("example-pi", list[0].alias);
+    try std.testing.expectEqualStrings("", list[0].address);
+}
+
+test "a cancelled read is not a missing config" {
+    const failing_io = @import("../failing_io.zig");
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    try std.testing.expectError(error.Canceled, readAliases(arena_state.allocator(), failing_io.openFile(error.Canceled), .{
+        .home = null,
+        .user_config = "/nonexistent-zzzbench/config",
+    }));
+    try std.testing.expectError(error.Canceled, globPaths(arena_state.allocator(), failing_io.openDir(error.Canceled), "/nonexistent-zzzbench/*"));
+    // A directory that cannot be opened matches nothing.
+    const none = try globPaths(arena_state.allocator(), failing_io.openDir(error.AccessDenied), "/nonexistent-zzzbench/*");
+    try std.testing.expectEqual(@as(usize, 0), none.len);
 }

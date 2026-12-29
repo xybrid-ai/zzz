@@ -74,7 +74,7 @@ pub const Status = struct {
     /// Whole percent, or null when there is nothing honest to draw.
     pub fn percent(self: Status) ?u32 {
         if (self.total_bytes == 0 or self.done_bytes == 0) return null;
-        return @intCast(@min(self.done_bytes * 100 / self.total_bytes, 100));
+        return @intCast(@min(@as(u128, self.done_bytes) * 100 / self.total_bytes, 100));
     }
 };
 
@@ -88,6 +88,18 @@ test "percent is null until a phase has measurable progress" {
         .phase = .uploading,
         .done_bytes = 512,
         .total_bytes = 1024,
+    }).percent());
+    // Sizes a device reports are any 64-bit number.
+    const huge: u64 = std.math.maxInt(u64);
+    try std.testing.expectEqual(@as(?u32, 100), (Status{
+        .phase = .uploading,
+        .done_bytes = huge,
+        .total_bytes = huge,
+    }).percent());
+    try std.testing.expectEqual(@as(?u32, 49), (Status{
+        .phase = .uploading,
+        .done_bytes = huge / 2,
+        .total_bytes = huge,
     }).percent());
     // A stale, larger file already at the remote path must not make
     // the bar read 400%.
@@ -197,16 +209,22 @@ fn prepareAndroid(
     const cache_path = try cachePath(gpa, cache_root);
     defer gpa.free(cache_path);
     var cache = try loadCache(gpa, io, cache_path);
-    defer {
-        for (cache.items) |entry| deinitEntry(gpa, entry);
-        cache.deinit(gpa);
-    }
+    defer deinitCache(gpa, &cache);
     const digest_text = hex[0..64];
     const known = cacheContains(cache.items, serial, digest_text, remote_path, model.size_bytes);
-    const remote_matches = if (known)
-        (remoteSize(gpa, io, serial, remote_path) catch null) == model.size_bytes
-    else blk: {
-        const remote_digest = remoteSha256(gpa, io, serial, remote_path) catch break :blk false;
+    // A file the device cannot stat or hash is not there yet: upload it.
+    const remote_matches = blk: {
+        if (known) {
+            const size = remoteSize(gpa, io, serial, remote_path) catch |err| switch (err) {
+                error.OutOfMemory, error.Canceled => |e| return e,
+                else => break :blk false,
+            };
+            break :blk size == model.size_bytes;
+        }
+        const remote_digest = remoteSha256(gpa, io, serial, remote_path) catch |err| switch (err) {
+            error.OutOfMemory, error.Canceled => |e| return e,
+            else => break :blk false,
+        };
         break :blk std.mem.eql(u8, &digest, &remote_digest);
     };
     if (!remote_matches) {
@@ -227,7 +245,7 @@ fn prepareAndroid(
         try adbChecked(gpa, io, &.{ "adb", "-s", serial, "shell", "mv", upload, remote_path });
     }
     try upsertCache(gpa, &cache, serial, digest_text, remote_path, model.size_bytes);
-    try writeCache(gpa, io, cache_root, cache_path, cache.items);
+    try writeCache(gpa, io, cache_path, cache.items);
     return remote_path;
 }
 
@@ -265,10 +283,7 @@ fn prepareSsh(
     const cache_path = try cachePath(gpa, cache_root);
     defer gpa.free(cache_path);
     var cache = try loadCache(gpa, io, cache_path);
-    defer {
-        for (cache.items) |entry| deinitEntry(gpa, entry);
-        cache.deinit(gpa);
-    }
+    defer deinitCache(gpa, &cache);
     const digest_text = hex[0..64];
     // A file of the right size is trusted on the cache's word that this
     // bench put it there; otherwise the host hashes it. The 12-digit
@@ -276,7 +291,10 @@ fn prepareSsh(
     const present = slot.size != null and slot.size.? == model.size_bytes;
     const in_place = present and (cacheContains(cache.items, device, digest_text, slot.path, model.size_bytes) or blk: {
         report(reporter, .{ .phase = .verifying, .model = model.name, .device = host, .total_bytes = model.size_bytes });
-        const remote = ssh_store.sha256(gpa, io, host, slot.path) catch break :blk false;
+        const remote = ssh_store.sha256(gpa, io, host, slot.path) catch |err| switch (err) {
+            error.OutOfMemory, error.Canceled => |e| return e,
+            else => break :blk false,
+        };
         break :blk remote != null and std.mem.eql(u8, &remote.?, &digest);
     });
     if (!in_place) {
@@ -298,7 +316,7 @@ fn prepareSsh(
         try ssh_store.stage(gpa, io, host, dir, name, model.path, digest, .data, progress.sink(), .{});
     }
     try upsertCache(gpa, &cache, device, digest_text, slot.path, model.size_bytes);
-    try writeCache(gpa, io, cache_root, cache_path, cache.items);
+    try writeCache(gpa, io, cache_path, cache.items);
     return slot.path;
 }
 
@@ -307,7 +325,8 @@ fn prepareSsh(
 /// cleanly on a full disk, and leaves nothing behind.
 fn roomFor(available: ?u64, size: u64) bool {
     const free = available orelse return true;
-    return free >= size + free_space_margin;
+    const needed = std.math.add(u64, size, free_space_margin) catch return false;
+    return free >= needed;
 }
 
 test "a model needs its size plus headroom, and unknown space does not refuse" {
@@ -317,6 +336,10 @@ test "a model needs its size plus headroom, and unknown space does not refuse" {
     try std.testing.expect(!roomFor(463 * mib, 400 * mib));
     try std.testing.expect(!roomFor(0, 1));
     try std.testing.expect(roomFor(null, 400 * mib));
+    // The largest size the headroom can be added to, and one past it.
+    const full: u64 = std.math.maxInt(u64);
+    try std.testing.expect(roomFor(full, full - free_space_margin));
+    try std.testing.expect(!roomFor(full, full - free_space_margin + 1));
 }
 
 /// Upload progress for the sync screen: bytes handed to ssh, repainted
@@ -361,21 +384,40 @@ fn cachePath(gpa: std.mem.Allocator, cache_root: []const u8) ![]u8 {
     return std.fs.path.join(gpa, &.{ cache_root, "zzzbench", "pushed.json" });
 }
 
+/// The recorded uploads; the caller frees them with `deinitCache`. A cache
+/// that is missing, unreadable or malformed is an empty one: that costs a
+/// digest check on the device, never a wrong model.
 fn loadCache(gpa: std.mem.Allocator, io: std.Io, path: []const u8) !std.ArrayListUnmanaged(CacheEntry) {
-    var entries: std.ArrayListUnmanaged(CacheEntry) = .empty;
-    const text = std.Io.Dir.cwd().readFileAlloc(io, path, gpa, .limited(4 * 1024 * 1024)) catch return entries;
+    const text = std.Io.Dir.cwd().readFileAlloc(io, path, gpa, .limited(4 * 1024 * 1024)) catch |err| switch (err) {
+        error.OutOfMemory, error.Canceled => |e| return e,
+        else => return .empty,
+    };
     defer gpa.free(text);
-    const parsed = std.json.parseFromSlice([]CacheEntry, gpa, text, .{ .ignore_unknown_fields = true }) catch return entries;
+    const parsed = std.json.parseFromSlice([]CacheEntry, gpa, text, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return .empty,
+    };
     defer parsed.deinit();
-    for (parsed.value) |entry| {
-        try entries.append(gpa, .{
-            .serial = try gpa.dupe(u8, entry.serial),
-            .sha256 = try gpa.dupe(u8, entry.sha256),
-            .remote_path = try gpa.dupe(u8, entry.remote_path),
-            .size_bytes = entry.size_bytes,
-        });
-    }
+    var entries: std.ArrayListUnmanaged(CacheEntry) = .empty;
+    errdefer deinitCache(gpa, &entries);
+    try entries.ensureTotalCapacityPrecise(gpa, parsed.value.len);
+    for (parsed.value) |entry| entries.appendAssumeCapacity(try dupeEntry(gpa, entry));
     return entries;
+}
+
+fn deinitCache(gpa: std.mem.Allocator, entries: *std.ArrayListUnmanaged(CacheEntry)) void {
+    for (entries.items) |entry| deinitEntry(gpa, entry);
+    entries.deinit(gpa);
+}
+
+/// A copy that owns its text, for `deinitEntry` to free.
+fn dupeEntry(gpa: std.mem.Allocator, entry: CacheEntry) !CacheEntry {
+    const serial = try gpa.dupe(u8, entry.serial);
+    errdefer gpa.free(serial);
+    const sha256 = try gpa.dupe(u8, entry.sha256);
+    errdefer gpa.free(sha256);
+    const remote_path = try gpa.dupe(u8, entry.remote_path);
+    return .{ .serial = serial, .sha256 = sha256, .remote_path = remote_path, .size_bytes = entry.size_bytes };
 }
 
 fn deinitEntry(gpa: std.mem.Allocator, entry: CacheEntry) void {
@@ -394,6 +436,8 @@ fn cacheContains(entries: []const CacheEntry, serial: []const u8, sha: []const u
     return false;
 }
 
+/// Record what is at `path` on a device, in place of what was. The text is
+/// copied. On failure the cache is as it was.
 fn upsertCache(
     gpa: std.mem.Allocator,
     entries: *std.ArrayListUnmanaged(CacheEntry),
@@ -404,35 +448,42 @@ fn upsertCache(
 ) !void {
     for (entries.items) |*entry| {
         if (!std.mem.eql(u8, entry.serial, serial) or !std.mem.eql(u8, entry.remote_path, path)) continue;
+        const replacement = try gpa.dupe(u8, sha);
         gpa.free(entry.sha256);
-        entry.sha256 = try gpa.dupe(u8, sha);
+        entry.sha256 = replacement;
         entry.size_bytes = size;
         return;
     }
-    try entries.append(gpa, .{
-        .serial = try gpa.dupe(u8, serial),
-        .sha256 = try gpa.dupe(u8, sha),
-        .remote_path = try gpa.dupe(u8, path),
+    try entries.ensureUnusedCapacity(gpa, 1);
+    entries.appendAssumeCapacity(try dupeEntry(gpa, .{
+        .serial = serial,
+        .sha256 = sha,
+        .remote_path = path,
         .size_bytes = size,
-    });
+    }));
 }
 
-fn writeCache(
-    gpa: std.mem.Allocator,
-    io: std.Io,
-    cache_root: []const u8,
-    path: []const u8,
-    entries: []const CacheEntry,
-) !void {
-    const dir_path = try std.fs.path.join(gpa, &.{ cache_root, "zzzbench" });
-    defer gpa.free(dir_path);
-    try std.Io.Dir.cwd().createDirPath(io, dir_path);
+/// Replace the cache file at `path`, creating its directory. The new text is
+/// on disk under a temporary name before it takes the old one's place, so an
+/// interrupted write leaves the previous cache whole.
+fn writeCache(gpa: std.mem.Allocator, io: std.Io, path: []const u8, entries: []const CacheEntry) !void {
     var output: std.Io.Writer.Allocating = .init(gpa);
     defer output.deinit();
-    var json: std.json.Stringify = .{ .writer = &output.writer, .options = .{ .whitespace = .indent_2 } };
+    renderCache(&output.writer, entries) catch |err| switch (err) {
+        // The only way growing memory fails to take a write.
+        error.WriteFailed => return error.OutOfMemory,
+    };
+    var file = try std.Io.Dir.cwd().createFileAtomic(io, path, .{ .make_path = true, .replace = true });
+    defer file.deinit(io);
+    try file.file.writeStreamingAll(io, output.written());
+    try file.file.sync(io);
+    try file.replace(io);
+}
+
+fn renderCache(writer: *std.Io.Writer, entries: []const CacheEntry) !void {
+    var json: std.json.Stringify = .{ .writer = writer, .options = .{ .whitespace = .indent_2 } };
     try json.write(entries);
-    try output.writer.writeByte('\n');
-    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = output.written() });
+    try writer.writeByte('\n');
 }
 
 fn remoteSize(gpa: std.mem.Allocator, io: std.Io, serial: []const u8, path: []const u8) !u64 {
@@ -525,7 +576,13 @@ fn push(
         status.tick += 1;
         // A failed stat (the file is not there yet on the first poll)
         // holds the last known figure rather than snapping to zero.
-        status.done_bytes = remoteSize(gpa, io, serial, remote) catch status.done_bytes;
+        status.done_bytes = remoteSize(gpa, io, serial, remote) catch |err| switch (err) {
+            error.OutOfMemory, error.Canceled => |e| {
+                child.kill(io);
+                return e;
+            },
+            else => status.done_bytes,
+        };
         report(reporter, status);
     }
 
@@ -575,6 +632,200 @@ test "cache identity includes device, digest, path, and size" {
     try std.testing.expect(cacheContains(&entries, "pixel", "abc", "/data/model.gguf", 42));
     try std.testing.expect(!cacheContains(&entries, "oneplus", "abc", "/data/model.gguf", 42));
     try std.testing.expect(!cacheContains(&entries, "pixel", "abc", "/data/model.gguf", 43));
+}
+
+/// `pushed.json` as the bench writes it: one entry per device and path.
+const sample_cache =
+    \\[
+    \\  {
+    \\    "serial": "phone",
+    \\    "sha256": "aaaa",
+    \\    "remote_path": "/data/model.gguf",
+    \\    "size_bytes": 42
+    \\  },
+    \\  {
+    \\    "serial": "ssh:board",
+    \\    "sha256": "bbbb",
+    \\    "remote_path": "/srv/model.gguf",
+    \\    "size_bytes": 7
+    \\  }
+    \\]
+    \\
+;
+
+fn expectEntry(entry: CacheEntry, serial: []const u8, sha: []const u8, path: []const u8, size: u64) !void {
+    try std.testing.expectEqualStrings(serial, entry.serial);
+    try std.testing.expectEqualStrings(sha, entry.sha256);
+    try std.testing.expectEqualStrings(path, entry.remote_path);
+    try std.testing.expectEqual(size, entry.size_bytes);
+}
+
+fn testCacheFile(tmp: *std.testing.TmpDir, text: []const u8) ![:0]u8 {
+    try tmp.dir.createDirPath(std.testing.io, "zzzbench");
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "zzzbench/pushed.json", .data = text });
+    return tmp.dir.realPathFileAlloc(std.testing.io, "zzzbench/pushed.json", std.testing.allocator);
+}
+
+fn loadSample(gpa: std.mem.Allocator, path: []const u8) !void {
+    var cache = try loadCache(gpa, std.testing.io, path);
+    defer deinitCache(gpa, &cache);
+    try std.testing.expectEqual(@as(usize, 2), cache.items.len);
+    try expectEntry(cache.items[0], "phone", "aaaa", "/data/model.gguf", 42);
+    try expectEntry(cache.items[1], "ssh:board", "bbbb", "/srv/model.gguf", 7);
+}
+
+test "a cache that cannot be loaded for want of memory is not an empty one" {
+    const failing_allocator = @import("failing_allocator.zig");
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try testCacheFile(&tmp, sample_cache);
+    defer std.testing.allocator.free(path);
+    try failing_allocator.checkEach(loadSample, .{path});
+}
+
+test "a missing or malformed cache is empty" {
+    var missing = try loadCache(std.testing.allocator, std.testing.io, "/nonexistent-zzzbench/pushed.json");
+    defer deinitCache(std.testing.allocator, &missing);
+    try std.testing.expectEqual(@as(usize, 0), missing.items.len);
+    for ([_][]const u8{ "", "[", "{}", "[{\"serial\": \"phone\"}]", sample_cache[0 .. sample_cache.len - 3] }) |text| {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        const path = try testCacheFile(&tmp, text);
+        defer std.testing.allocator.free(path);
+        var cache = try loadCache(std.testing.allocator, std.testing.io, path);
+        defer deinitCache(std.testing.allocator, &cache);
+        try std.testing.expectEqual(@as(usize, 0), cache.items.len);
+    }
+}
+
+/// Append one entry, then record a new digest for it, checking that a
+/// failure of either leaves the cache as it was.
+fn upsertTwice(gpa: std.mem.Allocator) !void {
+    var cache: std.ArrayListUnmanaged(CacheEntry) = .empty;
+    defer deinitCache(gpa, &cache);
+    upsertCache(gpa, &cache, "phone", "aaaa", "/data/model.gguf", 42) catch |err| {
+        try std.testing.expectEqual(@as(usize, 0), cache.items.len);
+        return err;
+    };
+    upsertCache(gpa, &cache, "phone", "cccc", "/data/model.gguf", 43) catch |err| {
+        try std.testing.expectEqual(@as(usize, 1), cache.items.len);
+        try expectEntry(cache.items[0], "phone", "aaaa", "/data/model.gguf", 42);
+        return err;
+    };
+    try std.testing.expectEqual(@as(usize, 1), cache.items.len);
+    try expectEntry(cache.items[0], "phone", "cccc", "/data/model.gguf", 43);
+}
+
+test "a cache update that fails leaves the cache as it was" {
+    const failing_allocator = @import("failing_allocator.zig");
+    try failing_allocator.checkEach(upsertTwice, .{});
+}
+
+fn writeSample(gpa: std.mem.Allocator, path: []const u8) !void {
+    try writeCache(gpa, std.testing.io, path, &.{
+        .{ .serial = "phone", .sha256 = "aaaa", .remote_path = "/data/model.gguf", .size_bytes = 42 },
+        .{ .serial = "ssh:board", .sha256 = "bbbb", .remote_path = "/srv/model.gguf", .size_bytes = 7 },
+    });
+}
+
+test "the cache file is replaced whole, never rewritten in place" {
+    const failing_allocator = @import("failing_allocator.zig");
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const path = try testCacheFile(&tmp, "previous");
+    defer std.testing.allocator.free(path);
+    // Whoever has the previous file open keeps all of it, as the disk does
+    // when the bench dies halfway.
+    const previous = try std.Io.Dir.cwd().openFile(io, path, .{});
+    defer previous.close(io);
+    try failing_allocator.checkEach(writeSample, .{path});
+
+    var buf: [1024]u8 = undefined;
+    try std.testing.expectEqualStrings("previous", buf[0..try previous.readPositionalAll(io, &buf, 0)]);
+    try std.testing.expectEqualStrings(sample_cache, try std.Io.Dir.cwd().readFile(io, path, &buf));
+    // No temporary is left beside it.
+    var dir = try tmp.dir.openDir(io, "zzzbench", .{ .iterate = true });
+    defer dir.close(io);
+    var entries = dir.iterate();
+    var count: usize = 0;
+    while (try entries.next(io)) |_| count += 1;
+    try std.testing.expectEqual(@as(usize, 1), count);
+}
+
+test "the first upload recorded on a machine creates the cache directory" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(root);
+    const cache_root = try std.fs.path.join(gpa, &.{ root, "home", ".cache" });
+    defer gpa.free(cache_root);
+    const path = try cachePath(gpa, cache_root);
+    defer gpa.free(path);
+    try writeSample(gpa, path);
+    var buf: [1024]u8 = undefined;
+    try std.testing.expectEqualStrings(sample_cache, try std.Io.Dir.cwd().readFile(io, path, &buf));
+}
+
+/// A model no test reads: only its name and size reach a device.
+const sample_model: catalog.Model = .{
+    .path = "/nonexistent-zzzbench/Demo-1B-Q4_0.gguf",
+    .name = "Demo-1B",
+    .quant = "Q4_0",
+    .architecture = "llama",
+    .parameter_count = 1,
+    .size_bytes = 42,
+    .source = .workspace,
+};
+
+test "running out of memory while asking a device what it has uploads nothing" {
+    const failing_io = @import("failing_io.zig");
+    const gpa = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const digest: [32]u8 = @splat(0xab);
+
+    // An earlier upload the cache records: its size is asked, not its digest.
+    var root_buf: [96]u8 = undefined;
+    const recorded = try std.fmt.allocPrint(arena, "{s}/models/abababababab/Demo-1B-Q4_0.gguf", .{bootstrap_android.remoteWorkspacePath("/workspace", &root_buf)});
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cached_root = try tmp.dir.realPathFileAlloc(std.testing.io, ".", arena);
+    try writeCache(gpa, std.testing.io, try cachePath(arena, cached_root), &.{
+        .{ .serial = "test0001", .sha256 = "ab" ** 32, .remote_path = recorded, .size_bytes = sample_model.size_bytes },
+    });
+
+    ssh_transport.setClient(.{ .path = "/usr/bin/ssh", .failure = null });
+    defer ssh_transport.setClient(.{});
+    const endpoint = try ssh_transport.parse("ssh:example-pi:/srv/zzz");
+    // A file of the right size is there; whether it is the model is asked next.
+    const slot = "printf '" ++ ssh_store.marker ++ "\\n/srv/zzz/models/abababababab/Demo-1B-Q4_0.gguf\\n42\\n/dev/sda1 9 1 8 1%% /srv\\n'";
+
+    inline for (.{ error.OutOfMemory, error.Canceled }) |failure| {
+        // The directory is made, and the question after it fails. An upload
+        // would need another process, which fails otherwise.
+        const made = failing_io.spawnAfter(&.{"exit 0"}, failure);
+        try std.testing.expectError(failure, prepareAndroid(gpa, arena, made, "/workspace", "/nonexistent-zzzbench", "test0001", sample_model, digest, null));
+        try std.testing.expect(std.mem.indexOf(u8, failing_io.lastCommand(), "shell sha256sum") != null);
+        const known = failing_io.spawnAfter(&.{"exit 0"}, failure);
+        try std.testing.expectError(failure, prepareAndroid(gpa, arena, known, "/workspace", cached_root, "test0001", sample_model, digest, null));
+        try std.testing.expect(std.mem.indexOf(u8, failing_io.lastCommand(), "shell stat") != null);
+        const answered = failing_io.spawnAfter(&.{slot}, failure);
+        try std.testing.expectError(failure, prepareSsh(gpa, arena, answered, "/nonexistent-zzzbench", endpoint, sample_model, digest, null));
+    }
+}
+
+test "an upload is stopped when its progress can no longer be read" {
+    const failing_io = @import("failing_io.zig");
+    const ssh_process = @import("ssh_process.zig");
+    const started = ssh_process.now();
+    // Quiet for longer than one progress poll, then a success.
+    const io = failing_io.spawnAfter(&.{"exec sleep 2"}, error.OutOfMemory);
+    try std.testing.expectError(error.OutOfMemory, push(std.testing.allocator, io, "test0001", sample_model, "/data/model.gguf.upload", null));
+    try std.testing.expect(ssh_process.now() - started < 2 * std.time.ns_per_s);
 }
 
 test "an ssh target syncs to its endpoint; without one it is refused before a transfer" {

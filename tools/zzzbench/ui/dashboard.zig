@@ -1055,6 +1055,83 @@ test "tall viewport stays within the fixed frame buffer" {
     try std.testing.expect(renderedRowCount(out.buffered()) <= 250);
 }
 
+test "telemetry and rates at the edges of their types draw a frame that fits" {
+    // A probe's frames are read as they arrive, so any bit pattern of any
+    // field can get here. None may stop the dashboard or widen a row.
+    var hello: proto.Hello = .{};
+    fillName(&hello.device_name, "phone");
+    var mac: proto.Hello = .{ .platform = proto.platform_darwin };
+    fillName(&mac.source, proto.source_darwin);
+    var ios: proto.Hello = .{};
+    fillName(&ios.source, "ios network");
+
+    const max_u32 = std.math.maxInt(u32);
+    const largest = std.math.floatMax(f32);
+    const utils = [_]f32{ std.math.nan(f32), std.math.inf(f32), -std.math.inf(f32), -1, 5e9, largest, -largest };
+    for (utils, 0..) |util, i| {
+        var frame = proto.sentinelFrame(std.math.maxInt(u64));
+        frame.cpu_util_pct = @splat(util);
+        frame.cpu_freq_mhz = @splat(max_u32);
+        frame.proc_rss_mb = max_u32;
+        frame.sys_used_mb = max_u32;
+        frame.sys_total_mb = if (i % 2 == 0) 1 else max_u32;
+        frame.skin_temp_mc = std.math.maxInt(i32);
+        frame.soc_temp_mc = std.math.minInt(i32) + 1;
+        frame.power_mw = max_u32 - 1;
+
+        // The figures an engine report may carry; `Progress.update` has
+        // already dropped a rate that is not one.
+        var engine: engine_mod.Engine = .{ .name = "zzz", .tok_s = largest };
+        engine.progress.update(.{
+            .phase = engine_mod.phase_done,
+            .ts_ns = std.math.maxInt(u64),
+            .token_index = max_u32,
+            .tokens_total = max_u32,
+            .decode_tok_s = largest,
+            .prefill_tok_s = largest,
+        });
+        var idle: Peer = .{ .label = "a", .endpoint = "tcp:7780", .sock_opt = 0 };
+        _ = idle.applyFrame(.{ .telemetry = frame });
+        var done = idle;
+        _ = done.applyFrame(.{ .engine_report = .{
+            .phase = engine_mod.phase_done,
+            .ts_ns = std.math.maxInt(u64),
+            .token_index = max_u32,
+            .tokens_total = max_u32,
+            .decode_tok_s = largest,
+            .prefill_tok_s = largest,
+        } });
+        const peers = [_]Peer{ idle, done };
+        var lane: Series = .{};
+        lane.push(util);
+        lane.push(largest);
+
+        for ([_]*const proto.Hello{ &hello, &mac, &ios }) |from| {
+            for ([_]cli.Multi{ .bands, .race }) |multi| {
+                for ([_]u16{ 60, 80, 132, 200 }) |cols| {
+                    var ui: UiState = .{};
+                    var buf: [frame_buf_size]u8 = undefined;
+                    var out: std.Io.Writer = .fixed(&buf);
+                    const view = tui.Viewport.fromWinsize(.{ .col = cols, .row = 60, .xpixel = 0, .ypixel = 0 }, theme.limits);
+                    try draw(.{
+                        .frame = &frame,
+                        .tok_lane = &lane,
+                        .prime_lane = &lane,
+                        .engine = engine,
+                        .compare = .{ .name = "b", .tok_s = std.math.floatTrueMin(f32) },
+                        .hello = from,
+                        .hardware_info = null,
+                        .peers = &peers,
+                        .multi = multi,
+                    }, &ui, view, &out);
+                    try expectFits(out.buffered(), cols, 60, view.content_w, "extreme telemetry");
+                    try std.testing.expect(std.mem.indexOf(u8, out.buffered(), "inf") == null);
+                }
+            }
+        }
+    }
+}
+
 fn renderedRowCount(rendered: []const u8) usize {
     return std.mem.count(u8, rendered, "\n") + 1;
 }
@@ -1097,20 +1174,66 @@ fn expectFits(rendered: []const u8, cols: u16, rows: u16, content_w: usize, labe
     }
 }
 
+// Widths and heights straddle every threshold the layout switches
+// on: the too-small floors, the stats column tiers (64, 100), the
+// vertical rhythm cutoff (28), and the double-size digit gates
+// (192 wide, 30 tall).
+const sweep_widths = [_]u16{ 20, 40, 55, 56, 57, 63, 64, 65, 79, 80, 99, 100, 101, 131, 132, 160, 191, 192, 199, 200, 201, 240 };
+const sweep_heights = [_]u16{ 6, 10, 19, 20, 21, 22, 23, 24, 25, 27, 28, 29, 30, 31, 36, 47, 60, 120 };
+const sweep_viewports = sweep_widths.len * sweep_heights.len;
+/// Content cases per viewport, all drawn by an exhaustive sweep.
+const sweep_cases = 1920;
+/// A sampled sweep draws every `sweep_stride`-th of them.
+const sweep_stride = 32;
+
 test "no viewport renders a frame that overflows it" {
-    // Widths and heights straddle every threshold the layout switches
-    // on: the too-small floors, the stats column tiers (64, 100), the
-    // vertical rhythm cutoff (28), and the double-size digit gates
-    // (192 wide, 30 tall).
-    //
-    // The full product is ~380k frames. By default every viewport is
-    // visited but draws only every `sample_stride`-th content case,
-    // rotated per viewport so each case still meets many viewports.
-    // `zig build ci` and `-Dexhaustive` draw all of them.
+    // By default every viewport is visited but draws only every
+    // `sweep_stride`-th content case, rotated per viewport so each case
+    // still meets many viewports. `zig build ci` and `-Dexhaustive` draw
+    // all of them, ~760k frames. Frames are independent, so viewports are
+    // shared out over threads; the cases drawn do not depend on how many.
     const exhaustive = @import("test_options").exhaustive;
-    const sample_stride = 32;
-    const widths = [_]u16{ 20, 40, 55, 56, 57, 63, 64, 65, 79, 80, 99, 100, 101, 131, 132, 160, 191, 192, 199, 200, 201, 240 };
-    const heights = [_]u16{ 6, 10, 19, 20, 21, 22, 23, 24, 25, 27, 28, 29, 30, 31, 36, 47, 60, 120 };
+    var sweep: ViewportSweep = .{ .exhaustive = exhaustive };
+    var threads: [8]std.Thread = undefined;
+    const wanted = @min(threads.len, std.Thread.getCpuCount() catch 1);
+    var started: usize = 0;
+    // This thread sweeps too, so a failed spawn costs time, not coverage.
+    while (started + 1 < wanted) : (started += 1) {
+        threads[started] = std.Thread.spawn(.{}, ViewportSweep.run, .{&sweep}) catch break;
+    }
+    sweep.run();
+    for (threads[0..started]) |thread| thread.join();
+
+    if (sweep.failed.load(.acquire)) return error.FrameOverflowsViewport;
+    const per_viewport: usize = if (exhaustive) sweep_cases else sweep_cases / sweep_stride;
+    try std.testing.expectEqual(sweep_viewports * per_viewport, sweep.drawn.load(.acquire));
+}
+
+const ViewportSweep = struct {
+    exhaustive: bool,
+    next: std.atomic.Value(usize) = .init(0),
+    drawn: std.atomic.Value(usize) = .init(0),
+    failed: std.atomic.Value(bool) = .init(false),
+
+    fn run(self: *ViewportSweep) void {
+        while (!self.failed.load(.acquire)) {
+            const index = self.next.fetchAdd(1, .monotonic);
+            if (index >= sweep_viewports) return;
+            const drawn = sweepViewport(index, self.exhaustive) catch |err| {
+                std.debug.print("viewport sweep: {s}\n", .{@errorName(err)});
+                self.failed.store(true, .release);
+                return;
+            };
+            _ = self.drawn.fetchAdd(drawn, .acq_rel);
+        }
+    }
+};
+
+/// Draw one viewport's content cases and check that each fits. Returns how
+/// many were drawn.
+fn sweepViewport(viewport: usize, exhaustive: bool) !usize {
+    const cols = sweep_widths[viewport / sweep_heights.len];
+    const rows = sweep_heights[viewport % sweep_heights.len];
 
     // Wide glyphs in the title bar too: `nameSlice` hands back
     // whatever the probe sent, and a phone can be named in Chinese.
@@ -1254,65 +1377,63 @@ test "no viewport renders a frame that overflows it" {
 
     var buf: [frame_buf_size]u8 = undefined;
     var label_buf: [160]u8 = undefined;
-    var viewport_index: usize = 0;
     var case_index: usize = 0;
+    var drawn: usize = 0;
 
-    for (widths) |cols| {
-        for (heights) |rows| {
-            viewport_index += 1;
-            const view = tui.Viewport.fromWinsize(
-                .{ .col = cols, .row = rows, .xpixel = 0, .ypixel = 0 },
-                theme.limits,
-            );
-            for ([_]usize{ 0, all_peers.len }) |peer_count| {
-                for ([_]bool{ true, false }) |is_running| {
-                    for ([_]bool{ true, false }) |with_compare| {
-                        for (rates) |rate| for (flashes) |flash| {
-                            var engine = running;
-                            engine.tok_s = rate;
-                            if (!is_running) engine.progress.phase = engine_mod.phase_done;
+    const view = tui.Viewport.fromWinsize(
+        .{ .col = cols, .row = rows, .xpixel = 0, .ypixel = 0 },
+        theme.limits,
+    );
+    for ([_]usize{ 0, all_peers.len }) |peer_count| {
+        for ([_]bool{ true, false }) |is_running| {
+            for ([_]bool{ true, false }) |with_compare| {
+                for (rates) |rate| for (flashes) |flash| {
+                    var engine = running;
+                    engine.tok_s = rate;
+                    if (!is_running) engine.progress.phase = engine_mod.phase_done;
 
-                            var ui = UiState{};
-                            if (flash) |text| ui.flash(text);
-                            // The plate is swept alongside everything
-                            // else rather than in a test of its own:
-                            // it takes width from the same budget the
-                            // chart and the number draw from, so the
-                            // interesting cases are the narrow
-                            // viewports these loops already visit.
-                            for (plate_cases) |plate| for ([_]cli.Multi{ .bands, .race }) |multi| {
-                                case_index += 1;
-                                if (!exhaustive and (case_index + viewport_index) % sample_stride != 0) continue;
-                                var out: std.Io.Writer = .fixed(&buf);
-                                ui.show_output = plate.output != null;
-                                try draw(.{
-                                    .frame = &frame,
-                                    .tok_lane = &tok_lane,
-                                    .prime_lane = &prime_lane,
-                                    .engine = engine,
-                                    .compare = if (with_compare) compare else null,
-                                    .hello = &hello,
-                                    .hardware_info = null,
-                                    .peers = all_peers[0..peer_count],
-                                    .credit = plate.credit,
-                                    .credit_at = plate.at,
-                                    .multi = multi,
-                                    .output = plate.output,
-                                }, &ui, view, &out);
+                    var ui = UiState{};
+                    if (flash) |text| ui.flash(text);
+                    // The plate is swept alongside everything
+                    // else rather than in a test of its own:
+                    // it takes width from the same budget the
+                    // chart and the number draw from, so the
+                    // interesting cases are the narrow
+                    // viewports these loops already visit.
+                    for (plate_cases) |plate| for ([_]cli.Multi{ .bands, .race }) |multi| {
+                        case_index += 1;
+                        if (!exhaustive and (case_index + viewport + 1) % sweep_stride != 0) continue;
+                        drawn += 1;
+                        var out: std.Io.Writer = .fixed(&buf);
+                        ui.show_output = plate.output != null;
+                        try draw(.{
+                            .frame = &frame,
+                            .tok_lane = &tok_lane,
+                            .prime_lane = &prime_lane,
+                            .engine = engine,
+                            .compare = if (with_compare) compare else null,
+                            .hello = &hello,
+                            .hardware_info = null,
+                            .peers = all_peers[0..peer_count],
+                            .credit = plate.credit,
+                            .credit_at = plate.at,
+                            .multi = multi,
+                            .output = plate.output,
+                        }, &ui, view, &out);
 
-                                const label = std.fmt.bufPrint(
-                                    &label_buf,
-                                    "{d}x{d} peers={d} running={} compare={} rate={d} flash={} plate={s} multi={s}",
-                                    .{ cols, rows, peer_count, is_running, with_compare, rate, flash != null, @tagName(plate.at), @tagName(multi) },
-                                ) catch "case";
-                                try expectFits(out.buffered(), cols, rows, view.content_w, label);
-                            };
-                        };
-                    }
-                }
+                        const label = std.fmt.bufPrint(
+                            &label_buf,
+                            "{d}x{d} peers={d} running={} compare={} rate={d} flash={} plate={s} multi={s}",
+                            .{ cols, rows, peer_count, is_running, with_compare, rate, flash != null, @tagName(plate.at), @tagName(multi) },
+                        ) catch "case";
+                        try expectFits(out.buffered(), cols, rows, view.content_w, label);
+                    };
+                };
             }
         }
     }
+    std.debug.assert(case_index == sweep_cases);
+    return drawn;
 }
 
 test "the rendered dashboard matches the golden frames" {

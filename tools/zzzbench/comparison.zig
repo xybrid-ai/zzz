@@ -20,6 +20,7 @@
 //!    published number becomes irreproducible.
 
 const std = @import("std");
+const engine = @import("engine.zig");
 pub const measurement_stats = @import("measurement_stats.zig");
 const tui = @import("tuiz");
 const manifest_mod = @import("engine_manifest.zig");
@@ -102,6 +103,8 @@ pub const Conditions = enum {
     }
 };
 
+/// Why a repetition is not a sample. The tag names are the `failure`
+/// values in `result.json`, so stored receipts depend on them.
 pub const Failure = enum {
     none,
     /// The operator stopped the run before this repetition happened. It
@@ -118,6 +121,10 @@ pub const Failure = enum {
     nonzero_exit,
     no_result,
     malformed,
+    /// A chunk of the output went missing, came twice or came out of
+    /// order. What is left can still parse, into a number the engine
+    /// never printed, so none is recorded.
+    incomplete_output,
     output_too_large,
     transport,
 
@@ -341,16 +348,17 @@ fn runOnce(
         .recorder = recorder,
         .invocation = invocation,
     };
-    const outcome = transport.execute(transport.context, invocation, feed.sink()) catch {
+    const outcome = transport.execute(transport.context, invocation, feed.sink()) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
         // The run never reached a verdict: the probe went away, or the
         // client's ceiling fired. Not a measurement, and not the
         // engine's fault — recorded as its own kind of failure.
-        return .{
+        else => return .{
             .round = invocation.round,
             .measured = invocation.round > 0,
             .failure = .transport,
             .reason = "transport",
-        };
+        },
     };
 
     var repetition: Repetition = .{
@@ -376,9 +384,15 @@ fn runOnce(
         };
         return repetition;
     }
+    if (!outcome.outputComplete()) {
+        repetition.failure = .incomplete_output;
+        repetition.reason = "output chunks missing, repeated or out of order";
+        return repetition;
+    }
 
     repetition.sample = parser.finish(outcome.exit_code, arena) catch |e| {
         repetition.failure = switch (e) {
+            error.OutOfMemory => return error.OutOfMemory,
             error.NonZeroExit => .nonzero_exit,
             error.NoResult => .no_result,
             error.AmbiguousRows => blk: {
@@ -409,8 +423,17 @@ fn runOnce(
 ///   each run's engine is a fresh process none of whose pages were out;
 /// - the device has the firmware interface but would not show it, or a
 ///   read of it failed, because unknown is never clean.
-pub fn conditionsReason(arena: std.mem.Allocator, seen: exec_client.Telemetry) !?[]const u8 {
+pub fn conditionsReason(arena: std.mem.Allocator, seen: exec_client.Telemetry) error{OutOfMemory}!?[]const u8 {
     var text: std.Io.Writer.Allocating = .init(arena);
+    writeConditions(&text, seen) catch |err| switch (err) {
+        // The only way growing memory fails to take a write.
+        error.WriteFailed => return error.OutOfMemory,
+    };
+    return if (text.written().len == 0) null else text.written();
+}
+
+/// Each condition `conditionsReason` lists, joined by semicolons.
+fn writeConditions(text: *std.Io.Writer.Allocating, seen: exec_client.Telemetry) !void {
     const out = &text.writer;
     if (seen.firmware_now != 0) {
         try out.writeAll("firmware reported ");
@@ -434,7 +457,6 @@ pub fn conditionsReason(arena: std.mem.Allocator, seen: exec_client.Telemetry) !
         if (text.written().len > 0) try out.writeAll("; ");
         try out.writeAll("throttle state unknown: a firmware read failed");
     }
-    return if (text.written().len == 0) null else text.written();
 }
 
 fn firmwareNames(out: *std.Io.Writer, bits: u8) !void {
@@ -552,6 +574,8 @@ fn aggregate(arm: *ArmResult, policy: Policy, profile: Profile) void {
     }
 }
 
+/// Every sample's rate passed `engine.validTokS`, so none is past the f32
+/// range and no sum of `reps_max` of them overflows.
 fn combine(values: []const f64, stat: Stat) f64 {
     switch (stat) {
         .mean => {
@@ -603,6 +627,12 @@ fn ratio(value: ?f64, base: ?f64, reason: *?[]const u8, baseline_reason: ?[]cons
     if (reason.* != null) return null;
     if (baseline_reason != null or base == null) {
         reason.* = baseline_reason orelse "missing baseline";
+        return null;
+    }
+    // Defensive: every recorded rate has passed this. Dividing by anything
+    // else can give infinity or NaN, and JSON has neither.
+    if (!engine.validTokS(base.?) or !engine.validTokS(numerator)) {
+        reason.* = "rate out of range";
         return null;
     }
     return numerator / base.?;
@@ -947,6 +977,9 @@ const FakeTransport = struct {
     decode: [2][]const f64,
     fail_round: ?u8 = null,
     fail_arm: usize = 0,
+    /// This arm's output on `gap_round` parses, but a chunk went missing.
+    gap_arm: ?usize = null,
+    gap_round: u8 = 0,
     /// Stands in for an engine whose output carries no prefill number.
     omit_prefill_arm: ?usize = null,
     /// Stands in for a streaming adapter: this arm answers with real
@@ -1029,6 +1062,7 @@ const FakeTransport = struct {
             .reason = .none,
             .exit_code = 0,
             .stdout_bytes = body.len,
+            .out_of_order = if (self.gap_arm == invocation.arm and self.gap_round == invocation.round) 1 else 0,
             .telemetry = if (reported) self.conditions else .{},
         };
     }
@@ -1555,4 +1589,119 @@ test "comparison excludes a changing workload from the affected phase only" {
     aggregate(&arm, .{ .reps = 2 }, .unverified);
     try testing.expectEqual(110, arm.prefill_tps.?);
     try testing.expect(arm.decode_tps == null and arm.decode_stats == null and arm.decode_ratio_reason != null);
+}
+
+test "a repetition whose output did not arrive whole is void and says so in the receipt" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    var fake: FakeTransport = .{
+        .prefill = .{ &.{ 10, 90, 100, 110 }, &.{ 5, 45, 50, 55 } },
+        .decode = .{ &.{ 1, 9, 10, 11 }, &.{ 2, 4, 5, 6 } },
+        .gap_arm = 1,
+        .gap_round = 2,
+    };
+    defer fake.deinit();
+
+    const result = try execute(arena.allocator(), testPlan(.{ .reps = 3 }), fake.transport(), null);
+    try testing.expect(result.arms[0].complete);
+    try testing.expect(!result.arms[1].complete);
+    try testing.expectEqual(@as(?f64, null), result.arms[1].decode_tps);
+    // Unlike a run voided by its conditions, no number survives: it was
+    // read from bytes the engine did not write in that order.
+    try testing.expect(!result.arms[1].repetitions[2].sample.any());
+
+    var output: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer output.deinit();
+    try writeJson(&output.writer, result);
+    try testing.expect(std.mem.indexOf(u8, output.written(), "\"failure\": \"incomplete_output\"") != null);
+    try testing.expect(std.mem.indexOf(u8, output.written(), "\"reason\": \"output chunks missing, repeated or out of order\"") != null);
+}
+
+test "failure labels are the ones stored receipts use" {
+    const labels = [_][]const u8{
+        "none",         "not_run",   "rejected",  "conditions",        "timeout",          "cancelled",
+        "nonzero_exit", "no_result", "malformed", "incomplete_output", "output_too_large", "transport",
+    };
+    const failures = std.enums.values(Failure);
+    try testing.expectEqual(labels.len, failures.len);
+    for (labels, failures) |label, failure| try testing.expectEqualStrings(label, failure.label());
+}
+
+test "the most repetitions at the largest rate still have a mean and a ratio" {
+    const largest: f64 = std.math.floatMax(f32);
+    const smallest: f64 = std.math.floatTrueMin(f32);
+    var fast: [reps_max]Repetition = undefined;
+    var slow: [reps_max]Repetition = undefined;
+    for (&fast, &slow, 1..) |*f, *s, round| {
+        f.* = .{ .round = @intCast(round), .measured = true, .sample = .{ .decode_tps = largest, .decode_work = .{ .tokens = 32 } } };
+        s.* = .{ .round = @intCast(round), .measured = true, .sample = .{ .decode_tps = smallest, .decode_work = .{ .tokens = 32 } } };
+    }
+    var arms = [_]ArmResult{
+        .{ .id = "zzz", .label = "zzz", .fidelity = .streaming, .repetitions = &slow },
+        .{ .id = "other", .label = "other", .fidelity = .streaming, .repetitions = &fast },
+    };
+    for (&arms) |*arm| aggregate(arm, .{ .reps = reps_max, .n_generate = 32 }, .zzz);
+    applyRatios(&arms);
+    try testing.expectEqual(largest, arms[1].decode_tps.?);
+    try testing.expectEqual(largest / smallest, arms[1].decode_ratio.?);
+    try testing.expect(std.math.isFinite(arms[1].decode_ratio.?));
+}
+
+test "a ratio needs a baseline it can divide by" {
+    const Case = struct { value: f64, base: f64, ratio: ?f64 };
+    for ([_]Case{
+        .{ .value = 30, .base = 20, .ratio = 1.5 },
+        .{ .value = 30, .base = 0, .ratio = null },
+        .{ .value = 30, .base = std.math.nan(f64), .ratio = null },
+        .{ .value = 30, .base = std.math.inf(f64), .ratio = null },
+        .{ .value = 1e308, .base = 1e-45, .ratio = null },
+    }) |case| {
+        var arms = [_]ArmResult{
+            .{ .id = "zzz", .label = "zzz", .fidelity = .streaming, .repetitions = &.{}, .decode_tps = case.base },
+            .{ .id = "other", .label = "other", .fidelity = .summary, .repetitions = &.{}, .decode_tps = case.value },
+        };
+        applyRatios(&arms);
+        try testing.expectEqual(case.ratio, arms[1].decode_ratio);
+        try testing.expectEqual(case.ratio == null, arms[1].decode_ratio_reason != null);
+    }
+}
+
+test "running out of memory ends the comparison; a lost probe only fails its repetition" {
+    const Broken = struct {
+        fn execute(context: *anyopaque, _: Invocation, _: exec_client.Sink) anyerror!exec_client.Outcome {
+            const err: *const anyerror = @ptrCast(@alignCast(context));
+            return err.*;
+        }
+    };
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const plan = testPlan(.{ .reps = 1, .warmup = false });
+    var err: anyerror = error.OutOfMemory;
+    const transport: Transport = .{ .context = @ptrCast(&err), .execute = Broken.execute };
+    try testing.expectError(error.OutOfMemory, execute(arena.allocator(), plan, transport, null));
+    err = error.ProbeGone;
+    const lost = try execute(arena.allocator(), plan, transport, null);
+    try testing.expectEqual(Failure.transport, lost.arms[0].repetitions[0].failure);
+}
+
+/// Both arms of one round, the second on a device that throttled.
+fn compareOnce(arena: std.mem.Allocator) !void {
+    var fake: FakeTransport = .{
+        .prefill = .{ &.{ 0, 90 }, &.{ 0, 45 } },
+        .decode = .{ &.{ 0, 9 }, &.{ 0, 4 } },
+        .conditions_arm = 1,
+        .conditions_round = 1,
+        .conditions = .{ .firmware_samples = 40, .firmware_now = proto.firmware_soft_temp_limit },
+    };
+    defer fake.deinit();
+    var plan = testPlan(.{ .reps = 1, .warmup = false });
+    plan.conditions = .linux;
+    const result = try execute(arena, plan, fake.transport(), null);
+    try testing.expectEqual(Failure.none, result.arms[0].repetitions[0].failure);
+    try testing.expectEqual(Failure.conditions, result.arms[1].repetitions[0].failure);
+}
+
+test "running out of memory is never recorded as an engine's failure" {
+    const failing_allocator = @import("failing_allocator.zig");
+    try failing_allocator.checkEachInArena(compareOnce, .{});
 }

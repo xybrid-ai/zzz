@@ -107,6 +107,24 @@ pub const Options = struct {
 
 pub const Command = enum { dashboard, devices, models, engines, compare, ssh_check, help };
 
+/// How the process ends, for the scripts that run it. docs/usage.md
+/// documents the codes.
+pub const ExitStatus = enum(u8) {
+    success = 0,
+    /// The work was done and its answer is a failure: a check that did not
+    /// hold, a run that broke off.
+    failed = 1,
+    /// Nothing to answer with: bad usage, or something the command needs is
+    /// missing, unreadable or refused.
+    setup = 2,
+    interrupted = 130,
+
+    /// The status behind an exit code a command worked out for itself.
+    pub fn fromCode(code: u8) ExitStatus {
+        return std.enums.fromInt(ExitStatus, code) orelse .failed;
+    }
+};
+
 /// Printed by `zzzbench --help`. Lists the documented options; a test
 /// checks that every option named here is one `parse` accepts.
 pub const usage =
@@ -134,6 +152,8 @@ pub const usage =
     \\  --prompt TEXT                     Generate from text instead of benchmark tokens
     \\  --show-output                     Show generated text
     \\  --engine-bin PATH                 Host engine executable
+    \\  --engine NAME:RATE                Engine name and tok/s shown until a run replaces it
+    \\  --compare NAME:RATE               Known tok/s to show beside the engine's
     \\
     \\Compare:
     \\  --vs ID[,ID...]                   Engines measured against zzz
@@ -186,8 +206,8 @@ pub const Diagnostic = union(enum) {
         switch (self) {
             .none => {},
             .bad_ssh_check => std.debug.print("usage: zzzbench ssh check HOST [--json]\nHOST is an SSH alias or [user@]hostname; configure ports/IPv6 in ~/.ssh/config\n", .{}),
-            .bad_engine_spec => |s| std.debug.print("zzzbench: bad --engine spec '{s}', expected NAME:TOK_S\n", .{s}),
-            .bad_compare_spec => |s| std.debug.print("zzzbench: bad --compare spec '{s}', expected NAME:TOK_S\n", .{s}),
+            .bad_engine_spec => |s| std.debug.print("zzzbench: bad --engine '{s}', expected " ++ engine_mod.spec_format ++ "\n", .{s}),
+            .bad_compare_spec => |s| std.debug.print("zzzbench: bad --compare '{s}', expected " ++ engine_mod.spec_format ++ "\n", .{s}),
             .bad_probe_spec => |s| std.debug.print("zzzbench: bad --probe spec '{s}', expected LABEL:ENDPOINT\n", .{s}),
             .too_many_probes => |n| std.debug.print("zzzbench: too many --probe entries (max {d})\n", .{n}),
             .missing_value => |flag| std.debug.print("zzzbench: {s} requires a value\n", .{flag}),
@@ -623,6 +643,21 @@ test "a malformed engine spec is rejected rather than defaulted" {
     try std.testing.expectEqualStrings("zzz", opts.engine.name);
 }
 
+test "manual rates share one rule, and each flag names its own bad spec" {
+    var peers: [max_peers]Peer = undefined;
+    for ([_][]const u8{ "zzz:inf", "zzz:nan", "zzz:-1", "zzz:0", "zzz:1e39", ":20", " :20" }) |spec| {
+        var diag: Diagnostic = .none;
+        try std.testing.expect(parse(&.{ "zzzbench", "--engine", spec }, &peers, &diag) == null);
+        try std.testing.expectEqualStrings(spec, diag.bad_engine_spec);
+        diag = .none;
+        try std.testing.expect(parse(&.{ "zzzbench", "--compare", spec }, &peers, &diag) == null);
+        try std.testing.expectEqualStrings(spec, diag.bad_compare_spec);
+    }
+    const both = parseForTest(&.{ "zzzbench", "--engine", "zzz:20.41", "--compare", "llama.cpp:5" }, &peers).?;
+    try std.testing.expectEqual(@as(f32, 20.41), both.engine.tok_s);
+    try std.testing.expectEqual(@as(f32, 5), both.compare.?.tok_s);
+}
+
 test "unified discovery flags compose with manual peers" {
     var peers: [max_peers]Peer = undefined;
     const opts = parseForTest(&.{ "zzzbench", "--auto", "--probe", "pi:tcp:192.0.2.2:7779" }, &peers).?;
@@ -855,4 +890,92 @@ test "a comparison refuses a policy it cannot apply" {
         &diag,
     ) == null);
     try std.testing.expectEqualStrings("llamacpp", diag.duplicate_comparator);
+}
+
+/// Runs the built executable with nothing on `PATH` and no home, so no
+/// device tool, SSH client or user configuration is found.
+const ExitTest = struct {
+    const exe = @import("test_options").zzzbench_exe;
+    const process = @import("ssh_process.zig");
+
+    fn run(args: []const []const u8, config_home: ?[]const u8) !process.Output {
+        const gpa = std.testing.allocator;
+        var env = std.process.Environ.Map.init(gpa);
+        defer env.deinit();
+        try env.put("PATH", "/no-such-zzzbench-test-path");
+        if (config_home) |path| try env.put("XDG_CONFIG_HOME", path);
+        const argv = try std.mem.concat(gpa, []const u8, &.{ &.{exe}, args });
+        defer gpa.free(argv);
+        return process.capture(gpa, std.testing.io, argv, 10_000, &env);
+    }
+
+    /// The command ends with `status`, explains itself on stderr and leaves
+    /// nothing on stdout for a script to misread.
+    fn expectRefused(status: ExitStatus, args: []const []const u8, config_home: ?[]const u8, reason: []const u8) !void {
+        const result = try run(args, config_home);
+        defer result.deinit(std.testing.allocator);
+        errdefer std.debug.print("{s}: {any}\n{s}\n", .{ args[0], result.term, result.stderr });
+        try std.testing.expectEqual(@intFromEnum(status), result.term.exited);
+        try std.testing.expectEqualStrings("", result.stdout);
+        try std.testing.expect(std.mem.indexOf(u8, result.stderr, reason) != null);
+    }
+};
+
+test "a listing that fails exits 2 and prints no list" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "zzzbench/engines");
+    try tmp.dir.writeFile(io, .{ .sub_path = "zzzbench/config.toml", .data = "model_dirs = nowhere\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "zzzbench/engines/broken.toml", .data = "schema = \"unfinished\n" });
+    const config_home = try tmp.dir.realPathFileAlloc(io, ".", std.testing.allocator);
+    defer std.testing.allocator.free(config_home);
+
+    for ([_][]const []const u8{ &.{}, &.{"--json"} }) |format| {
+        const Case = struct { args: []const []const u8, reason: []const u8 };
+        for ([_]Case{
+            .{ .args = &.{ "devices", "--platform", "ios" }, .reason = "requires `xcrun devicectl`" },
+            .{ .args = &.{ "devices", "--platform", "android" }, .reason = "requires `adb` on PATH" },
+            .{ .args = &.{"models"}, .reason = "model discovery failed" },
+            .{ .args = &.{"engines"}, .reason = "broken.toml" },
+        }) |case| {
+            const args = try std.mem.concat(std.testing.allocator, []const u8, &.{ case.args, format });
+            defer std.testing.allocator.free(args);
+            try ExitTest.expectRefused(.setup, args, config_home, case.reason);
+        }
+    }
+}
+
+test "bad usage and failed setup exit 2, and a failed check exits 1" {
+    try ExitTest.expectRefused(.setup, &.{ "--engine", "zzz:inf" }, null, "bad --engine 'zzz:inf', expected NAME:RATE");
+    try ExitTest.expectRefused(.setup, &.{ "--compare", ":20" }, null, "bad --compare ':20', expected NAME:RATE");
+    try ExitTest.expectRefused(.setup, &.{"compare"}, null, "--model PATH is required");
+    // A typed SSH endpoint that cannot be set up never opens the dashboard.
+    try ExitTest.expectRefused(.setup, &.{"ssh:no-such-host"}, null, "device setup failed");
+    try ExitTest.expectRefused(.setup, &.{"/no-such-zzzbench-probe.sock"}, null, "cannot connect to");
+    try ExitTest.expectRefused(.failed, &.{ "--probe-test", "/no-such-zzzbench-probe.sock" }, null, "overall: 0/1 pass");
+}
+
+test "a listing that succeeds exits 0 with its list on stdout" {
+    const result = try ExitTest.run(&.{ "devices", "--platform", "host", "--json" }, null);
+    defer result.deinit(std.testing.allocator);
+    try std.testing.expectEqual(@intFromEnum(ExitStatus.success), result.term.exited);
+    const parsed = try std.json.parseFromSlice([]const struct { id: []const u8 }, std.testing.allocator, result.stdout, .{ .ignore_unknown_fields = true });
+    defer parsed.deinit();
+    try std.testing.expectEqualStrings("localhost", parsed.value[0].id);
+}
+
+test "exit codes are the documented ones, and a command's own code maps onto them" {
+    const Case = struct { status: ExitStatus, code: u8 };
+    for ([_]Case{
+        .{ .status = .success, .code = 0 },
+        .{ .status = .failed, .code = 1 },
+        .{ .status = .setup, .code = 2 },
+        .{ .status = .interrupted, .code = 130 },
+    }) |case| {
+        try std.testing.expectEqual(case.code, @intFromEnum(case.status));
+        try std.testing.expectEqual(case.status, ExitStatus.fromCode(case.code));
+    }
+    // A code with no documented meaning still must not read as success.
+    try std.testing.expectEqual(ExitStatus.failed, ExitStatus.fromCode(3));
 }

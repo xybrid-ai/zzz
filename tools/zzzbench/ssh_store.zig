@@ -190,7 +190,7 @@ fn parseSlot(stdout: []const u8) !ModelSlot {
     while (fields.next()) |field| : (index += 1) {
         if (index != 3) continue;
         const kib = std.fmt.parseInt(u64, field, 10) catch break;
-        available = kib * 1024;
+        available = std.math.mul(u64, kib, 1024) catch null;
     }
     return .{ .path = path, .size = size, .available = available };
 }
@@ -219,19 +219,28 @@ pub fn sha256Paths(
     paths: []const []const u8,
 ) ![]const []const u8 {
     var command: std.Io.Writer.Allocating = .init(arena);
-    try command.writer.writeAll("sha256sum --");
-    var asked: usize = 0;
-    for (paths) |path| {
-        if (!remote_digest.hashable(path)) continue;
-        try command.writer.writeByte(' ');
-        try ssh_transport.writeQuoted(&command.writer, path);
-        asked += 1;
-    }
+    const asked = writeDigestCommand(&command.writer, paths) catch |err| switch (err) {
+        // The only way growing memory fails to take a write.
+        error.WriteFailed => return error.OutOfMemory,
+    };
     if (asked == 0) return remote_digest.digestsFor(arena, "", paths);
     const result = try runReported(gpa, io, host, command.written(), .{ .timeout_s = stage_timeout_s });
     defer result.deinit(gpa);
     // Any exit status: sha256sum hashes what it can read and names the rest.
     return remote_digest.digestsFor(arena, result.stdout, paths);
+}
+
+/// `sha256sum` over the paths it can be asked about; how many those are.
+fn writeDigestCommand(writer: *std.Io.Writer, paths: []const []const u8) !usize {
+    try writer.writeAll("sha256sum --");
+    var asked: usize = 0;
+    for (paths) |path| {
+        if (!remote_digest.hashable(path)) continue;
+        try writer.writeByte(' ');
+        try ssh_transport.writeQuoted(writer, path);
+        asked += 1;
+    }
+    return asked;
 }
 
 /// The digest at the start of a `sha256sum` line.
@@ -319,6 +328,12 @@ test "a model slot reads its path, any file there, and the free space" {
     try std.testing.expectEqual(@as(?u64, 400000000), present.size);
     try std.testing.expectEqual(@as(?u64, 25 * 1024), present.available);
 
+    // The most KiB whose bytes fit in 64 bits, and one more: not a size.
+    const most = try parseSlot(marker ++ "\n/srv/m/a.gguf\n-\n/dev/sda1 1 1 18014398509481983 0% /srv\n");
+    try std.testing.expectEqual(@as(?u64, 18446744073709550592), most.available);
+    const past = try parseSlot(marker ++ "\n/srv/m/a.gguf\n-\n/dev/sda1 1 1 18014398509481984 0% /srv\n");
+    try std.testing.expectEqual(@as(?u64, null), past.available);
+
     const no_df = try parseSlot(marker ++ "\n/srv/m/a.gguf\n-\n");
     try std.testing.expectEqual(@as(?u64, null), no_df.available);
     try std.testing.expectError(error.SshQueryMalformed, parseSlot(marker ++ "\nrelative/a.gguf\n-\n"));
@@ -330,4 +345,15 @@ test "a sha256sum line yields its digest" {
     const digest = parseDigest("4b4b4b4b" ++ "0" ** 56 ++ "  /srv/model.gguf\n").?;
     try std.testing.expectEqual(@as(u8, 0x4b), digest[0]);
     try std.testing.expectEqual(@as(?[32]u8, null), parseDigest("sha256sum: /srv/model.gguf: No such file"));
+}
+
+test "a digest query that cannot be built for want of memory says so" {
+    var no_memory = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 0 });
+    try std.testing.expectError(error.OutOfMemory, sha256Paths(
+        std.testing.allocator,
+        no_memory.allocator(),
+        std.testing.io,
+        "example-pi",
+        &.{"/srv/model.gguf"},
+    ));
 }

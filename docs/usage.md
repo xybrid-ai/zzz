@@ -278,6 +278,18 @@ See [Engine adapters](adapters.md) for the manifest format.
 > length, generation length, context depth, warmup, and threads before reading
 > a ratio between engines.
 
+To show a rate you already have beside the dashboard's own, name it with
+`--compare`. `--engine` does the same for the headline figure until a run
+replaces it:
+
+```sh
+zig build zzzbench -Doptimize=ReleaseFast -- --compare example-engine:18.5
+```
+
+Both take `NAME:RATE` and measure nothing. The name must not be empty, and the
+rate is a decimal number of tokens per second above zero. Anything else, such as
+`0`, `inf`, or `1_000`, is refused before device discovery starts.
+
 ## Results
 
 | Output | Location |
@@ -293,3 +305,17 @@ configuration; review them before sharing.
 The upload record lets later runs check a model's size instead of a full
 on-device checksum. Deleting it is safe: the next run verifies by checksum and
 skips unchanged uploads.
+
+## Exit Codes
+
+| Exit | Meaning |
+|------|---------|
+| `0` | The command finished, or you closed the device picker without choosing |
+| `1` | The work ran and failed, such as an `ssh check` case or a broken dashboard session |
+| `2` | Bad usage, or something the command needs is missing, unreadable, or refused |
+| `130` | `ssh check` was interrupted |
+
+When `devices`, `models`, or `engines` exits with `2`, the reason is on stderr and
+stdout stays empty, so a script never reads part of a list. `compare` exits with
+`0` once it prints a result; check the result for repetitions that failed or were
+void. [`ssh check`](#check-an-ssh-host) lists what each code means for its cases.

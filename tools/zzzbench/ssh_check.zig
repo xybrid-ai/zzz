@@ -92,17 +92,10 @@ const Context = struct {
         }
         var command: std.Io.Writer.Allocating = .init(self.gpa);
         defer command.deinit();
-        try command.writer.writeAll("sh -c ");
-        try transport.writeQuoted(&command.writer, fixtures.control);
-        try command.writer.writeAll(" sh");
-        for ([_][]const u8{ @tagName(action), self.token, dir }) |arg| {
-            try command.writer.writeByte(' ');
-            try transport.writeQuoted(&command.writer, arg);
-        }
-        for (extra) |arg| {
-            try command.writer.writeByte(' ');
-            try transport.writeQuoted(&command.writer, arg);
-        }
+        self.writeControl(&command.writer, action, dir, extra) catch |err| switch (err) {
+            // The only way growing memory fails to take a write.
+            error.WriteFailed => return error.OutOfMemory,
+        };
         const result = try transport.run(self.gpa, self.io, self.host, command.written(), .{
             .timeout_s = store.query_timeout_s,
             .limits = if (action.recovery()) .{} else .{ .deadline_ns = self.end_ns, .interrupted = &stop.interrupted },
@@ -137,6 +130,20 @@ const Context = struct {
         }
         return self.arena.dupe(u8, result.stdout[store.marker.len + 1 ..]);
     }
+
+    fn writeControl(self: Context, writer: *std.Io.Writer, action: Action, dir: []const u8, extra: []const []const u8) !void {
+        try writer.writeAll("sh -c ");
+        try transport.writeQuoted(writer, fixtures.control);
+        try writer.writeAll(" sh");
+        for ([_][]const u8{ @tagName(action), self.token, dir }) |arg| {
+            try writer.writeByte(' ');
+            try transport.writeQuoted(writer, arg);
+        }
+        for (extra) |arg| {
+            try writer.writeByte(' ');
+            try transport.writeQuoted(writer, arg);
+        }
+    }
 };
 
 pub fn run(init: std.process.Init, host: []const u8, json: bool) !u8 {
@@ -165,7 +172,10 @@ pub fn run(init: std.process.Init, host: []const u8, json: bool) !u8 {
     report.interrupted = stop.interrupted.load(.acquire);
     var output: std.Io.Writer.Allocating = .init(init.gpa);
     defer output.deinit();
-    try report.write(&output.writer, json);
+    report.write(&output.writer, json) catch |err| switch (err) {
+        // The only way growing memory fails to take a write.
+        error.WriteFailed => return error.OutOfMemory,
+    };
     try std.Io.File.stdout().writeStreamingAll(init.io, output.written());
     return report.exitCode();
 }
@@ -594,4 +604,18 @@ test "repeated connections fail for remote survivors despite successful local cl
     try std.testing.expect(std.mem.startsWith(u8, row.detail, "repeat 1:"));
     try std.testing.expect(std.mem.indexOf(u8, row.processes_before, "child 42 42 101 S") != null);
     try std.testing.expect(std.mem.indexOf(u8, row.processes_at_assertion, "child 42 42 101 S") != null);
+}
+
+test "a control command that cannot be built for want of memory says so" {
+    const io = std.testing.io;
+    const ctx: Context = .{
+        .gpa = std.testing.failing_allocator,
+        .arena = std.testing.failing_allocator,
+        .io = io,
+        .host = "example-pi",
+        .token = "0" ** 32,
+        .exe = "",
+        .end_ns = std.math.maxInt(i128),
+    };
+    try std.testing.expectError(error.OutOfMemory, ctx.control(.init, "", &.{}));
 }

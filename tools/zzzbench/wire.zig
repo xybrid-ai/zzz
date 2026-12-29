@@ -33,8 +33,9 @@ pub const sock_err_mask: i16 = std.posix.POLL.ERR | std.posix.POLL.HUP | std.pos
 pub const Frame = union(enum) {
     /// Buffer doesn't contain a full frame yet — keep reading.
     none,
-    /// Leading magic doesn't match any known frame; caller closes the
-    /// connection and reconnects to resync.
+    /// Leading magic doesn't match any known frame, or the frame is not
+    /// one the protocol defines (`knownVersion`, the engine phases);
+    /// caller closes the connection and reconnects to resync.
     desync,
     hello: proto.Hello,
     telemetry: proto.TelemetryFrame,
@@ -58,6 +59,16 @@ pub const TokenText = struct {
     }
 };
 
+/// Whether a whole frame is of the version this bench was built against.
+/// The magic alone gives a frame's length, for that version: another
+/// version's frame can neither be read nor stepped over.
+pub fn knownVersion(frame: []const u8) bool {
+    return std.mem.readInt(u16, frame[4..6], .little) == 1;
+}
+
+/// The last phase an `EngineReport` defines: the final report.
+const engine_phase_max: u8 = 2;
+
 /// Pull one frame out of `read_buf[0..read_pos]` if a full one is
 /// available, advancing `read_pos` past it. Any remaining bytes (the
 /// start of the next frame) are shifted to the head of the buffer.
@@ -80,6 +91,7 @@ pub fn extractFrame(read_buf: []u8, read_pos: *usize) Frame {
         .total => |n| n,
     };
     if (read_pos.* < fs) return .none;
+    if (!knownVersion(read_buf[0..fs])) return .desync;
 
     const m = std.mem.readInt(u32, read_buf[0..4], .little);
     const out: Frame = switch (m) {
@@ -92,8 +104,10 @@ pub fn extractFrame(read_buf: []u8, read_pos: *usize) Frame {
         proto.hardware_info_magic => .{
             .hardware_info = @as(*const proto.HardwareInfo, @ptrCast(@alignCast(read_buf.ptr))).*,
         },
-        proto.engine_report_magic => .{
-            .engine_report = @as(*const proto.EngineReport, @ptrCast(@alignCast(read_buf.ptr))).*,
+        proto.engine_report_magic => blk: {
+            const report: *const proto.EngineReport = @ptrCast(@alignCast(read_buf.ptr));
+            if (report.phase > engine_phase_max) return .desync;
+            break :blk .{ .engine_report = report.* };
         },
         proto.token_text_magic => blk: {
             const hdr: *const proto.TokenText = @ptrCast(@alignCast(read_buf.ptr));
@@ -551,4 +565,115 @@ test "a text frame split across reads yields nothing until it is whole" {
         .token_text => |got| try std.testing.expectEqualStrings(body, got.slice()),
         else => return error.ExpectedTokenText,
     }
+}
+
+test "extractFrame reads a stream of known bytes" {
+    const report = "Rzzz" ++ "\x01\x00" ++ "\x01" ++ "\x00" ++
+        "\x2a\x00\x00\x00\x00\x00\x00\x00" ++
+        "\x03\x00\x00\x00" ++ "\x20\x00\x00\x00" ++
+        "\x00\x00\x20\x41" ++ "\x00\x00\xc8\x42" ++ "\x00" ** 32;
+    // Three bytes of text, padded to eight so the next frame stays aligned.
+    const text = "Tzzz" ++ "\x01\x00" ++ "\x01\x00" ++
+        "\x07\x00\x00\x00" ++ "\x03\x00\x00\x00" ++ "yes" ++ "\x00" ** 5;
+    const hello = "Hzzz" ++ "\x01\x00" ++ "\x00\x00" ++
+        "Test Board" ++ "\x00" ** 22 ++ "Test SoC" ++ "\x00" ** 24 ++ "linux sysfs" ++ "\x00" ** 5 ++
+        "\x01" ++ "Demo-1B" ++ "\x00" ** 25 ++ "\x03" ++ "\x04\x04" ++ "\x01" ++ "\x02" ++ "\x00\x00";
+    const stream = report ++ text ++ hello;
+
+    var read_buf: [proto.max_frame_bytes]u8 align(8) = undefined;
+    @memcpy(read_buf[0..stream.len], stream);
+    var read_pos: usize = stream.len;
+
+    const got_report = extractFrame(&read_buf, &read_pos).engine_report;
+    try std.testing.expectEqual(1, got_report.phase);
+    try std.testing.expectEqual(42, got_report.ts_ns);
+    try std.testing.expectEqual(3, got_report.token_index);
+    try std.testing.expectEqual(32, got_report.tokens_total);
+    try std.testing.expectEqual(10, got_report.decode_tok_s);
+    try std.testing.expectEqual(100, got_report.prefill_tok_s);
+
+    const got_text = extractFrame(&read_buf, &read_pos).token_text;
+    try std.testing.expectEqual(7, got_text.seq);
+    try std.testing.expect(got_text.final);
+    try std.testing.expectEqualStrings("yes", got_text.slice());
+
+    const got_hello = extractFrame(&read_buf, &read_pos).hello;
+    try std.testing.expectEqualStrings("Test Board", proto.Hello.nameSlice(&got_hello.device_name));
+    try std.testing.expectEqualStrings("Demo-1B", proto.Hello.nameSlice(&got_hello.model_name));
+    try std.testing.expectEqual(3, got_hello.proto_version);
+    try std.testing.expectEqual(proto.capability_exec, got_hello.capabilities);
+    try std.testing.expectEqual(ProbePlatform.linux, probePlatform(&got_hello));
+
+    try std.testing.expectEqual(Frame.none, extractFrame(&read_buf, &read_pos));
+    try std.testing.expectEqual(0, read_pos);
+}
+
+test "extractFrame treats a version it does not know as a desync" {
+    const text: proto.TokenText = .{ .byte_len = 0 };
+    const frames = [_][]const u8{
+        std.mem.asBytes(&proto.Hello{}),
+        std.mem.asBytes(&proto.sentinelFrame(1)),
+        std.mem.asBytes(&proto.HardwareInfo{}),
+        std.mem.asBytes(&proto.EngineReport{ .ts_ns = 1, .token_index = 0, .tokens_total = 0, .decode_tok_s = 0, .prefill_tok_s = 0 }),
+        std.mem.asBytes(&text),
+    };
+    for (frames) |bytes| {
+        for ([_]u16{ 0, 1, 2, std.math.maxInt(u16) }) |version| {
+            var read_buf: [proto.max_frame_bytes]u8 align(8) = undefined;
+            @memcpy(read_buf[0..bytes.len], bytes);
+            std.mem.writeInt(u16, read_buf[4..6], version, .little);
+            var read_pos: usize = bytes.len;
+            const frame = extractFrame(&read_buf, &read_pos);
+            try std.testing.expectEqual(version != 1, frame == .desync);
+        }
+    }
+}
+
+test "extractFrame treats an engine phase outside the protocol as a desync" {
+    for ([_]u8{ 0, 1, 2, 3, 255 }) |phase| {
+        const report: proto.EngineReport = .{ .phase = phase, .ts_ns = 1, .token_index = 1, .tokens_total = 32, .decode_tok_s = 9, .prefill_tok_s = 0 };
+        var read_buf: [proto.max_frame_bytes]u8 align(8) = undefined;
+        @memcpy(read_buf[0..@sizeOf(proto.EngineReport)], std.mem.asBytes(&report));
+        var read_pos: usize = @sizeOf(proto.EngineReport);
+        try std.testing.expectEqual(phase > 2, extractFrame(&read_buf, &read_pos) == .desync);
+    }
+}
+
+/// Both ends of a local stream socket: what the bench writes to `bench` is
+/// read back from `probe`.
+const SocketPair = struct {
+    bench: net.fd_t,
+    probe: net.fd_t,
+
+    fn init() !SocketPair {
+        var fds: [2]std.posix.fd_t = undefined;
+        if (std.c.socketpair(@intCast(std.posix.AF.UNIX), @intCast(std.posix.SOCK.STREAM), 0, &fds) != 0) return error.SocketPairFailed;
+        return .{ .bench = fds[0], .probe = fds[1] };
+    }
+
+    fn deinit(self: SocketPair) void {
+        net.close(self.bench);
+        net.close(self.probe);
+    }
+
+    fn expectSent(self: SocketPair, expected: []const u8) !void {
+        var buf: [256]u8 = undefined;
+        try std.testing.expectEqualSlices(u8, expected, buf[0..try std.posix.read(self.probe, &buf)]);
+    }
+};
+
+test "the bench's requests go out as known bytes" {
+    const pair = try SocketPair.init();
+    defer pair.deinit();
+
+    try requestHardwareInfo(pair.bench);
+    try pair.expectSent("Jzzz" ++ "\x01\x00" ++ "\x00" ** 26);
+    try sendRunRequest(pair.bench, false);
+    try pair.expectSent("Qzzz" ++ "\x01\x00" ++ "\x00" ** 26);
+    try sendRunRequest(pair.bench, true);
+    try pair.expectSent("Qzzz" ++ "\x01\x00" ++ "\x00\x00" ++ "\x01\x00\x00\x00" ++ "\x00" ** 20);
+    try sendRunSpec(pair.bench, .{ .model = "m.gguf", .threads = 6, .n_prompt = 512, .n_generate = 128, .kernel = 1, .run_now = true });
+    try pair.expectSent("Szzz" ++ "\x01\x00" ++ "\x01\x00" ++
+        "\x06\x00\x00\x00" ++ "\x06\x00\x00\x00" ++ "\x00\x02\x00\x00" ++ "\x80\x00\x00\x00" ++
+        "\x06\x00" ++ "\x00\x00" ++ "\x01" ++ "\x00" ** 3 ++ "m.gguf" ++ "\x00" ** 2);
 }
