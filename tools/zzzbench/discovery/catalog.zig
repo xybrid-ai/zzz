@@ -141,17 +141,17 @@ pub fn writeJson(writer: *std.Io.Writer, candidates: []const device.Candidate) !
     for (candidates) |candidate| {
         try json.beginObject();
         try json.objectField("id");
-        try json.write(candidate.id);
+        try tty.writeJson(&json, candidate.id);
         try json.objectField("platform");
         try json.write(candidate.platform.label());
         try json.objectField("name");
-        try json.write(candidate.name);
+        try tty.writeJson(&json, candidate.name);
         try json.objectField("soc");
-        try json.write(candidate.soc);
+        try tty.writeJson(&json, candidate.soc);
         try json.objectField("transport");
         try json.write(candidate.transport);
         try json.objectField("transport_state");
-        try json.write(candidate.transport_state);
+        try tty.writeJson(&json, candidate.transport_state);
         try json.objectField("selectable");
         try json.write(candidate.selectable);
         try json.objectField("probe_state");
@@ -159,7 +159,7 @@ pub fn writeJson(writer: *std.Io.Writer, candidates: []const device.Candidate) !
         try json.objectField("source");
         try json.write(sourceLabel(candidate.source));
         try json.objectField("address");
-        try json.write(candidate.address);
+        try tty.writeJson(&json, candidate.address);
         try json.endObject();
     }
     try json.endArray();
@@ -200,6 +200,19 @@ test "an SSH host's name cannot drive the terminal from a device listing, nor be
     writer.end = 0;
     try writeJson(&writer, candidates[0..1]);
     try std.testing.expect(std.mem.indexOf(u8, writer.buffered(), "\"name\":\"pi\\u009b2J\"") != null);
+}
+
+test "a device whose words are not valid UTF-8 has strings in the JSON listing" {
+    const bad = "x\xc3";
+    const candidates = [_]device.Candidate{.{ .platform = .android, .id = bad, .name = bad, .soc = bad, .transport = "adb-usb", .transport_state = bad, .address = bad }};
+    var buf: [512]u8 = undefined;
+    var writer: std.Io.Writer = .fixed(&buf);
+    try writeJson(&writer, &candidates);
+    try std.testing.expectEqualStrings(
+        "[{\"id\":\"x\u{fffd}\",\"platform\":\"android\",\"name\":\"x\u{fffd}\",\"soc\":\"x\u{fffd}\",\"transport\":\"adb-usb\"," ++
+            "\"transport_state\":\"x\u{fffd}\",\"selectable\":true,\"probe_state\":\"unknown\",\"source\":\"discovered\",\"address\":\"x\u{fffd}\"}]\n",
+        writer.buffered(),
+    );
 }
 
 test "filtered discovery propagates its scanner failure" {

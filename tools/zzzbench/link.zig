@@ -98,11 +98,13 @@ pub const Link = struct {
     /// frame into it and says whether that shows; `scheduleReconnect` is
     /// called when the connection is lost, and must `drop` it.
     pub fn pump(self: *Link, fd: std.posix.fd_t, revents: i16, device: anytype) bool {
-        if (revents & wire.sock_err_mask != 0) {
+        // A probe that has left may have sent its last frames first: those are
+        // read before the connection counts as lost.
+        if (revents & std.posix.POLL.IN == 0) {
+            if (revents & wire.sock_err_mask == 0) return false;
             device.scheduleReconnect();
             return true;
         }
-        if (revents & std.posix.POLL.IN == 0) return false;
 
         const n = std.posix.read(fd, self.read_buf[self.read_pos..]) catch |e| switch (e) {
             // Sockets stay non-blocking after connect; if poll signalled
@@ -233,6 +235,32 @@ test "a link is lost to a socket error, the end of the stream and a frame nobody
         try std.testing.expectEqual(@as(usize, 0), device.link.read_pos);
         try std.testing.expect(device.link.next_retry_at_ns > time_compat.nanoTimestamp());
         try std.testing.expectEqual(@as(usize, 0), device.len);
+    }
+}
+
+test "what a probe sent before it left is taken before the link is lost" {
+    const bytes = std.mem.asBytes(&test_report);
+    // Two whole frames, with and without the start of a third.
+    for ([_]usize{ 0, 1, bytes.len - 1 }) |extra| {
+        var device: TestDevice = .{};
+        defer if (device.sock_opt) |fd| net.close(fd);
+        const probe = try device.attach();
+        {
+            defer net.close(probe);
+            for ([_][]const u8{ bytes, bytes, bytes[0..extra] }) |sent| try std.testing.expectEqual(sent.len, try net.write(probe, sent));
+        }
+        // Until the link is lost, as the event loop does.
+        var turns: usize = 0;
+        while (device.sock_opt) |fd| : (turns += 1) {
+            try std.testing.expect(turns < 8);
+            var pfd = [_]std.posix.pollfd{.{ .fd = fd, .events = std.posix.POLL.IN, .revents = 0 }};
+            try std.testing.expectEqual(1, try std.posix.poll(&pfd, 1000));
+            try std.testing.expect(pfd[0].revents & std.posix.POLL.HUP != 0);
+            try std.testing.expect(device.pump(pfd[0].revents));
+        }
+        try std.testing.expectEqual(2, device.len);
+        for (device.reports[0..device.len]) |report| try std.testing.expectEqualSlices(u8, bytes, std.mem.asBytes(&report));
+        try std.testing.expectEqual(0, device.link.read_pos);
     }
 }
 

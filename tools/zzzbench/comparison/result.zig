@@ -20,7 +20,8 @@ pub const phases = [_]Phase{ .prefill, .decode };
 /// values in `result.json`, so stored receipts depend on them.
 pub const Failure = enum {
     none,
-    /// The operator stopped the comparison before this repetition.
+    /// The comparison ended before this repetition: the operator stopped it, or
+    /// the probe was lost.
     not_run,
     rejected,
     /// The run finished, but the device was in no state to measure:
@@ -37,6 +38,8 @@ pub const Failure = enum {
     /// never printed.
     incomplete_output,
     output_too_large,
+    /// Not the engine's failure: the probe went away or stopped answering, or
+    /// the request did not fit it. `reason` names the error.
     transport,
 
     pub fn label(self: Failure) []const u8 {
@@ -51,8 +54,9 @@ pub const Repetition = struct {
     measured: bool,
     sample: engine_parser.Sample = .{},
     failure: Failure = .none,
-    /// The probe's own words, such as `disabled`.
+    /// The probe's own words, such as `disabled`, or ours where it had none.
     reason: []const u8 = "none",
+    /// 0 also where no process is known to have ended.
     exit_code: i32 = 0,
     elapsed_ns: u64 = 0,
     stdout_bytes: u64 = 0,
@@ -100,6 +104,15 @@ pub const ArmResult = struct {
     /// Every measured repetition produced a sample. A metric can still be
     /// missing: it takes every one of them to carry it.
     complete: bool = false,
+
+    /// The repetitions left when the comparison ended early, which are its last
+    /// ones: an engine's rounds run in order.
+    pub fn notRun(self: ArmResult) []const Repetition {
+        for (self.repetitions, 0..) |repetition, index| {
+            if (repetition.failure == .not_run) return self.repetitions[index..];
+        }
+        return &.{};
+    }
 };
 
 pub const Result = struct {

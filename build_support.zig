@@ -60,7 +60,7 @@ pub fn add(b: *std.Build, core: Config) void {
 
     // Application utilities: compiled into zzzbench, not exported.
     const net_compat_mod = b.createModule(.{
-        .root_source_file = roots.source("shared/net_compat.zig"),
+        .root_source_file = roots.testSource("shared/net_compat.zig"),
         .target = target,
         .optimize = optimize,
     });
@@ -82,7 +82,7 @@ pub fn add(b: *std.Build, core: Config) void {
 
     // Importing a module from another does not run its tests; each tested
     // shared module needs its own artifact.
-    for ([_]*std.Build.Module{ proto_mod, engine_contract_mod, gguf_metadata_mod, recap_bars_mod }) |module| {
+    for ([_]*std.Build.Module{ proto_mod, engine_contract_mod, net_compat_mod, gguf_metadata_mod, recap_bars_mod }) |module| {
         const tests = b.addTest(.{ .root_module = module, .filters = test_filters });
         const run_tests = b.addRunArtifact(tests);
         check_step.dependOn(&tests.step);

@@ -54,7 +54,41 @@ pub const result: result_mod.Result = .{
     .arms = &arms,
 };
 
+/// The same comparison, had the probe been lost in the second engine's warm-up.
+pub const cut_short: result_mod.Result = .{
+    .run_id = plan.run_id,
+    .device = plan.device,
+    .model_path = plan.model_path,
+    .model_sha256 = plan.model_sha256,
+    .policy = plan.policy,
+    .arms = &cut_short_arms,
+};
+
 // Variables because a `Result` holds mutable slices. No test writes to them.
+
+var cut_short_arms = [_]result_mod.ArmResult{
+    .{ .id = "zzz", .label = "zzz", .fidelity = .streaming, .repetitions = &before_loss },
+    .{ .id = "llamacpp", .label = "llama.cpp", .fidelity = .summary, .repetitions = &at_loss },
+    .{ .id = "other", .label = "Other | engine", .fidelity = .summary, .repetitions = &after_loss },
+};
+
+var before_loss = [_]result_mod.Repetition{
+    .{ .round = 0, .measured = false, .sample = .{ .prefill_tps = 80, .decode_tps = 18 } },
+    .{ .round = 1, .measured = true, .failure = .not_run, .reason = "not run" },
+    .{ .round = 2, .measured = true, .failure = .not_run, .reason = "not run" },
+};
+
+var at_loss = [_]result_mod.Repetition{
+    .{ .round = 0, .measured = false, .failure = .transport, .reason = "ClientDeadline" },
+    .{ .round = 1, .measured = true, .failure = .not_run, .reason = "not run" },
+    .{ .round = 2, .measured = true, .failure = .not_run, .reason = "not run" },
+};
+
+var after_loss = [_]result_mod.Repetition{
+    .{ .round = 0, .measured = false, .failure = .not_run, .reason = "not run" },
+    .{ .round = 1, .measured = true, .failure = .not_run, .reason = "not run" },
+    .{ .round = 2, .measured = true, .failure = .not_run, .reason = "not run" },
+};
 
 var arms = [_]result_mod.ArmResult{
     .{

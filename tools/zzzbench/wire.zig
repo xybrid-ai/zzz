@@ -17,10 +17,11 @@ const ssh_transport = @import("ssh_transport.zig");
 pub const reconnect_min_ms: i64 = 250;
 pub const reconnect_max_ms: i64 = 4000;
 
-/// Bits that mean the socket is unusable. A TCP RST, as from a probe that
+/// Bits that mean the probe has left. A TCP RST, as from a probe that
 /// was killed, sets POLL.ERR alone: a loop that looks only for POLL.IN
-/// spins on it. POLL.HUP fires on orderly close; POLL.NVAL means the
-/// descriptor is not open, which nothing here should cause.
+/// spins on it. POLL.HUP fires on orderly close, beside POLL.IN while what
+/// the probe sent first is still to be read; POLL.NVAL means the descriptor
+/// is not open, which nothing here should cause.
 pub const sock_err_mask: i16 = std.posix.POLL.ERR | std.posix.POLL.HUP | std.posix.POLL.NVAL;
 
 /// Result of `extractFrame`. The probe socket carries TelemetryFrame

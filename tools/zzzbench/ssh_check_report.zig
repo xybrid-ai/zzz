@@ -68,7 +68,7 @@ pub const Report = struct {
         if (json) {
             var escaper: tty.JsonEscaper = .{ .out = writer };
             var stringify: std.json.Stringify = .{ .writer = &escaper.interface, .options = .{ .whitespace = .indent_2 } };
-            try stringify.write(self);
+            try tty.writeJson(&stringify, self);
             return writer.writeByte('\n');
         }
         try writer.print("SSH lifecycle check: {f}\n", .{tty.safe(self.host)});
@@ -106,6 +106,27 @@ test "JSON reports round trip hostile host and diagnostic strings" {
     try std.testing.expectEqualStrings(report.host, parsed.value.host);
     try std.testing.expectEqualStrings(report.prerequisite_error, parsed.value.prerequisite_error);
     try std.testing.expectEqualStrings(report.remote_identity, parsed.value.remote_identity);
+}
+
+test "what a host says that is not valid UTF-8 is a string in the JSON" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var out: std.Io.Writer.Allocating = .init(arena);
+    const report: Report = .{
+        .host = "pi",
+        .remote_identity = "Linux caf\xe9",
+        .cases = &.{.{ .id = "close", .status = .fail, .detail = "ps: \xff\"", .processes_before = "caf\xe9" }},
+    };
+    try report.write(&out.writer, true);
+    const root = (try std.json.parseFromSliceLeaky(std.json.Value, arena, out.written(), .{})).object;
+    const case = root.get("cases").?.array.items[0].object;
+    for ([_]std.json.Value{ root.get("remote_identity").?, case.get("detail").?, case.get("processes_before").? }, [_][]const u8{
+        "Linux caf\u{fffd}", "ps: \u{fffd}\"", "caf\u{fffd}",
+    }) |value, expected| {
+        try std.testing.expectEqual(.string, std.meta.activeTag(value));
+        try std.testing.expectEqualStrings(expected, value.string);
+    }
 }
 
 test "a host's words cannot drive the terminal from the report, nor add a line to it" {

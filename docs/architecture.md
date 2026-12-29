@@ -212,6 +212,12 @@ this section says otherwise. Remove an entry with the change that makes it untru
 
 - The record of an SSH login is never freed, so that any thread may go on reading it
   without the lock. It is a few hundred bytes for each login someone asked for.
+- The port `adb` forwards to a phone's probe outlives the bench. Another bench may
+  be using it, so none is removed; the next start uses it again, and it goes when
+  the phone disconnects or the adb server ends.
+- An upload cut short because its phone went away or the bench was killed can
+  leave a file ending in `.upload` on the phone. The next upload of the same file
+  replaces it; nothing else removes it.
 
 **Bounds**
 

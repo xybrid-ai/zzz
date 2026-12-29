@@ -52,29 +52,28 @@ pub fn writeResult(writer: *std.Io.Writer, result: result_mod.Result) std.Io.Wri
     try json.objectField("run_id");
     try json.write(result.run_id);
     try json.objectField("device");
-    try json.write(result.device);
+    try tty.writeJson(&json, result.device);
     try json.objectField("model_path");
-    try json.write(result.model_path);
+    try tty.writeJson(&json, result.model_path);
     try json.objectField("model_sha256");
-    try json.write(result.model_sha256);
+    try tty.writeJson(&json, result.model_sha256);
 
-    try json.objectField("policy");
-    try json.write(result.policy);
+    try writePolicy(&json, result.policy);
 
     try json.objectField("conditions");
     try json.write(result.conditions.label());
 
     try json.objectField("baseline");
-    try json.write(result.baseline().id);
+    try tty.writeJson(&json, result.baseline().id);
 
     try json.objectField("engines");
     try json.beginArray();
     for (result.arms) |arm| {
         try json.beginObject();
         try json.objectField("id");
-        try json.write(arm.id);
+        try tty.writeJson(&json, arm.id);
         try json.objectField("label");
-        try json.write(arm.label);
+        try tty.writeJson(&json, arm.label);
         try json.objectField("fidelity");
         try json.write(@tagName(arm.fidelity));
         try json.objectField("complete");
@@ -83,7 +82,7 @@ pub fn writeResult(writer: *std.Io.Writer, result: result_mod.Result) std.Io.Wri
         inline for (.{ "tps", "ratio", "ratio_reason", "stats" }) |field| {
             inline for (result_mod.phases) |phase| {
                 try json.objectField(@tagName(phase) ++ "_" ++ field);
-                try json.write(@field(arm.metrics.get(phase), field));
+                try tty.writeJson(&json, @field(arm.metrics.get(phase), field));
             }
         }
         try json.objectField("repetitions");
@@ -105,7 +104,7 @@ pub fn writeResult(writer: *std.Io.Writer, result: result_mod.Result) std.Io.Wri
             try json.objectField("failure");
             try json.write(repetition.failure.label());
             try json.objectField("reason");
-            try json.write(repetition.reason);
+            try tty.writeJson(&json, repetition.reason);
             try json.objectField("exit_code");
             try json.write(repetition.exit_code);
             try json.objectField("elapsed_ns");
@@ -174,19 +173,18 @@ pub fn writePlan(
     try json.objectField("run_id");
     try json.write(plan.run_id);
     try json.objectField("device");
-    try json.write(plan.device);
+    try tty.writeJson(&json, plan.device);
     try json.objectField("model_path");
-    try json.write(plan.model_path);
+    try tty.writeJson(&json, plan.model_path);
     try json.objectField("model_sha256");
-    try json.write(plan.model_sha256);
-    try json.objectField("policy");
-    try json.write(plan.policy);
+    try tty.writeJson(&json, plan.model_sha256);
+    try writePolicy(&json, plan.policy);
     try json.objectField("conditions");
     try json.write(plan.conditions.label());
     try json.objectField("manifest_sources");
-    try json.write(sources);
+    try tty.writeJson(&json, sources);
     try json.objectField("baseline");
-    try json.write(plan.arms[0].id);
+    try tty.writeJson(&json, plan.arms[0].id);
 
     try json.objectField("order");
     try json.beginArray();
@@ -199,7 +197,7 @@ pub fn writePlan(
             try json.objectField("round");
             try json.write(round);
             try json.objectField("engine");
-            try json.write(plan.arms[index].id);
+            try tty.writeJson(&json, plan.arms[index].id);
             try json.objectField("measured");
             try json.write(round > 0);
             try json.endObject();
@@ -212,37 +210,53 @@ pub fn writePlan(
     for (plan.arms) |arm| {
         try json.beginObject();
         try json.objectField("id");
-        try json.write(arm.id);
+        try tty.writeJson(&json, arm.id);
         try json.objectField("label");
-        try json.write(arm.label);
+        try tty.writeJson(&json, arm.label);
         try json.objectField("parser");
         try json.write(arm.parser.label());
         try json.objectField("fidelity");
         try json.write(@tagName(arm.fidelity));
         try json.objectField("argv");
-        try json.write(arm.argv);
+        try tty.writeJson(&json, arm.argv);
         try json.objectField("environment");
         try json.beginArray();
         var redacted_buf: [256]u8 = undefined;
-        for (arm.environment) |entry| try json.write(redact(entry, &redacted_buf));
+        for (arm.environment) |entry| try tty.writeJson(&json, redact(entry, &redacted_buf));
         try json.endArray();
         // Without the fields a `json-object` adapter's rates were read from,
         // its raw output does not tell them.
         try json.objectField("metrics");
         try json.beginObject();
         try json.objectField("prefill");
-        try json.write(arm.metrics.prefill);
+        try tty.writeJson(&json, arm.metrics.prefill);
         try json.objectField("decode");
-        try json.write(arm.metrics.decode);
+        try tty.writeJson(&json, arm.metrics.decode);
         try json.endObject();
         // The path alone would not tell which build of the engine ran.
         try json.objectField("binary_sha256");
-        try json.write(arm.binary_sha256);
+        try tty.writeJson(&json, arm.binary_sha256);
         try json.endObject();
     }
     try json.endArray();
     try json.endObject();
     try writer.writeByte('\n');
+}
+
+/// `n_prompt` is null for a text prompt, whose length the engines work out.
+fn writePolicy(json: *std.json.Stringify, policy: plan_mod.Policy) std.Io.Writer.Error!void {
+    try json.objectField("policy");
+    try json.write(.{
+        .reps = policy.reps,
+        .warmup = policy.warmup,
+        .stat = policy.stat,
+        .threads = policy.threads,
+        .n_prompt = policy.promptTokens(),
+        .n_generate = policy.n_generate,
+        .timeout_ms = policy.timeout_ms,
+        .prompt_kind = policy.prompt_kind,
+        .kernel = policy.kernel,
+    });
 }
 
 /// A Raspberry Pi firmware's view of the run, or null where no frame
@@ -359,6 +373,107 @@ test "a result is recorded byte for byte, each phase under its own name" {
     defer out.deinit();
     try writeResult(&out.writer, fixture.result);
     try std.testing.expectEqualStrings(@embedFile("../testdata/comparison-fixture-result.json"), out.written());
+}
+
+test "a text prompt is recorded as one, without a prompt length that was not used" {
+    const fixture = @import("fixture.zig");
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var plan = fixture.plan;
+    plan.policy.prompt_kind = .text;
+    plan.policy.kernel = .scalar;
+    var plan_out: std.Io.Writer.Allocating = .init(arena);
+    try writePlan(&plan_out.writer, plan, &fixture.sources);
+    var result = fixture.result;
+    result.policy = plan.policy;
+    var result_out: std.Io.Writer.Allocating = .init(arena);
+    try writeResult(&result_out.writer, result);
+
+    const Case = struct { text: []const u8, synthetic: []const u8 };
+    for ([_]Case{
+        .{ .text = plan_out.written(), .synthetic = @embedFile("../testdata/comparison-plan.json") },
+        .{ .text = result_out.written(), .synthetic = @embedFile("../testdata/comparison-fixture-result.json") },
+    }) |case| {
+        var expected = case.synthetic;
+        for ([_][2][]const u8{
+            .{ "\"n_prompt\": 128", "\"n_prompt\": null" },
+            .{ "\"prompt_kind\": \"synthetic\"", "\"prompt_kind\": \"text\"" },
+            .{ "\"kernel\": \"auto\"", "\"kernel\": \"scalar\"" },
+        }) |pair| expected = try std.mem.replaceOwned(u8, arena, expected, pair[0], pair[1]);
+        try std.testing.expectEqualStrings(expected, case.text);
+    }
+}
+
+/// `value` is a string and holds `expected`. Reading it as a `[]const u8`
+/// would not tell: `std.json` takes an array of bytes for one.
+fn expectString(expected: []const u8, value: ?std.json.Value) !void {
+    try std.testing.expectEqual(.string, std.meta.activeTag(value.?));
+    try std.testing.expectEqualStrings(expected, value.?.string);
+}
+
+test "text that is not valid UTF-8 is a string all the same, wherever it came from" {
+    const fixture = @import("fixture.zig");
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    // Cut inside a character, as a field of a fixed size can be, and Latin-1,
+    // as a file's name on Linux may be.
+    const cut = "Pi \xc3";
+    const cut_shown = "Pi \u{fffd}";
+    const path = "/models/caf\xe9.gguf";
+    const path_shown = "/models/caf\u{fffd}.gguf";
+
+    var plan = fixture.plan;
+    plan.device = cut;
+    plan.model_path = path;
+    plan.model_sha256 = cut;
+    plan.arms = &.{.{
+        .id = cut,
+        .label = cut,
+        .parser = .json_object,
+        .fidelity = .summary,
+        .metrics = .{ .prefill = cut, .decode = cut },
+        .argv = &.{ path, "-m", path },
+        .environment = &.{ "PATH=" ++ path, cut ++ "=secret" },
+        .binary_sha256 = cut,
+    }};
+    var plan_out: std.Io.Writer.Allocating = .init(arena);
+    try writePlan(&plan_out.writer, plan, &.{path});
+    const planned = (try std.json.parseFromSliceLeaky(std.json.Value, arena, plan_out.written(), .{})).object;
+    const engine = planned.get("engines").?.array.items[0].object;
+    const metrics = engine.get("metrics").?.object;
+    for ([_]?std.json.Value{
+        planned.get("device"),  planned.get("model_sha256"), planned.get("baseline"),
+        engine.get("id"),       engine.get("label"),         engine.get("binary_sha256"),
+        metrics.get("prefill"), metrics.get("decode"),       planned.get("order").?.array.items[0].object.get("engine"),
+    }) |value| try expectString(cut_shown, value);
+    for ([_]?std.json.Value{
+        planned.get("model_path"),           planned.get("manifest_sources").?.array.items[0],
+        engine.get("argv").?.array.items[0], engine.get("argv").?.array.items[2],
+    }) |value| try expectString(path_shown, value);
+    try expectString("-m", engine.get("argv").?.array.items[1]);
+    try expectString("PATH=" ++ path_shown, engine.get("environment").?.array.items[0]);
+    try expectString(cut_shown ++ "=<redacted>", engine.get("environment").?.array.items[1]);
+
+    var repetitions = [_]result_mod.Repetition{.{ .round = 1, .measured = true, .failure = .rejected, .reason = cut }};
+    var arms = [_]result_mod.ArmResult{.{
+        .id = cut,
+        .label = cut,
+        .fidelity = .summary,
+        .repetitions = &repetitions,
+        .metrics = .initFill(.{ .ratio_reason = cut }),
+    }};
+    var result_out: std.Io.Writer.Allocating = .init(arena);
+    try writeResult(&result_out.writer, .{ .run_id = 1, .device = cut, .model_path = path, .model_sha256 = cut, .policy = .{}, .arms = &arms });
+    const measured = (try std.json.parseFromSliceLeaky(std.json.Value, arena, result_out.written(), .{})).object;
+    const arm = measured.get("engines").?.array.items[0].object;
+    for ([_]?std.json.Value{
+        measured.get("device"),         measured.get("model_sha256"),                                 measured.get("baseline"),
+        arm.get("id"),                  arm.get("label"),                                             arm.get("prefill_ratio_reason"),
+        arm.get("decode_ratio_reason"), arm.get("repetitions").?.array.items[0].object.get("reason"),
+    }) |value| try expectString(cut_shown, value);
+    try expectString(path_shown, measured.get("model_path"));
 }
 
 test "a character only a terminal acts on is escaped, and nothing else in the bytes changes" {

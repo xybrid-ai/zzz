@@ -50,8 +50,14 @@ zig build zzzbench -Doptimize=ReleaseFast -- --devices DEVICE_ID
 Each `adb` command that finds or sets up a phone has 10 seconds to answer, and
 one that does not is named on stderr. Uploads to a phone or an
 [SSH host](#ssh-hosts) take as long as they need, but zzzbench stops one that
-makes no progress for five minutes. Checksums of files on a phone or an SSH
-host have 10 minutes.
+makes no progress for five minutes. What a failed upload left there is removed,
+unless the device is out of reach. Checksums of files on a phone or an SSH host
+have 10 minutes.
+
+zzzbench reaches the probe on a phone through a port that `adb` forwards. It uses
+one that is there already, makes one when there is none, and leaves it in place
+when it exits, because another zzzbench may be using it. `adb forward --list` shows
+it.
 
 When `adb` or `devicectl` is installed but fails to list its devices, the picker
 opens and says so, even if your Mac is the only device found. Without a terminal,
@@ -294,6 +300,12 @@ A device runs one measurement at a time. On a device busy with another bench's
 run, `compare` asks again every 5 s for up to 10 minutes, and a dashboard **`r`**
 starts nothing.
 
+A comparison that loses its probe ends there and prints what it has. The
+repetition that was running fails as `transport`, and its reason names the error,
+such as `ProbeGone`, or `ClientDeadline` for a probe that said nothing until 30 s
+past the five minutes a repetition may take. The rest are `not_run`, and an engine
+that is short of a repetition gets no rate.
+
 On a Linux host, a repetition is void — recorded with its reason and left out of
 the results — if the firmware reports throttling, under-voltage, or a frequency
 cap during it, if pages are swapped out while it runs, or if the device has a
@@ -392,9 +404,9 @@ with exit status `2`, and a few other command lines have changed:
 
 ### Output Changes
 
-What the JSON says is the same as before, except that hosts and manifests now
-refused are not in it. The rest has changed where text was lost, cut without
-saying so, or shown as it came:
+The JSON says what it said before, except where a row below names it, and except
+that hosts and manifests now refused are not in it. The rest has changed where
+text was lost, cut without saying so, or shown as it came:
 
 | Output | Before | Now |
 |--------|--------|-----|
@@ -406,12 +418,21 @@ saying so, or shown as it came:
 | A phone or SSH host that could not be set up | The name of an error, as in `device setup failed: AdbTimeout` | Says what to do about it, unless the message above it has |
 | `compare` with an engine it cannot use | The name of an error, as in `zzzbench compare: FileNotFound` | Names the engine, and `--engine-bin` |
 | `compare` with a run an engine does not support | Gave the reason twice | Gives it once |
+| `--reps`, `--threads`, or a token count that is too large | `requires a positive integer` | Names the largest number the option takes |
+| A comparison with `--prompt`, which [some adapters](adapters.md#fields-and-templates) take | Gave the length of the synthetic prompt, which was not used, as in `pp16/tg32` and `"n_prompt": 16` | The table, `SUMMARY.md`, and the screen say `text prompt`, and `policy.n_prompt` is null in `result.json`, `plan.json`, and `compare --json` |
+| `policy` in the same JSON | Did not say what the prompt was, nor the `--kernel` asked for | Ends with two more fields: `prompt_kind`, which is `synthetic` or `text`, and `kernel` |
+| A comparison that loses its probe | Tried every repetition left, which with a probe that hangs took over five minutes each, and gave `transport` as the reason for all of them | Ends there: the reason names the error, as in `ClientDeadline`, and the repetitions left are `not_run` |
+| Repetitions that were not run, in the table and `SUMMARY.md` | A line for each, with an exit code | One line for each engine, as in `rounds 2 to 3: not run` |
 | `--logos` when its output cannot be written, as on a full disk | `SocketError` | The reason, as in `NoSpaceLeft` |
 | DEL and the characters U+0080 to U+009F in `result.json`, `plan.json`, and the `--json` of `compare`, `devices`, `models`, `engines`, and `ssh check` | Written as they came | Written as `\u` escapes, which a JSON reader turns back into the same characters |
+| A name or path that is not valid UTF-8, in the same JSON | An array of numbers where a string belongs | Always a string, with U+FFFD for each byte that is not UTF-8. Such a path [does not name its file exactly](#results) |
+| The same in `SUMMARY.md` | Written as it came, which made the file invalid UTF-8 | U+FFFD, as in the JSON |
 | `devices` with a host such as `@pi` or `pi@` in `~/.ssh/config` or `ssh_hosts` | Listed, though ssh cannot reach it | Left out, and stderr says how many were |
 | `engines` and `compare` with a manifest that has a NUL byte in a string or an empty `bin.*` path | Took the manifest | Exits with `2`, and names the file and line |
 | A `config.toml`, a directory of models, or `~/.config/zzzbench/engines/` that you may not read | Taken for a missing one | Reported on stderr. `models` exits with `2` for the first, `engines` and `compare` for the last |
 | `engines` and `compare` with an `--engine-dir` or a manifest that cannot be read | The name of an error, as in `engine discovery failed: FileNotFound` | Names the directory or file |
+| The dashboard's status line when `adb` fails to put a model on a phone | The name of an error, as in `model sync failed: AdbCommandFailed` | What `adb` said, as in `model sync failed: No space left on device`. stderr has the whole line |
+| A model that is on the device when the [upload record](#results) cannot be written | Refused, as in `model sync failed: AccessDenied`; `--model` exited with `2` | Used, and stderr names the record |
 | What the device picker says of a host with a very long name | Nothing | Shortens the name |
 | The live comparison, and the progress of a model upload | Long names and narrow terminals wrapped their rows | Names are cut to the row; on a narrow terminal the comparison closes up its columns and leaves out words, never part of a number |
 
@@ -431,6 +452,11 @@ and a `SUMMARY.md`. It has a directory of its own, named for the time in UTC and
 the run, with `-2` and so on after it if that name is taken. Receipts can contain
 local paths, device identifiers, and configuration; review them before sharing.
 
+A file's or device's name need not be valid UTF-8. The JSON files of a receipt, its
+`SUMMARY.md`, and the `--json` of every command have U+FFFD in place of each byte
+that is not, so a path with that character in it does not name its file exactly.
+The engines themselves always get the path unchanged.
+
 A comparison that cannot save all of its receipt still runs and prints its
 numbers. stderr names what is missing after them, and also before the first run
 when it is the directory or the plan, so you can stop a long comparison early.
@@ -438,7 +464,8 @@ when it is the directory or the plan, so you can stop a long comparison early.
 
 The upload record lets later runs check a model's size instead of a full
 on-device checksum. Deleting it is safe: the next run verifies by checksum and
-skips unchanged uploads.
+skips unchanged uploads. When it cannot be written, as on a full disk, stderr says
+so and the model is used all the same.
 
 ## Exit Codes
 
@@ -451,7 +478,8 @@ skips unchanged uploads.
 
 When `devices`, `models`, or `engines` exits with `2`, the reason is on stderr and
 stdout stays empty, so a script never reads part of a list. `compare` exits with
-`0` once it prints a result; check the result for repetitions that failed or were
-void. That holds even if its [receipt](#results) could not be saved: a script
-that needs the evidence should check that `result.json` is there, and stderr for
-anything else that is missing. [`ssh check`](#check-an-ssh-host) lists what each code means for its cases.
+`0` once it prints a result; check the result for repetitions that failed, were
+void, or were not run. That holds even if its [receipt](#results) could not be
+saved: a script that needs the evidence should check that `result.json` is there,
+and stderr for anything else that is missing. [`ssh check`](#check-an-ssh-host)
+lists what each code means for its cases.

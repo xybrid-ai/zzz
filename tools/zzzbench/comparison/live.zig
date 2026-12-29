@@ -57,7 +57,7 @@ pub const LiveComparison = struct {
         self.view.reps = plan.policy.reps;
         self.view.stat = plan.policy.stat.label();
         self.view.threads = plan.policy.threads;
-        self.view.n_prompt = plan.policy.n_prompt;
+        self.view.n_prompt = plan.policy.promptTokens();
         self.view.n_generate = plan.policy.n_generate;
         self.view.arm_count = @min(plan.arms.len, comparison_screen.max_arms);
         self.showReceipt();
@@ -65,9 +65,7 @@ pub const LiveComparison = struct {
             @as(usize, if (plan.policy.warmup) 1 else 0);
         for (plan.arms[0..self.view.arm_count], 0..) |arm, index| {
             self.view.arms[index] = .{
-                .id = arm.id,
                 .label = arm.label,
-                .fidelity = @tagName(arm.fidelity),
                 .cell_count = @min(cells, comparison_screen.max_cells),
             };
         }
@@ -125,6 +123,7 @@ pub const LiveComparison = struct {
         self.view.live = null;
         self.showReceipt();
         for (result.arms, 0..) |arm, index| {
+            if (arm.notRun().len > 0 and !self.stop) self.view.probe_lost = true;
             if (index >= self.view.arm_count) break;
             self.view.arms[index].metrics = arm.metrics;
         }
@@ -225,6 +224,44 @@ test "the finished screen is byte for byte what it has been" {
     defer out.deinit();
     try comparison_screen.draw(view, .{ .cols = 100, .rows = 30, .content_w = 92 }, &out.writer);
     try testing.expectEqualStrings(@embedFile("../testdata/comparison-screen.golden"), out.written());
+}
+
+test "the screen of a text prompt does not give a prompt length that is not used" {
+    var receipt: receipt_mod.Receipt = .{ .gpa = testing.allocator, .io = testing.io, .root = "", .engine_ids = &.{} };
+    var plan = fixture.plan;
+    plan.policy.prompt_kind = .text;
+    var live: LiveComparison = .{ .io = testing.io, .receipt = &receipt };
+    live.seed(plan);
+    // The usual width, and the least the layout is drawn for: that has no room
+    // for the generated tokens.
+    for ([_]u16{ 100, 56 }, [_][]const u8{ "4 threads, text prompt, tg32\x1b", "4 threads, text prompt\x1b" }) |cols, expected| {
+        var out: std.Io.Writer.Allocating = .init(testing.allocator);
+        defer out.deinit();
+        try comparison_screen.draw(live.snapshot(), .{ .cols = cols, .rows = 30, .content_w = cols - 5 }, &out.writer);
+        errdefer std.debug.print("{d} columns\n{s}\n", .{ cols, out.written() });
+        try testing.expect(std.mem.indexOf(u8, out.written(), expected) != null);
+        try testing.expectEqual(null, std.mem.indexOf(u8, out.written(), "pp128"));
+    }
+}
+
+test "the finished screen says that the probe was lost, unless the operator had stopped the run" {
+    var receipt: receipt_mod.Receipt = .{ .gpa = testing.allocator, .io = testing.io, .root = "", .engine_ids = &.{} };
+    const Case = struct { result: result_mod.Result, stopped: bool, lost: bool };
+    for ([_]Case{
+        .{ .result = fixture.cut_short, .stopped = false, .lost = true },
+        .{ .result = fixture.cut_short, .stopped = true, .lost = false },
+        .{ .result = fixture.result, .stopped = false, .lost = false },
+    }) |case| {
+        var live: LiveComparison = .{ .io = testing.io, .receipt = &receipt };
+        live.seed(fixture.plan);
+        if (case.stopped) live.requestStop();
+        live.markDone(case.result);
+        var out: std.Io.Writer.Allocating = .init(testing.allocator);
+        defer out.deinit();
+        try comparison_screen.draw(live.snapshot(), .{ .cols = 100, .rows = 30, .content_w = 92 }, &out.writer);
+        errdefer std.debug.print("{s}\n", .{out.written()});
+        try testing.expectEqual(case.lost, std.mem.indexOf(u8, out.written(), "ended early: the probe was lost") != null);
+    }
 }
 
 test "a run's screen says from its start that the receipt is lost, and nothing while it is not" {

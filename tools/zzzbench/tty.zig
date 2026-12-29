@@ -146,6 +146,62 @@ pub const JsonEscaper = struct {
     }
 };
 
+/// `json.write` for a value with text in it that this program did not write:
+/// each text is a string, whatever its bytes are. `std.json` turns one that is
+/// not valid UTF-8 into an array of numbers, and a reader that expects a name
+/// fails on that. What `Utf8Pieces` replaces is lost, so a path read back from
+/// the JSON may not name its file.
+pub fn writeJson(json: *std.json.Stringify, value: anytype) std.json.Stringify.Error!void {
+    switch (@typeInfo(@TypeOf(value))) {
+        .optional => if (value) |present| try writeJson(json, present) else try json.write(null),
+        .@"struct" => |info| {
+            try json.beginObject();
+            inline for (info.fields) |field| {
+                try json.objectField(field.name);
+                try writeJson(json, @field(value, field.name));
+            }
+            try json.endObject();
+        },
+        .pointer => |pointer| {
+            comptime std.debug.assert(pointer.size == .slice);
+            if (pointer.child == u8) return writeJsonText(json, value);
+            try json.beginArray();
+            for (value) |item| try writeJson(json, item);
+            try json.endArray();
+        },
+        else => try json.write(value),
+    }
+}
+
+fn writeJsonText(json: *std.json.Stringify, text: []const u8) std.json.Stringify.Error!void {
+    try json.beginWriteRaw();
+    try json.writer.writeByte('"');
+    var pieces: Utf8Pieces = .{ .rest = text };
+    while (pieces.next()) |piece| try std.json.Stringify.encodeJsonStringChars(piece, json.options, json.writer);
+    try json.writer.writeByte('"');
+    json.endWriteRaw();
+}
+
+/// Text this program did not write, as pieces of valid UTF-8, for a file whose
+/// readers take nothing else. A piece holds whole characters, or is U+FFFD in
+/// place of one byte that belongs to none. Borrows the text.
+pub const Utf8Pieces = struct {
+    rest: []const u8,
+
+    pub fn next(self: *Utf8Pieces) ?[]const u8 {
+        if (self.rest.len == 0) return null;
+        var end: usize = 0;
+        while (end < self.rest.len) {
+            const len = std.unicode.utf8ByteSequenceLength(self.rest[end]) catch break;
+            if (len > self.rest.len - end) break;
+            _ = std.unicode.utf8Decode(self.rest[end..][0..len]) catch break;
+            end += len;
+        }
+        defer self.rest = self.rest[@max(end, 1)..];
+        return if (end > 0) self.rest[0..end] else "\u{fffd}";
+    }
+};
+
 /// Text this program did not write, for `{f}` in a line for the terminal:
 /// bytes the terminal would act on come out as `?`. Borrows `text`.
 pub fn safe(text: []const u8) std.fmt.Alt([]const u8, writeSafe) {
@@ -219,6 +275,46 @@ fn writeFd(fd: std.posix.fd_t, bytes: []const u8) !void {
         if (n == 0) return error.WriteFailed;
         written += n;
     }
+}
+
+fn expectJson(expected: []const u8, value: anytype) !void {
+    var buf: [512]u8 = undefined;
+    var writer: std.Io.Writer = .fixed(&buf);
+    var escaper: JsonEscaper = .{ .out = &writer };
+    var json: std.json.Stringify = .{ .writer = &escaper.interface };
+    try writeJson(&json, value);
+    try std.testing.expectEqualStrings(expected, writer.buffered());
+}
+
+test "text in JSON is a string, with U+FFFD for each byte that is not UTF-8" {
+    const Case = struct { text: []const u8, json: []const u8 };
+    for ([_]Case{
+        .{ .text = "", .json = "\"\"" },
+        .{ .text = "42°C \u{1f07f}", .json = "\"42°C \u{1f07f}\"" },
+        // Alone, at both ends, and between what JSON escapes.
+        .{ .text = "\xff", .json = "\"\u{fffd}\"" },
+        .{ .text = "\xe9t\xe9", .json = "\"\u{fffd}t\u{fffd}\"" },
+        .{ .text = "a\"\xc3\"\\\x1b\u{9b}", .json = "\"a\\\"\u{fffd}\\\"\\\\\\u001b\\u009b\"" },
+        // The end of a longer character, which has two bytes of it.
+        .{ .text = "42\xe2\x82", .json = "\"42\u{fffd}\u{fffd}\"" },
+        // A C1 control as one byte is no character, whatever is before it.
+        .{ .text = "\xc3\xa9\x9b", .json = "\"é\u{fffd}\"" },
+        // An overlong slash, and half of a surrogate pair.
+        .{ .text = "\xc0\xaf", .json = "\"\u{fffd}\u{fffd}\"" },
+        .{ .text = "\xed\xa0\x80", .json = "\"\u{fffd}\u{fffd}\u{fffd}\"" },
+    }) |case| try expectJson(case.json, case.text);
+}
+
+test "every text in a value is a string, and the rest is as std.json has it" {
+    const Value = struct { name: []const u8, paths: []const []const u8, note: ?[]const u8, kind: enum { one, two }, rate: ?f64 };
+    try expectJson(
+        "{\"name\":\"a\u{fffd}\",\"paths\":[\"b\",\"\u{fffd}\"],\"note\":null,\"kind\":\"two\",\"rate\":2.5}",
+        Value{ .name = "a\xff", .paths = &.{ "b", "\xff" }, .note = null, .kind = .two, .rate = 2.5 },
+    );
+    try expectJson(
+        "{\"name\":\"\",\"paths\":[],\"note\":\"\\n\u{fffd}\",\"kind\":\"one\",\"rate\":null}",
+        Value{ .name = "", .paths = &.{}, .note = "\n\xff", .kind = .one, .rate = null },
+    );
 }
 
 fn expectSaid(expected: []const u8, comptime fmt: []const u8, args: anytype) !void {

@@ -239,8 +239,8 @@ pub const usage =
     \\  --compare NAME:RATE               Known tok/s to show beside the engine's
     \\
     \\Compare (`compare`, or the dashboard with --vs):
-    \\  --vs ID[,ID...]                   Engines measured against zzz
-    \\  --reps N                          Measured repetitions per engine (default 3)
+    \\  --vs ID[,ID...]                   Engines measured against zzz, up to four
+    \\  --reps N                          Measured repetitions per engine, 1 to 16 (default 3)
     \\  --stat mean|best                  How repetitions become one number (default mean)
     \\  --engine-dir DIR                  Additional adapter manifest directory, also for `engines`
     \\
@@ -376,8 +376,8 @@ pub const Diagnostic = union(enum) {
     logo_has_no_plate: []const u8,
     bad_logo_at: []const u8,
     bad_multi: []const u8,
-    bad_positive_integer: struct { flag: []const u8, value: []const u8 },
-    bad_reps: []const u8,
+    /// Not a number from 1 to `max`.
+    bad_number: struct { flag: Flag, value: []const u8, max: u32 },
     bad_kernel: []const u8,
     too_many_engine_dirs: usize,
     too_many_comparators: usize,
@@ -502,11 +502,10 @@ pub const Diagnostic = union(enum) {
                 .{tty.safe(s)},
             ),
             .duplicate_comparator => |s| try w.print("zzzbench: --vs '{f}' named twice — one arm per engine\n", .{tty.safe(s)}),
-            .bad_positive_integer => |bad| try w.print(
-                "zzzbench: {s} requires a positive integer (got '{f}')\n",
-                .{ bad.flag, tty.safe(bad.value) },
+            .bad_number => |bad| try w.print(
+                "zzzbench: {s} takes a number from 1 to {d} (got '{f}')\n",
+                .{ @tagName(bad.flag), bad.max, tty.safe(bad.value) },
             ),
-            .bad_reps => |s| try w.print("zzzbench: --reps takes a number from 1 to {d} (got '{f}')\n", .{ comparison.reps_max, tty.safe(s) }),
         }
     }
 };
@@ -733,9 +732,9 @@ const Given = struct {
                     return refuse(diag, .{ .too_many_probes = max_peers });
             },
             .@"--model" => dashboard.model = value,
-            .@"--threads" => workload.threads = try positive(flag, value, diag),
-            .@"--n-prompt-tokens" => workload.n_prompt = try positive(flag, value, diag),
-            .@"--n-generate-tokens" => workload.n_generate = try positive(flag, value, diag),
+            .@"--threads" => workload.threads = try number(u32, flag, value, std.math.maxInt(u32), diag),
+            .@"--n-prompt-tokens" => workload.n_prompt = try number(u32, flag, value, std.math.maxInt(u32), diag),
+            .@"--n-generate-tokens" => workload.n_generate = try number(u32, flag, value, std.math.maxInt(u32), diag),
             .@"--prompt" => workload.prompt = value,
             .@"--kernel" => workload.kernel = run_policy.Kernel.parse(value) orelse return refuse(diag, .{ .bad_kernel = value }),
             .@"--engine-bin" => dashboard.engine_bin = value,
@@ -754,11 +753,7 @@ const Given = struct {
             .@"--logo-at" => dashboard.logo_at = std.meta.stringToEnum(LogoAt, value) orelse return refuse(diag, .{ .bad_logo_at = value }),
             .@"--credit" => dashboard.credit = value,
             .@"--vs" => try self.addComparators(value, diag),
-            .@"--reps" => {
-                const reps = parsePositive(value) orelse 0;
-                if (reps == 0 or reps > comparison.reps_max) return refuse(diag, .{ .bad_reps = value });
-                self.reps = @intCast(reps);
-            },
+            .@"--reps" => self.reps = try number(u8, flag, value, comparison.reps_max, diag),
             .@"--stat" => self.stat = comparison.Stat.parse(value) orelse return refuse(diag, .{ .bad_stat = value }),
             .@"--engine-dir" => self.engine_dirs.append(value) catch return refuse(diag, .{ .too_many_engine_dirs = max_engine_dirs }),
             .@"--json" => self.json = true,
@@ -841,13 +836,11 @@ const Given = struct {
     }
 };
 
-fn positive(flag: Flag, value: []const u8, diag: *Diagnostic) Refused!u32 {
-    return parsePositive(value) orelse refuse(diag, .{ .bad_positive_integer = .{ .flag = @tagName(flag), .value = value } });
-}
-
-fn parsePositive(value: []const u8) ?u32 {
-    const parsed = std.fmt.parseInt(u32, value, 10) catch return null;
-    return if (parsed > 0) parsed else null;
+/// The number `value` is, from 1 to `max`.
+fn number(comptime T: type, flag: Flag, value: []const u8, max: T, diag: *Diagnostic) Refused!T {
+    const parsed = std.fmt.parseInt(T, value, 10) catch 0;
+    if (parsed == 0 or parsed > max) return refuse(diag, .{ .bad_number = .{ .flag = flag, .value = value, .max = max } });
+    return parsed;
 }
 
 fn parseForTest(args: []const []const u8) Refused!Command {
@@ -924,6 +917,12 @@ test "every option in the help text is one the parser accepts" {
         checked += 1;
     }
     try std.testing.expect(checked >= 15);
+}
+
+test "the help text names the limits of --reps and --vs" {
+    try std.testing.expect(std.mem.indexOf(u8, usage, std.fmt.comptimePrint("per engine, 1 to {d} (default 3)\n", .{comparison.reps_max})) != null);
+    try std.testing.expectEqual(4, max_comparators);
+    try std.testing.expect(std.mem.indexOf(u8, usage, "against zzz, up to four\n") != null);
 }
 
 test "each command takes the flags it reads and refuses every other" {
@@ -1229,7 +1228,10 @@ test "a refusal names the flag and what takes it, or what to type instead" {
         .{ .args = &.{ "zzzbench", "compare", "--model", "m" }, .line = "zzzbench compare: --vs ID is required, e.g. --vs llamacpp\n" },
         .{ .args = &.{ "zzzbench", "compare", "--reps", "17" }, .line = "zzzbench: --reps takes a number from 1 to 16 (got '17')\n" },
         .{ .args = &.{ "zzzbench", "--devices", "pixel", "--all" }, .line = "zzzbench: --devices names the devices to open and --all opens every one; use one of them\n" },
-        .{ .args = &.{ "zzzbench", "--threads", "0" }, .line = "zzzbench: --threads requires a positive integer (got '0')\n" },
+        .{ .args = &.{ "zzzbench", "--threads", "0" }, .line = "zzzbench: --threads takes a number from 1 to 4294967295 (got '0')\n" },
+        .{ .args = &.{ "zzzbench", "--threads", "four" }, .line = "zzzbench: --threads takes a number from 1 to 4294967295 (got 'four')\n" },
+        .{ .args = &.{ "zzzbench", "--n-prompt-tokens", "4294967296" }, .line = "zzzbench: --n-prompt-tokens takes a number from 1 to 4294967295 (got '4294967296')\n" },
+        .{ .args = &.{ "zzzbench", "--n-generate-tokens", "99999999999999999999" }, .line = "zzzbench: --n-generate-tokens takes a number from 1 to 4294967295 (got '99999999999999999999')\n" },
     }) |case| {
         try std.testing.expectEqualStrings(case.line, try std.fmt.bufPrint(&buf, "{f}", .{try refusalOf(case.args)}));
     }
@@ -1533,7 +1535,21 @@ test "--reps is refused outside its limits, and the message names them" {
         try std.testing.expectEqual(case[1], command.comparison_screen.reps);
     }
     for ([_][]const u8{ "0", "17", "257", "4294967297", "-1", "two", "" }) |reps| {
-        try std.testing.expectEqualStrings(reps, (try refusalOf(&.{ "zzzbench", "compare", "--reps", reps })).bad_reps);
+        const refused = (try refusalOf(&.{ "zzzbench", "compare", "--reps", reps })).bad_number;
+        try std.testing.expectEqualStrings(reps, refused.value);
+        try std.testing.expectEqual(16, refused.max);
+    }
+}
+
+test "threads and token counts are taken up to the largest there can be, and refused past it" {
+    for ([_][]const u8{ "--threads", "--n-prompt-tokens", "--n-generate-tokens" }, 0..) |flag, index| {
+        const workload = (try dashboardFor(&.{ "zzzbench", flag, "4294967295" })).workload;
+        try std.testing.expectEqual(4294967295, ([_]u32{ workload.threads orelse 0, workload.n_prompt, workload.n_generate })[index]);
+        for ([_][]const u8{ "0", "4294967296", "-1", "1.5", "" }) |value| {
+            const refused = (try refusalOf(&.{ "zzzbench", flag, value })).bad_number;
+            try std.testing.expectEqualStrings(flag, @tagName(refused.flag));
+            try std.testing.expectEqualStrings(value, refused.value);
+        }
     }
 }
 

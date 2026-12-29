@@ -162,7 +162,7 @@ pub fn interactive(allocator: std.mem.Allocator, candidates: []device.Candidate,
             }
             continue;
         }
-        var input: [32]u8 = undefined;
+        var input: [keys.read_max]u8 = undefined;
         const n = try std.posix.read(std.posix.STDIN_FILENO, &input);
         if (n == 0) return error.SelectionCancelled;
         var burst: keys.Iterator = .{ .bytes = input[0..n] };
@@ -206,7 +206,7 @@ pub fn compare(allocator: std.mem.Allocator, candidates: []device.Candidate, ini
             if (picker.tick() == .launch) return picker.selection;
             continue;
         }
-        var input: [32]u8 = undefined;
+        var input: [keys.read_max]u8 = undefined;
         const n = try std.posix.read(std.posix.STDIN_FILENO, &input);
         if (n == 0) return error.SelectionCancelled;
         var burst: keys.Iterator = .{ .bytes = input[0..n] };

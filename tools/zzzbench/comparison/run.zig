@@ -7,7 +7,8 @@
 //! 2. **Round-major rotating order.** Every engine runs once in a round, so a
 //!    device that slows down over a session slows all of them.
 //! 3. **No aggregate from a partial sample.** After a failed repetition the
-//!    others still run, for diagnosis, but its engine gets no number.
+//!    others still run, for diagnosis, but its engine gets no number. A lost
+//!    probe ends the comparison, since nothing can run after it.
 
 const std = @import("std");
 const proto = @import("proto");
@@ -39,6 +40,10 @@ pub const Invocation = struct {
 /// A repetition is over when `execute` returns. Its sink can still be called,
 /// from the same thread, while the comparison's arena lives; the bytes are
 /// dropped.
+///
+/// An error of `execute` says that no other repetition can run on the
+/// transport either, except for `error.RequestTooLarge`, which is about the
+/// one request. `error.OutOfMemory` is the comparison's own.
 pub const Transport = struct {
     context: *anyopaque,
     execute: *const fn (
@@ -141,10 +146,12 @@ pub fn execute(
                 if (watch.stop_requested(watch.context)) break :rounds;
                 watch.started(watch.context, invocation);
             }
-            const repetition = try runOnce(gpa, arena, parse_buffer, plan, arm, invocation, transport, recorder);
+            var probe_lost = false;
+            const repetition = try runOnce(gpa, arena, parse_buffer, plan, arm, invocation, transport, recorder, &probe_lost);
             arms[index].repetitions[written[index]] = repetition;
             written[index] += 1;
             if (recorder) |watch| watch.finished(watch.context, invocation, repetition);
+            if (probe_lost) break :rounds;
         }
     }
 
@@ -169,6 +176,7 @@ fn runOnce(
     invocation: Invocation,
     transport: Transport,
     recorder: ?Recorder,
+    probe_lost: *bool,
 ) !result_mod.Repetition {
     var parser: engine_parser.Parser = .init(arm.parser, arm.metrics, .{
         .n_prompt = plan.policy.n_prompt,
@@ -186,13 +194,14 @@ fn runOnce(
     defer feed.parser = null;
     const outcome = transport.execute(transport.context, invocation, feed.sink()) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
-        // The probe went away or stopped answering, which is not the engine's
-        // failure.
-        else => return .{
-            .round = invocation.round,
-            .measured = invocation.round > 0,
-            .failure = .transport,
-            .reason = "transport",
+        else => {
+            probe_lost.* = err != error.RequestTooLarge;
+            return .{
+                .round = invocation.round,
+                .measured = invocation.round > 0,
+                .failure = .transport,
+                .reason = @errorName(err),
+            };
         },
     };
 
@@ -987,7 +996,82 @@ test "a repetition whose output did not arrive whole is void and says so in the 
     try testing.expect(std.mem.indexOf(u8, output.written(), "\"reason\": \"output chunks missing, repeated or out of order\"") != null);
 }
 
-test "running out of memory ends the comparison; a lost probe only fails its repetition" {
+/// Fails the call numbered `fail_at`, from 0, and answers every other.
+const FailingOnce = struct {
+    err: anyerror,
+    fail_at: usize,
+    calls: usize = 0,
+    finished_count: usize = 0,
+
+    fn transport(self: *FailingOnce) Transport {
+        return .{ .context = self, .execute = FailingOnce.execute };
+    }
+
+    fn recorder(self: *FailingOnce) Recorder {
+        return .{ .context = self, .finished = finished };
+    }
+
+    fn execute(context: *anyopaque, _: Invocation, sink: exec_client.Sink) anyerror!exec_client.Outcome {
+        const self: *FailingOnce = @ptrCast(@alignCast(context));
+        defer self.calls += 1;
+        if (self.calls == self.fail_at) return self.err;
+        sink.write(sink.context, .stdout, "{\"prefill_tps\": 100, \"decode_tps\": 50}");
+        return .{ .kind = .exited, .reason = .none };
+    }
+
+    fn finished(context: *anyopaque, _: Invocation, _: result_mod.Repetition) void {
+        const self: *FailingOnce = @ptrCast(@alignCast(context));
+        self.finished_count += 1;
+    }
+};
+
+test "after the probe is lost no repetition waits for it, and the result says what lost it" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const plan = testPlan(.{ .reps = 2, .warmup = true });
+    // In the first run, in one between others, and in the last of the six.
+    for ([_]anyerror{ error.ClientDeadline, error.ProbeGone, error.Desync }) |err| for ([_]usize{ 0, 3, 5 }) |fail_at| {
+        errdefer std.debug.print("{t} in run {d}\n", .{ err, fail_at });
+        var probe: FailingOnce = .{ .err = err, .fail_at = fail_at };
+        const result = try execute(testing.allocator, arena.allocator(), plan, probe.transport(), probe.recorder());
+        try testing.expectEqual(fail_at + 1, probe.calls);
+        try testing.expectEqual(probe.calls, probe.finished_count);
+        var counts: std.EnumArray(result_mod.Failure, usize) = .initFill(0);
+        for (result.arms) |arm| {
+            try testing.expect(!arm.complete or fail_at == 5);
+            for (arm.repetitions) |repetition| {
+                counts.getPtr(repetition.failure).* += 1;
+                switch (repetition.failure) {
+                    .transport => try testing.expectEqualStrings(@errorName(err), repetition.reason),
+                    .not_run => try testing.expectEqualStrings("not run", repetition.reason),
+                    else => try testing.expect(repetition.valid()),
+                }
+            }
+        }
+        try testing.expectEqual(1, counts.get(.transport));
+        try testing.expectEqual(5 - fail_at, counts.get(.not_run));
+
+        var output: std.Io.Writer.Allocating = .init(arena.allocator());
+        try json_mod.writeResult(&output.writer, result);
+        const reason = try std.fmt.allocPrint(arena.allocator(), "\"failure\": \"transport\",\n          \"reason\": \"{t}\"", .{err});
+        try testing.expectEqual(1, std.mem.count(u8, output.written(), reason));
+        try testing.expectEqual(5 - fail_at, std.mem.count(u8, output.written(), "\"failure\": \"not_run\""));
+    };
+}
+
+test "a request too large for the probe costs its own repetition and no other" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    var probe: FailingOnce = .{ .err = error.RequestTooLarge, .fail_at = 2 };
+    const result = try execute(testing.allocator, arena.allocator(), testPlan(.{ .reps = 2, .warmup = true }), probe.transport(), null);
+    try testing.expectEqual(6, probe.calls);
+    try testing.expectEqual(result_mod.Failure.transport, result.arms[0].repetitions[1].failure);
+    try testing.expectEqualStrings("RequestTooLarge", result.arms[0].repetitions[1].reason);
+    try testing.expect(result.arms[0].repetitions[2].valid());
+    try testing.expect(result.arms[1].complete);
+}
+
+test "running out of memory ends the comparison without a result, and a lost probe with one" {
     const Broken = struct {
         fn execute(context: *anyopaque, _: Invocation, _: exec_client.Sink) anyerror!exec_client.Outcome {
             const err: *const anyerror = @ptrCast(@alignCast(context));

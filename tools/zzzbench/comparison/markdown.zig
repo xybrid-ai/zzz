@@ -7,6 +7,8 @@ const bars = @import("recap_bars");
 const proto = @import("proto");
 
 const result_mod = @import("result.zig");
+const table = @import("table.zig");
+const tty = @import("../tty.zig");
 
 /// What the receipt this report goes into does not hold in full, so that the
 /// report does not send its reader there.
@@ -20,12 +22,12 @@ pub fn write(out: *std.Io.Writer, result: result_mod.Result, missing: Missing) s
     try out.print("\n\nRun: `{x}`. {d} measured repetitions per engine; statistic: {s}. ", .{
         result.run_id, result.policy.reps, result.policy.stat.label(),
     });
-    try out.print("Warm-up: {s}. {d} threads, {d} prompt tokens, {d} generated tokens.\n\n", .{
+    try out.print("Warm-up: {s}. {d} threads, ", .{
         if (result.policy.warmup) "recorded and excluded" else "disabled",
         result.policy.threads,
-        result.policy.n_prompt,
-        result.policy.n_generate,
     });
+    if (result.policy.promptTokens()) |count| try out.print("{d} prompt tokens", .{count}) else try out.writeAll("a text prompt");
+    try out.print(", {d} generated tokens.\n\n", .{result.policy.n_generate});
     try conditions(out, result);
     try out.print("Commands, environment and available file digests: {s}. ", .{
         if (missing.plan) "not saved" else "[plan.json](plan.json)",
@@ -176,11 +178,18 @@ fn failures(out: *std.Io.Writer, result: result_mod.Result) !void {
             if (rep.failure == .none) continue;
             try out.writeAll("- ");
             try markdown(out, arm.label);
+            if (rep.failure == .not_run) {
+                try out.writeByte(' ');
+                try table.writeNotRun(out, arm.notRun());
+                try out.writeAll(".\n");
+                break;
+            }
             try out.print(" {s} {d}: {s}; reason ", .{
                 if (rep.measured) "round" else "warm-up", rep.round, rep.failure.label(),
             });
             try markdown(out, rep.reason);
-            try out.print("; exit {d}.\n", .{rep.exit_code});
+            if (rep.failure != .transport) try out.print("; exit {d}", .{rep.exit_code});
+            try out.writeAll(".\n");
         }
     }
     try out.writeByte('\n');
@@ -204,7 +213,8 @@ fn chart(out: *std.Io.Writer, result: result_mod.Result, phase: result_mod.Phase
 }
 
 fn markdown(out: *std.Io.Writer, text: []const u8) !void {
-    for (text) |byte| switch (byte) {
+    var pieces: tty.Utf8Pieces = .{ .rest = text };
+    while (pieces.next()) |piece| for (piece) |byte| switch (byte) {
         0...31, 127 => try out.writeByte(' '),
         '&' => try out.writeAll("&amp;"),
         '<' => try out.writeAll("&lt;"),
@@ -249,12 +259,62 @@ test "report escapes metadata and preserves failed results without invented rate
     try std.testing.expect(std.mem.indexOf(u8, out.written(), "```text") == null);
 }
 
+test "a report is valid UTF-8 whatever the names in it are" {
+    const cut = "Pi \xc3";
+    var reps = [_]result_mod.Repetition{.{ .round = 1, .measured = true, .failure = .rejected, .reason = cut }};
+    var arms = [_]result_mod.ArmResult{.{
+        .id = "other",
+        .label = cut ++ "|\xff",
+        .fidelity = .summary,
+        .repetitions = &reps,
+        .metrics = .initFill(.{ .ratio_reason = cut }),
+    }};
+    var out = std.Io.Writer.Allocating.init(std.testing.allocator);
+    defer out.deinit();
+    try write(&out.writer, .{ .run_id = 1, .device = cut, .model_path = "/models/caf\xe9_1.gguf", .model_sha256 = "", .policy = .{}, .arms = &arms }, .{});
+    try std.testing.expect(std.unicode.utf8ValidateSlice(out.written()));
+    for ([_][]const u8{
+        "Device: Pi \u{fffd}\n",
+        "Model: /models/caf\u{fffd}\\_1.gguf\n",
+        "| Pi \u{fffd}\\|\u{fffd} | Prompt processing | — | Pi \u{fffd} |",
+        "round 1: rejected; reason Pi \u{fffd};",
+    }) |line| try std.testing.expect(std.mem.indexOf(u8, out.written(), line) != null);
+}
+
 test "a report is byte for byte what it has been" {
     const fixture = @import("fixture.zig");
     var out: std.Io.Writer.Allocating = .init(std.testing.allocator);
     defer out.deinit();
     try write(&out.writer, fixture.result, .{});
     try std.testing.expectEqualStrings(@embedFile("../testdata/comparison-summary.md"), out.written());
+}
+
+test "a report of a comparison cut short says what ended it, and what each engine did not run in one line" {
+    const fixture = @import("fixture.zig");
+    var out: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer out.deinit();
+    try write(&out.writer, fixture.cut_short, .{});
+    try std.testing.expect(std.mem.indexOf(u8, out.written(),
+        \\
+        \\- zzz rounds 1 to 2: not run.
+        \\- llama.cpp warm-up 0: transport; reason ClientDeadline.
+        \\- llama.cpp rounds 1 to 2: not run.
+        \\- Other \| engine warm-up and rounds 1 to 2: not run.
+        \\
+        \\
+    ) != null);
+}
+
+test "a report of a text prompt does not give a prompt length that was not used" {
+    const fixture = @import("fixture.zig");
+    var out: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer out.deinit();
+    var result = fixture.result;
+    result.policy.prompt_kind = .text;
+    try write(&out.writer, result, .{});
+    const expected = try std.mem.replaceOwned(u8, std.testing.allocator, @embedFile("../testdata/comparison-summary.md"), " 128 prompt tokens,", " a text prompt,");
+    defer std.testing.allocator.free(expected);
+    try std.testing.expectEqualStrings(expected, out.written());
 }
 
 test "a report does not send its reader to what was not saved" {

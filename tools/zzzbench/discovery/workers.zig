@@ -18,10 +18,11 @@ pub const Error = error{ OutOfMemory, Canceled };
 /// Call `work(context, index)` for every index below `count`, taken in
 /// order, at most `max_workers` calls at a time. Every call has ended when
 /// this returns, cancelled or not. `work` stores its own result by index;
-/// its first failure is this function's, and no index is taken after it.
-/// `context` is shared by the workers: whatever it points to must stand
-/// being used from several threads. An `io` without concurrency runs the
-/// calls here, one after another.
+/// its first failure is this function's, whatever the calls still running
+/// return, and ends the queue: a worker already on its way to an index may
+/// take that one, and no other. `context` is shared by the workers: whatever
+/// it points to must stand being used from several threads. An `io` without
+/// concurrency runs the calls here, one after another.
 pub fn forEach(
     io: std.Io,
     count: usize,
@@ -32,20 +33,15 @@ pub fn forEach(
         context: @TypeOf(context),
         count: usize,
         next: std.atomic.Value(usize) = .init(0),
-        outcome: std.atomic.Value(Outcome) = .init(.going),
-
-        const Outcome = enum(u8) { going, out_of_memory, canceled };
+        outcome: Outcome = .{},
 
         /// A group's task can report nothing but its cancellation, so
         /// `outcome` carries the failure to the caller.
         fn drain(self: *@This()) void {
-            while (self.outcome.load(.acquire) == .going) {
+            while (self.outcome.going()) {
                 const index = self.next.fetchAdd(1, .monotonic);
                 if (index >= self.count) return;
-                work(self.context, index) catch |err| self.outcome.store(switch (err) {
-                    error.OutOfMemory => .out_of_memory,
-                    error.Canceled => .canceled,
-                }, .release);
+                work(self.context, index) catch |err| self.outcome.fail(err);
             }
         }
     };
@@ -59,12 +55,35 @@ pub fn forEach(
     }
     if (started == 0) queue.drain();
     try group.await(io);
-    return switch (queue.outcome.load(.acquire)) {
-        .going => {},
-        .out_of_memory => error.OutOfMemory,
-        .canceled => error.Canceled,
-    };
+    return queue.outcome.result();
 }
+
+/// How the calls of one `forEach` went: the first failure of any thread, which
+/// later ones do not replace.
+const Outcome = struct {
+    state: std.atomic.Value(State) = .init(.going),
+
+    const State = enum(u8) { going, out_of_memory, canceled };
+
+    fn going(self: *const Outcome) bool {
+        return self.state.load(.acquire) == .going;
+    }
+
+    fn fail(self: *Outcome, err: Error) void {
+        _ = self.state.cmpxchgStrong(.going, switch (err) {
+            error.OutOfMemory => .out_of_memory,
+            error.Canceled => .canceled,
+        }, .release, .monotonic);
+    }
+
+    fn result(self: *const Outcome) Error!void {
+        return switch (self.state.load(.acquire)) {
+            .going => {},
+            .out_of_memory => error.OutOfMemory,
+            .canceled => error.Canceled,
+        };
+    }
+};
 
 /// For tests: stands where hosts are asked, and counts how many are there at
 /// once. Each visitor stays until `max_workers` are in, or everyone expected
@@ -210,6 +229,18 @@ test "a failed call is reported once those running have ended" {
     try std.testing.expectError(error.OutOfMemory, forEach(io, ended.len, Tally{ .crowd = &crowd, .ended = &ended, .fail_at = 0 }, Tally.visit));
     try std.testing.expectEqual(@as(usize, 7), crowd.left);
     try std.testing.expectEqual(@as(usize, 0), crowd.present);
+}
+
+test "of two failed calls the first is reported, whichever it is" {
+    var none: Outcome = .{};
+    try std.testing.expect(none.going());
+    try none.result();
+    for ([_][2]Error{ .{ error.OutOfMemory, error.Canceled }, .{ error.Canceled, error.OutOfMemory } }) |failures| {
+        var outcome: Outcome = .{};
+        for (failures) |err| outcome.fail(err);
+        try std.testing.expect(!outcome.going());
+        try std.testing.expectEqual(failures[0], if (outcome.result()) |_| error.NoFailure else |err| @as(anyerror, err));
+    }
 }
 
 test "cancelling the caller ends the calls running and starts none of those waiting" {
