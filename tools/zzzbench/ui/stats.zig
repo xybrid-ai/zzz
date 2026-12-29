@@ -202,7 +202,7 @@ fn writeCoreRow(lw: anytype, name: []const u8, util: f32, freq_mhz: u32, idle: b
 }
 
 /// One row (0..3) of the THERMAL column: skin + soc heat bars and the
-/// nominal / warm / throttling verdict.
+/// verdict on them.
 fn writeThermalCell(lw: anytype, row: usize, ctx: Context) !void {
     if (row == 0) {
         try lw.print(" {s}T H E R M A L{s}", .{ theme.label, theme.reset });
@@ -250,11 +250,11 @@ fn writeTempRow(lw: anytype, name: []const u8, mc: i32, lo: f32, hi: f32) !void 
 /// Warning band for the SoC sensor, in millidegrees.
 const soc_warm_mc: i32 = 74_000;
 
-/// `✓ thermals nominal` (running) or `✓ cooled — ready to run`
-/// (idle), `▲ soc warm`, `▲ thermal throttling`.
+/// `▲ thermal throttling`, else how warm the device is, as in `▲ soc warm`,
+/// else `✓ thermals nominal` (running) or `✓ cooled — ready to run` (idle).
+/// The check mark needs a reading behind it.
 fn writeThrottleVerdict(lw: anytype, ctx: Context) !void {
     const frame = ctx.frame;
-    const nominal: []const u8 = if (ctx.idle) "✓ cooled — ready to run" else "✓ thermals nominal";
     if (frame.throttling != 0) {
         try lw.print(" {s}▲ thermal throttling{s}", .{ theme.red, theme.reset });
         return;
@@ -267,15 +267,28 @@ fn writeThrottleVerdict(lw: anytype, ctx: Context) !void {
         } else if (frame.ios_thermal_state == @intFromEnum(proto.IosThermalState.fair)) {
             try lw.print(" {s}▲ running warm{s}", .{ theme.orange, theme.reset });
         } else {
-            try lw.print(" {s}{s}{s}", .{ theme.teal, nominal, theme.reset });
+            try writeNominal(lw, frame.ios_thermal_state == @intFromEnum(proto.IosThermalState.nominal), ctx.idle);
         }
         return;
     }
-    if (frame.soc_temp_mc != std.math.minInt(i32) and frame.soc_temp_mc > soc_warm_mc) {
+    const soc_read = frame.soc_temp_mc != std.math.minInt(i32);
+    if (soc_read and frame.soc_temp_mc > soc_warm_mc) {
         try lw.print(" {s}▲ soc warm{s}", .{ theme.orange, theme.reset });
-    } else {
-        try lw.print(" {s}{s}{s}", .{ theme.teal, nominal, theme.reset });
+        return;
     }
+    // A firmware that did not say whether it throttles may well be throttling.
+    const firmware_unknown = proto.linux_flag_firmware_unreadable | proto.linux_flag_firmware_read_failed;
+    try writeNominal(lw, soc_read and frame.linux_flags & firmware_unknown == 0, ctx.idle);
+}
+
+/// The verdict where nothing speaks against the device, if anything was read.
+fn writeNominal(lw: anytype, was_read: bool, idle: bool) !void {
+    if (!was_read) return lw.print(" {s}— thermals not reported{s}", .{ theme.faint, theme.reset });
+    try lw.print(" {s}{s}{s}", .{
+        theme.teal,
+        if (idle) @as([]const u8, "✓ cooled — ready to run") else "✓ thermals nominal",
+        theme.reset,
+    });
 }
 
 /// One row (0..3) of the MEMORY column: the used/total bar, then the
@@ -361,6 +374,71 @@ test "writeMemCell hides battery on the sentinel frame" {
     });
 
     try std.testing.expect(std.mem.indexOf(u8, writer.buffered(), "batt") == null);
+}
+
+test "a check mark stands only for thermals that were read" {
+    const hello: proto.Hello = .{};
+    const absent = std.math.minInt(i32);
+    const State = proto.IosThermalState;
+    const none = "— thermals not reported";
+    const good = "✓";
+    const Probe = enum { phone, mac, ios };
+    const Case = struct {
+        probes: []const Probe = &.{.phone},
+        soc_temp_mc: i32 = absent,
+        state: u8 = @intFromEnum(State.unknown),
+        throttling: u8 = 0,
+        linux_flags: u8 = 0,
+        verdict: []const u8,
+    };
+    const apple: []const Probe = &.{ .mac, .ios };
+    const unreadable = proto.linux_flag_firmware_unreadable;
+    const read_failed = proto.linux_flag_firmware_read_failed;
+    for ([_]Case{
+        .{ .probes = &.{ .phone, .mac, .ios }, .verdict = none },
+        .{ .soc_temp_mc = absent + 1, .verdict = good },
+        .{ .soc_temp_mc = 45_000, .verdict = good },
+        .{ .soc_temp_mc = soc_warm_mc, .verdict = good },
+        .{ .soc_temp_mc = soc_warm_mc + 1, .verdict = "▲ soc warm" },
+        // A firmware that would not say whether it throttles is not a clean
+        // one, and does not hide what was read.
+        .{ .soc_temp_mc = 45_000, .linux_flags = proto.linux_flag_firmware_sampled, .verdict = good },
+        .{ .soc_temp_mc = 45_000, .linux_flags = unreadable, .verdict = none },
+        .{ .soc_temp_mc = 45_000, .linux_flags = read_failed, .verdict = none },
+        .{ .soc_temp_mc = 80_000, .linux_flags = unreadable, .verdict = "▲ soc warm" },
+        .{ .soc_temp_mc = 80_000, .linux_flags = read_failed, .throttling = 1, .verdict = "▲ thermal throttling" },
+        .{ .throttling = 1, .probes = &.{ .phone, .mac, .ios }, .verdict = "▲ thermal throttling" },
+        .{ .probes = apple, .state = @intFromEnum(State.nominal), .verdict = good },
+        .{ .probes = apple, .state = @intFromEnum(State.fair), .verdict = "▲ running warm" },
+        .{ .probes = apple, .state = @intFromEnum(State.serious), .verdict = "▲ thermal pressure" },
+        .{ .probes = apple, .state = @intFromEnum(State.critical), .verdict = "▲ thermal pressure" },
+        // A state from a newer probe is one this bench does not know.
+        .{ .probes = apple, .state = @intFromEnum(State.critical) + 1, .verdict = none },
+    }) |case| {
+        for (case.probes) |probe| for ([_]bool{ true, false }) |idle| {
+            var frame = proto.sentinelFrame(0);
+            frame.soc_temp_mc = case.soc_temp_mc;
+            frame.ios_thermal_state = case.state;
+            frame.throttling = case.throttling;
+            frame.linux_flags = case.linux_flags;
+            var buf: [tui.scratch_len]u8 = undefined;
+            var writer: std.Io.Writer = .fixed(&buf);
+            try writeThermalCell(&writer, 3, .{
+                .frame = &frame,
+                .hello = &hello,
+                .hardware_info = null,
+                .ios_probe = probe == .ios,
+                .mac_probe = probe == .mac,
+                .idle = idle,
+            });
+            const text = writer.buffered();
+            errdefer std.debug.print("{t}, idle {}: {s}\n", .{ probe, idle, text });
+            try std.testing.expect(std.mem.indexOf(u8, text, case.verdict) != null);
+            const claims = std.mem.indexOf(u8, text, "nominal") != null or std.mem.indexOf(u8, text, "cooled") != null;
+            try std.testing.expectEqual(std.mem.eql(u8, case.verdict, good), claims);
+            try std.testing.expect(tui.cell.width(text) <= thermal_col_w);
+        };
+    }
 }
 
 test "a load is drawn between 0 and its display limit, or not at all" {

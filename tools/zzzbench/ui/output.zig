@@ -18,9 +18,12 @@ pub const rows: usize = text_rows + 3;
 /// columns.
 const max_line_cells: usize = 240;
 
-/// Bytes of the tail the panel looks at: every row at its widest, at the four
-/// bytes the longest code point takes.
+/// Bytes of the tail the panel looks at, as it is drawn: every row at its
+/// widest, at the four bytes the longest code point takes.
 const considered_bytes: usize = text_rows * max_line_cells * 4;
+
+/// What a tab the model wrote is drawn as.
+const tab = "    ";
 
 pub const Panel = struct {
     /// The retained tail of the run's output, borrowed for the frame.
@@ -54,7 +57,7 @@ pub fn render(canvas: *tui.Canvas, panel: Panel, content_w: usize) !void {
     // Sanitized before it is wrapped: `cell.width` counts an escape as no
     // cells, and `sanitize` turns it into a `?` that takes one.
     var clean_buf: [considered_bytes]u8 = undefined;
-    const clean = filterKeepingNewlines(&clean_buf, tail(panel.text));
+    const clean = filterKeepingLayout(&clean_buf, tail(panel.text));
 
     var lines: [text_rows][]const u8 = @splat("");
     const count = lastLines(clean, content_w, &lines);
@@ -73,31 +76,40 @@ pub fn render(canvas: *tui.Canvas, panel: Panel, content_w: usize) !void {
     }
 }
 
-/// `text` sanitized into `buf`, except for its newlines: `sanitize` replaces
-/// them like any control byte, but here they are the model's own line breaks,
-/// which `lastLines` turns into rows. What does not fit `buf` is dropped.
-fn filterKeepingNewlines(buf: []u8, text: []const u8) []const u8 {
+/// `text` sanitized into `buf`, except for the model's own layout, which
+/// `sanitize` would replace like any control byte: its line breaks, which
+/// `lastLines` turns into rows, and its tabs, which become spaces. A line can
+/// end in a carriage return too. What does not fit `buf` is dropped.
+fn filterKeepingLayout(buf: []u8, text: []const u8) []const u8 {
     var used: usize = 0;
     var rest = text;
     while (rest.len > 0 and used < buf.len) {
-        const nl = std.mem.indexOfScalar(u8, rest, '\n') orelse rest.len;
-        const clean = tui.sanitize.into(buf[used..], rest[0..nl]);
-        used += clean.len;
-        if (nl == rest.len) break;
-        if (used < buf.len) {
-            buf[used] = '\n';
-            used += 1;
-        }
-        rest = rest[nl + 1 ..];
+        const end = std.mem.indexOfAny(u8, rest, "\n\t") orelse rest.len;
+        const line_ends = end < rest.len and rest[end] == '\n';
+        const run = if (line_ends) std.mem.cutSuffix(u8, rest[0..end], "\r") orelse rest[0..end] else rest[0..end];
+        used += tui.sanitize.into(buf[used..], run).len;
+        if (end == rest.len) break;
+        const layout = if (line_ends) "\n" else tab;
+        const kept = layout[0..@min(layout.len, buf.len - used)];
+        @memcpy(buf[used..][0..kept.len], kept);
+        used += kept.len;
+        rest = rest[end + 1 ..];
     }
     return buf[0..used];
 }
 
-/// The last `considered_bytes` of `text`, advanced to a code-point
-/// boundary so the cut never lands mid-glyph.
+/// The end of `text`, of at most `considered_bytes` once its tabs are spaces:
+/// `filterKeepingLayout` drops what is too much from the end, where the newest
+/// text is. Advanced to a code-point boundary, so the cut never lands
+/// mid-glyph.
 fn tail(text: []const u8) []const u8 {
-    if (text.len <= considered_bytes) return text;
-    var start = text.len - considered_bytes;
+    var start = text.len;
+    var room = considered_bytes;
+    while (start > 0) : (start -= 1) {
+        const drawn: usize = if (text[start - 1] == '\t') tab.len else 1;
+        if (drawn > room) break;
+        room -= drawn;
+    } else return text;
     while (start < text.len and text[start] & 0xc0 == 0x80) start += 1;
     return text[start..];
 }
@@ -269,6 +281,68 @@ test "a newline the model wrote breaks a row; an escape does not survive" {
     // A `?` stands where the ESC was; the rest is text like any other.
     try std.testing.expect(std.mem.indexOf(u8, frame, "\x1b[2J") == null);
     try std.testing.expect(std.mem.indexOf(u8, frame, "first?[2Jline") != null);
+}
+
+test "tabs indent and line endings of either kind end a line" {
+    const Case = struct { text: []const u8, rows: [text_rows][]const u8 };
+    for ([_]Case{
+        .{
+            .text = "func main() {\r\n\tfmt.Println(1)\r\n}\x1b[31mx",
+            .rows = .{ "func main() {", "    fmt.Println(1)", "}?[31mx", "" },
+        },
+        .{ .text = "a\tb\t\r\n\t\tc", .rows = .{ "a    b", "        c", "", "" } },
+        // Only one return belongs to a line's end; any other moves the cursor.
+        .{ .text = "a\r\r\nb\rc\r", .rows = .{ "a?", "b?c?", "", "" } },
+        .{ .text = "\r\n\t", .rows = .{ "", "", "", "" } },
+    }) |case| {
+        var buf: [4096]u8 = undefined;
+        var out: std.Io.Writer = .fixed(&buf);
+        var canvas = tui.Canvas.init(&out, theme.margin, theme.canvas_style);
+        try render(&canvas, .{ .text = case.text, .truncated = false, .complete = true, .gap = false, .running = false }, 60);
+        var rendered = std.mem.splitScalar(u8, out.buffered(), '\n');
+        _ = rendered.next(); // the blank
+        _ = rendered.next(); // the heading
+        for (case.rows) |expected| {
+            const row = rendered.next().?;
+            const start = std.mem.indexOf(u8, row, theme.text) orelse {
+                try std.testing.expectEqualStrings(expected, "");
+                continue;
+            };
+            const text = row[start + theme.text.len ..];
+            try std.testing.expectEqualStrings(expected, text[0..std.mem.indexOfScalar(u8, text, 0x1b).?]);
+        }
+    }
+}
+
+test "the newest text is drawn however many tabs come before it" {
+    var buf: [32768]u8 = undefined;
+    for ([_][]const u8{ "\t" ** considered_bytes, "a\t" ** considered_bytes, "\t\r\n" ** considered_bytes }) |before| {
+        for ([_]usize{ 51, 195 }) |content_w| {
+            var text_buf: [4 * considered_bytes]u8 = undefined;
+            const text = try std.fmt.bufPrint(&text_buf, "{s}the last words", .{before});
+            var out: std.Io.Writer = .fixed(&buf);
+            var canvas = tui.Canvas.init(&out, theme.margin, theme.canvas_style);
+            try render(&canvas, .{ .text = text, .truncated = true, .complete = false, .gap = false, .running = true }, content_w);
+            try std.testing.expect(std.mem.indexOf(u8, out.buffered(), "the last words") != null);
+            try std.testing.expectEqual(rows, std.mem.count(u8, out.buffered(), "\n"));
+        }
+    }
+}
+
+test "the tail is as long as its buffer once the tabs are spaces" {
+    var buf: [considered_bytes]u8 = undefined;
+    const words = "x" ** considered_bytes;
+    try std.testing.expectEqualStrings("", tail(""));
+    try std.testing.expectEqual(words.len, tail(words).len);
+    try std.testing.expectEqual(words.len, tail(words ++ "x").len);
+    const tabs = "\t" ** (considered_bytes / tab.len);
+    try std.testing.expectEqual(tabs.len, tail(tabs).len);
+    try std.testing.expectEqual(tabs.len, tail(tabs ++ "\t").len);
+    try std.testing.expectEqual(considered_bytes, filterKeepingLayout(&buf, tail(tabs ++ "\t")).len);
+    // One byte too few for the tab in front.
+    try std.testing.expectEqual(tabs.len, tail(tabs ++ "x").len);
+    // A cut inside a character goes to its end.
+    try std.testing.expectEqualStrings("x" ** (considered_bytes - 1), tail("°" ++ "x" ** (considered_bytes - 1)));
 }
 
 test "the panel spends exactly the rows it advertises" {

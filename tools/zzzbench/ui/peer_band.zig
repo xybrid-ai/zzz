@@ -11,6 +11,7 @@ const engine_mod = @import("../engine.zig");
 const Peer = @import("../peer.zig").Peer;
 const run_policy = @import("../run_policy.zig");
 const stats = @import("stats.zig");
+const test_viewport = @import("test_viewport.zig");
 const theme = @import("theme.zig");
 const tty = @import("../tty.zig");
 const wire = @import("../wire.zig");
@@ -103,17 +104,20 @@ fn writeTopRow(canvas: *tui.Canvas, p: *const Peer, index: usize, content_w: usi
     try tui.cell.padTo(&lw, theme.margin + name_col + name_room);
     if (p.have_engine_report) try writeRate(&lw, p) else try writeTelemetry(&lw, p);
 
-    const chip = statusWidth(p);
+    var chip_buf: [96]u8 = undefined;
+    var chip: std.Io.Writer = .fixed(&chip_buf);
+    try writeStatus(&chip, p);
+    const chip_w = tui.cell.width(chip.buffered());
     if (p.have_engine_report) {
-        try writeDerivation(&lw, p.engine_progress, room(&lw, budget -| chip));
+        try writeDerivation(&lw, p.engine_progress, room(&lw, budget -| chip_w));
     } else {
-        try writeRam(&lw, &p.current, room(&lw, budget -| chip));
+        try writeRam(&lw, &p.current, room(&lw, budget -| chip_w));
     }
-    try writeSparkline(&lw, p, room(&lw, budget -| chip));
+    try writeSparkline(&lw, p, room(&lw, budget -| chip_w));
 
-    if (room(&lw, budget) >= chip) {
-        try tui.cell.padTo(&lw, budget - chip);
-        try writeStatus(&lw, p);
+    if (room(&lw, budget) >= chip_w) {
+        try tui.cell.padTo(&lw, budget - chip_w);
+        try lw.writeAll(chip.buffered());
     }
     try canvas.row(clip(lw.buffered(), budget));
 }
@@ -203,7 +207,8 @@ fn writeBar(lw: anytype, p: *const Peer) !void {
     });
 }
 
-/// `24.76 avg`, the run's average so far.
+/// `24.76 avg`, the run's average so far, or a dash. What a failed run got to
+/// is no result.
 fn writeRate(lw: anytype, p: *const Peer) !void {
     const progress = p.engine_progress;
     const rate = if (engine_mod.validTokS(progress.decode_tok_s))
@@ -211,7 +216,7 @@ fn writeRate(lw: anytype, p: *const Peer) !void {
     else
         p.last_tok_s;
 
-    if (engine_mod.validTokS(rate)) {
+    if (progress.state() != .failed and engine_mod.validTokS(rate)) {
         try lw.print("{s}{s}{d: >6.2}{s} {s}avg{s}", .{
             theme.bold, theme.text, rate, theme.reset, theme.label, theme.reset,
         });
@@ -271,16 +276,6 @@ fn writeRam(lw: anytype, frame: *const proto.TelemetryFrame, avail: usize) !void
     if (tui.cell.width(text) + seg_gap > avail) return;
     try tui.padWidth(lw, seg_gap);
     try lw.print("{s}{s}{s}", .{ theme.label, text, theme.reset });
-}
-
-/// Cells `writeStatus` will take.
-fn statusWidth(p: *const Peer) usize {
-    return switch (p.engine_progress.state()) {
-        .running => "● ".len + p.engine_progress.activityLabel().len,
-        .complete => "✓ done".len,
-        .failed => "✗ failed".len,
-        .never_ran => "○ idle".len,
-    };
 }
 
 fn writeStatus(lw: anytype, p: *const Peer) !void {
@@ -449,7 +444,7 @@ test "an endpoint of any length is cut to its row, not lost with the frame" {
     var out: std.Io.Writer = .fixed(&buf);
     var canvas = testCanvas(&out);
     try render(&canvas, &p, 2, .{ .policy = .{} }, 96);
-    try testing.expect(widestRow(out.buffered()) <= theme.margin + 96);
+    try test_viewport.expectRowsFit(out.buffered(), theme.margin + 96, "a long endpoint");
     try testing.expect(std.mem.indexOf(u8, out.buffered(), "ssh:example-pi:/?[31mxxx") != null);
 }
 
@@ -457,17 +452,6 @@ test "the section costs nothing when there are no peers" {
     try testing.expectEqual(@as(usize, 0), rowCount(0));
     try testing.expectEqual(heading_rows + rows_per_peer, rowCount(1));
     try testing.expectEqual(heading_rows + 3 * rows_per_peer, rowCount(3));
-}
-
-/// Widest visible row in `frame`, erase codes excluded.
-fn widestRow(frame: []const u8) usize {
-    var w: usize = 0;
-    var it = std.mem.splitScalar(u8, frame, '\n');
-    while (it.next()) |line| {
-        const body = if (std.mem.endsWith(u8, line, "\x1b[K")) line[0 .. line.len - 3] else line;
-        w = @max(w, tui.cell.width(body));
-    }
-    return w;
 }
 
 test "no band overruns its width, at any accepted terminal size" {
@@ -516,23 +500,50 @@ test "no band overruns its width, at any accepted terminal size" {
 
     const peers = [_]Peer{ engine_peer, telemetry_peer, long_peer, big_peer, connecting, down };
 
-    // From the narrowest content the dashboard accepts to the widest.
-    for ([_]usize{ 52, 53, 56, 60, 63, 64, 72, 96, 196 }) |content_w| {
+    for (test_viewport.widths) |cols| {
+        const v = test_viewport.viewport(cols, 60);
+        if (v.too_small) continue;
         for (peers) |peer| {
             var buf: [16384]u8 = undefined;
             var out: std.Io.Writer = .fixed(&buf);
             var canvas = testCanvas(&out);
             var p = peer;
-            try render(&canvas, &p, 2, .{ .policy = .{} }, content_w);
-            const w = widestRow(out.buffered());
-            if (w > theme.margin + content_w) {
-                std.debug.print(
-                    "band overran: content_w={d} budget={d} widest={d}\n",
-                    .{ content_w, theme.margin + content_w, w },
-                );
-                return error.BandOverflowsWidth;
-            }
+            try render(&canvas, &p, 2, .{ .policy = .{} }, v.content_w);
+            errdefer std.debug.print("{d} columns, {s}\n", .{ cols, p.label });
+            try test_viewport.expectRowsFit(out.buffered(), theme.margin + v.content_w, "a peer's band");
             try testing.expectEqual(rows_per_peer, std.mem.count(u8, out.buffered(), "\n"));
+        }
+    }
+}
+
+test "a peer's status ends at the right edge in every state of its run" {
+    const Case = struct { progress: engine_mod.Progress, status: []const u8 };
+    const decoding: engine_mod.Progress = .{ .have_report = true, .phase = engine_mod.phase_decode, .token_index = 32, .decode_tok_s = 57.3 };
+    var done = decoding;
+    done.phase = engine_mod.phase_done;
+    var failed = decoding;
+    failed.failed = true;
+    for ([_]Case{
+        .{ .progress = .{}, .status = "○ idle" },
+        .{ .progress = .{ .requested = true }, .status = "● starting" },
+        .{ .progress = decoding, .status = "● decoding" },
+        .{ .progress = done, .status = "✓ done" },
+        .{ .progress = failed, .status = "✗ failed" },
+    }) |case| {
+        for ([_]bool{ false, true }) |have_engine| {
+            for ([_]usize{ 52, 80, 120 }) |content_w| {
+                var p = liveEnginePeer("Mac mini");
+                p.engine_progress = case.progress;
+                p.have_engine_report = have_engine;
+                var buf: [8192]u8 = undefined;
+                var out: std.Io.Writer = .fixed(&buf);
+                var canvas = testCanvas(&out);
+                try render(&canvas, &p, 2, .{ .policy = .{} }, content_w);
+                const row = out.buffered()[0..std.mem.indexOfScalar(u8, out.buffered(), '\n').?];
+                errdefer std.debug.print("{d} cells: {s}\n", .{ content_w, row });
+                try testing.expect(std.mem.indexOf(u8, row, case.status) != null);
+                try testing.expectEqual(theme.margin + content_w, tui.cell.width(row));
+            }
         }
     }
 }

@@ -434,7 +434,8 @@ text was lost, cut without saying so, or shown as it came:
 | The dashboard's status line when `adb` fails to put a model on a phone | The name of an error, as in `model sync failed: AdbCommandFailed` | What `adb` said, as in `model sync failed: No space left on device`. stderr has the whole line |
 | A model that is on the device when the [upload record](#results) cannot be written | Refused, as in `model sync failed: AccessDenied`; `--model` exited with `2` | Used, and stderr names the record |
 | What the device picker says of a host with a very long name | Nothing | Shortens the name |
-| The live comparison, and the progress of a model upload | Long names and narrow terminals wrapped their rows | Names are cut to the row; on a narrow terminal the comparison closes up its columns and leaves out words, never part of a number |
+| The live comparison, and the progress of a model upload | Long names and narrow terminals wrapped their rows | Names are cut to the row; on a narrow terminal the comparison closes up its columns and leaves out words, never part of a number. A path in the comparison keeps its end, where the file's name is |
+| The live comparison on a terminal with few rows | A frame taller than the terminal scrolled, and its first rows were lost | The headings go first, then everything but the line that says which key stops the run or leaves the screen |
 
 The table a live comparison prints when it closes still names the device, model,
 and receipt in full.

@@ -143,9 +143,35 @@ pub fn render(v: View) !void {
     try tty.write(out.buffered());
 }
 
+/// The rows a terminal too short for a whole frame does without, the first
+/// first. Those that stay as long as any of these is left out: a row for each
+/// engine and for what runs, the receipt and the keys.
+const Spare = enum {
+    gap_above,
+    gap_below,
+    rule,
+    title,
+    device,
+    model,
+    policy,
+    heading,
+
+    const count = std.enums.values(Spare).len;
+
+    fn shown(self: Spare, missing: usize) bool {
+        return @intFromEnum(self) >= missing;
+    }
+};
+
 pub fn draw(v: View, port: tui.Viewport, out: *std.Io.Writer) !void {
     var canvas = tui.Canvas.init(out, theme.margin, theme.canvas_style);
     try canvas.home();
+    const missing = frameRows(v) -| port.rowsOr(24);
+    if (missing > Spare.count) {
+        // The engines have no room either, so there is only the last row.
+        try keyRow(&canvas, v, .alone, theme.rowWidth(port));
+        return canvas.finish();
+    }
     const details_fit = detailsFit(v, port);
     const compact_spread = v.done and !details_fit;
     const content_w = theme.rowWidth(port);
@@ -161,51 +187,66 @@ pub fn draw(v: View, port: tui.Viewport, out: *std.Io.Writer) !void {
     else
         .fit(rounds, 0, content_w);
 
-    var lw: std.Io.Writer = .fixed(&canvas.scratch);
-    try lw.print("{s}{s}", .{ theme.margin_pad, theme.bold });
-    try title_bar.writeWordmark(&lw);
-    try lw.print("{s} {s}·{s} compare{s}", .{ theme.reset, theme.sep, theme.sub, theme.reset });
-    try cutRow(&canvas, lw.buffered(), content_w);
+    if (Spare.title.shown(missing)) {
+        var lw: std.Io.Writer = .fixed(&canvas.scratch);
+        try lw.print("{s}{s}", .{ theme.margin_pad, theme.bold });
+        try title_bar.writeWordmark(&lw);
+        try lw.print("{s} {s}·{s} compare{s}", .{ theme.reset, theme.sep, theme.sub, theme.reset });
+        try cutRow(&canvas, lw.buffered(), content_w);
+    }
+    var value_buf: [value_bytes]u8 = undefined;
+    const value_w = content_w -| key_cells;
+    if (Spare.device.shown(missing)) try metaRow(&canvas, "device", "", tty.fitted(&value_buf, v.device, value_w), content_w);
+    if (Spare.model.shown(missing)) try metaRow(&canvas, "model", "", pathEnd(&value_buf, v.model, value_w), content_w);
+    if (Spare.policy.shown(missing)) try policyRow(&canvas, v, content_w);
+    if (Spare.gap_above.shown(missing)) try canvas.blank();
 
-    try metaRow(&canvas, "device", v.device, content_w);
-    try metaRow(&canvas, "model", v.model, content_w);
-    try policyRow(&canvas, v, content_w);
-    try canvas.blank();
-
-    var head: std.Io.Writer = .fixed(&canvas.scratch);
-    try head.print("{s}{s}{f}{f}{f}{f}{s}", .{
-        theme.margin_pad,
-        theme.label,
-        tty.column(tui.cell.truncate("ENGINE", columns.labelText()), columns.label),
-        tty.column(if (compact_spread) "SPREAD pp/tg" else "ROUNDS", columns.rounds),
-        tty.column("PREFILL tok/s", columns.metric),
-        tty.column("DECODE tok/s", columns.metric),
-        theme.reset,
-    });
-    try cutRow(&canvas, head.buffered(), content_w);
-    try canvas.rule(content_w);
+    if (Spare.heading.shown(missing)) {
+        var head: std.Io.Writer = .fixed(&canvas.scratch);
+        try head.print("{s}{s}{f}{f}{f}{f}{s}", .{
+            theme.margin_pad,
+            theme.label,
+            tty.column(tui.cell.truncate("ENGINE", columns.labelText()), columns.label),
+            tty.column(if (compact_spread) "SPREAD pp/tg" else "ROUNDS", columns.rounds),
+            tty.column("PREFILL tok/s", columns.metric),
+            tty.column("DECODE tok/s", columns.metric),
+            theme.reset,
+        });
+        try cutRow(&canvas, head.buffered(), content_w);
+    }
+    if (Spare.rule.shown(missing)) try canvas.rule(content_w);
 
     for (v.arms[0..v.arm_count], 0..) |arm, index| {
         try armRow(&canvas, v, arm, index, columns, details_fit, content_w);
     }
 
-    try canvas.blank();
-    if (v.done) {
-        try footerDone(&canvas, v, compact_spread, content_w);
-    } else {
-        try footerRunning(&canvas, v, content_w);
-    }
+    if (Spare.gap_below.shown(missing)) try canvas.blank();
+    if (hasReceiptRow(v)) try receiptRow(&canvas, v, content_w);
+    try keyRow(&canvas, v, if (compact_spread) .compact_spread else .whole, content_w);
     try canvas.finish();
 }
 
+/// The rows of a whole frame, but for the engines' spreads.
+fn frameRows(v: View) usize {
+    var rows: usize = Spare.count + v.arm_count + 1;
+    if (hasReceiptRow(v)) rows += 1;
+    if (runningArm(v) != null) rows += 1;
+    return rows;
+}
+
+fn hasReceiptRow(v: View) bool {
+    return v.receipt_incomplete or (v.done and v.receipt.len > 0);
+}
+
+/// The engine that is running, which has a row under its own.
+fn runningArm(v: View) ?Arm {
+    const live = v.live orelse return null;
+    return if (v.done or live.arm >= v.arm_count) null else v.arms[live.arm];
+}
+
+/// Whether there is room for each engine's spreads as well.
 fn detailsFit(v: View, port: tui.Viewport) bool {
-    // Seven header rows, a separator and the final key row. Receipt and
-    // live progress rows must fit before spending any rows on detail.
-    var rows: usize = 9 + v.arm_count;
-    if (v.receipt_incomplete or (v.done and v.receipt.len > 0)) rows += 1;
-    if (v.live) |live| {
-        if (!v.done and live.arm < v.arm_count) rows += 1;
-    }
+    var rows = frameRows(v);
     for (v.arms[0..v.arm_count]) |arm| {
         for (arm.metrics.values) |metric| {
             if (metric.stats != null) rows += 1;
@@ -293,12 +334,8 @@ fn spreadRow(canvas: *tui.Canvas, phase: result_mod.Phase, stats: result_mod.Sta
 fn liveRow(canvas: *tui.Canvas, live: Live, content_w: usize) !void {
     var lw: std.Io.Writer = .fixed(&canvas.scratch);
     try lw.print("{s}  {s}", .{ theme.margin_pad, theme.faint });
-    const round_label: []const u8 = if (live.round == 0) "warm-up" else "round";
-    if (live.round == 0) {
-        try lw.print("{s} · ", .{round_label});
-    } else {
-        try lw.print("{s} {d} · ", .{ round_label, live.round });
-    }
+    try writeRound(&lw, live.round);
+    try lw.writeAll(" · ");
     switch (live.phase) {
         0 => try lw.print("prefill {d:.1} tok/s", .{live.prefill_tps}),
         1 => try lw.print(
@@ -313,6 +350,10 @@ fn liveRow(canvas: *tui.Canvas, live: Live, content_w: usize) !void {
     }
     try lw.writeAll(theme.reset);
     try cutRow(canvas, lw.buffered(), content_w);
+}
+
+fn writeRound(lw: *std.Io.Writer, round: u8) !void {
+    if (round == 0) try lw.writeAll("warm-up") else try lw.print("round {d}", .{round});
 }
 
 /// The rate, and its ratio unless it is the baseline's own, as far as a row of
@@ -356,48 +397,46 @@ fn wholeWords(text: []const u8, cells: usize) []const u8 {
 /// One row, cut to the terminal: a wider one would wrap, and push the rows
 /// below it off the screen.
 fn cutRow(canvas: *tui.Canvas, line: []const u8, content_w: usize) !void {
+    try writeCut(canvas, line, content_w);
+    try canvas.row("");
+}
+
+/// `cutRow` for the last row of a frame, which does not end: a new line below
+/// it would scroll the terminal.
+fn writeCut(canvas: *tui.Canvas, line: []const u8, content_w: usize) !void {
     const shown = tui.cell.truncate(line, theme.margin + content_w);
     try canvas.writeRaw(shown);
     // Its colour ends with it, also when the escape for that was cut off.
     if (shown.len < line.len) try canvas.writeRaw(theme.reset);
-    try canvas.row("");
 }
 
-fn footerRunning(canvas: *tui.Canvas, v: View, content_w: usize) !void {
-    if (v.receipt_incomplete) try receiptRow(canvas, v, content_w);
+/// The key comes first, so that a narrow terminal cuts what is said after it.
+/// `alone`, it also tells what is running.
+fn keyRow(canvas: *tui.Canvas, v: View, frame: enum { whole, compact_spread, alone }, content_w: usize) !void {
     var lw: std.Io.Writer = .fixed(&canvas.scratch);
     try lw.print("{s}{s}", .{ theme.margin_pad, theme.faint });
-    if (v.stopping) {
+    if (v.done) {
+        try writeKey(&lw, "any key", "exit");
+        if (v.probe_lost) try lw.writeAll(" · ended early: the probe was lost");
+        if (frame == .compact_spread) try lw.writeAll(" · ? = one repetition");
+    } else if (v.stopping) {
         try lw.writeAll("stopping after this repetition…");
     } else {
         try writeKey(&lw, "q", "stop after this repetition");
     }
+    if (frame == .alone) if (runningArm(v)) |arm| {
+        var label_buf: [4 * Columns.label_max]u8 = undefined;
+        try lw.print(" · {s}, ", .{tty.fitted(&label_buf, arm.label, Columns.label_max)});
+        try writeRound(&lw, v.live.?.round);
+    };
     try lw.writeAll(theme.reset);
-    try canvas.writeRaw(lw.buffered());
-}
-
-fn footerDone(canvas: *tui.Canvas, v: View, compact_spread: bool, content_w: usize) !void {
-    if (v.receipt_incomplete or v.receipt.len > 0) try receiptRow(canvas, v, content_w);
-    var lw: std.Io.Writer = .fixed(&canvas.scratch);
-    try lw.print("{s}{s}", .{ theme.margin_pad, theme.faint });
-    try writeKey(&lw, "any key", "exit");
-    if (v.probe_lost) try lw.writeAll(" · ended early: the probe was lost");
-    if (compact_spread) try lw.writeAll(" · ? = one repetition");
-    try lw.writeAll(theme.reset);
-    try canvas.writeRaw(lw.buffered());
+    try writeCut(canvas, lw.buffered(), content_w);
 }
 
 fn receiptRow(canvas: *tui.Canvas, v: View, content_w: usize) !void {
     const note = if (!v.receipt_incomplete) "" else if (v.receipt.len > 0) "incomplete, at " else "not saved";
-    try notedRow(canvas, "receipt", note, v.receipt, content_w);
-}
-
-/// `value` is text this program did not write, such as a device's name or a
-/// path, so it is sanitized: an escape in it could move the cursor or write
-/// the clipboard (OSC 52). One wider than the row is cut, and the table
-/// printed at the end has it whole.
-fn metaRow(canvas: *tui.Canvas, key: []const u8, value: []const u8, content_w: usize) !void {
-    try notedRow(canvas, key, "", value, content_w);
+    var value_buf: [value_bytes]u8 = undefined;
+    try metaRow(canvas, "receipt", note, pathEnd(&value_buf, v.receipt, content_w -| (key_cells + note.len)), content_w);
 }
 
 /// What each engine was asked for. Where there is no room for all of it, the
@@ -414,14 +453,20 @@ fn policyRow(canvas: *tui.Canvas, v: View, content_w: usize) !void {
     }
     // Without the comma of what was cut off.
     const shown = std.mem.trimEnd(u8, wholeWords(policy.buffered(), cells), ",");
-    try metaRow(canvas, "policy", shown, content_w);
+    try metaRow(canvas, "policy", "", shown, content_w);
 }
 
 /// The column a row's key stands in.
 const key_cells = 9;
 
-/// `metaRow` with `note`, which is ours, ahead of the value.
-fn notedRow(canvas: *tui.Canvas, key: []const u8, note: []const u8, value: []const u8, content_w: usize) !void {
+/// The most of a value that is shown, whatever the width of the terminal. With
+/// the escapes of its row it fits the canvas's scratch, and it is more than two
+/// bytes for each cell of the widest row.
+const value_bytes = 512;
+
+/// `value` has been filtered and cut to its room by `tty.fitted` or `pathEnd`.
+/// `note`, which is ours, stands ahead of it.
+fn metaRow(canvas: *tui.Canvas, key: []const u8, note: []const u8, value: []const u8, content_w: usize) !void {
     var lw: std.Io.Writer = .fixed(&canvas.scratch);
     try lw.print("{s}{s}{f}{s}{s}", .{
         theme.margin_pad,
@@ -430,10 +475,35 @@ fn notedRow(canvas: *tui.Canvas, key: []const u8, note: []const u8, value: []con
         theme.sub,
         note,
     });
-    var value_buf: [512]u8 = undefined;
-    try lw.writeAll(tty.fitted(&value_buf, value, content_w));
-    try lw.writeAll(theme.reset);
+    try lw.print("{s}{s}", .{ value, theme.reset });
     try cutRow(canvas, lw.buffered(), content_w);
+}
+
+/// `path` as `tty.fitted` gives it, but when it has no room it is the beginning
+/// that goes, for a `…`: a file is known by its name. The table printed at the
+/// end has the whole path.
+fn pathEnd(buf: *[value_bytes]u8, path: []const u8, cells: usize) []const u8 {
+    const mark = "…";
+    // As much of the end as the buffer holds beside the mark. It may begin
+    // inside a character, whose other bytes are left out.
+    var start = path.len -| (buf.len - mark.len);
+    for (0..3) |_| {
+        if (start > 0 and start < path.len and path[start] & 0xc0 == 0x80) start += 1;
+    }
+    var end = tui.sanitize.into(buf[mark.len..], path[start..]);
+    var width = tui.cell.width(end);
+    if (start == 0 and width <= cells) return end;
+    if (cells == 0) return "";
+    while (end.len > 0) {
+        const first = tui.cell.step(end);
+        // A mark that combines with what is gone goes with it.
+        if (width < cells and first.cells > 0) break;
+        end = end[first.bytes..];
+        width -= first.cells;
+    }
+    const at = @intFromPtr(end.ptr) - @intFromPtr(buf) - mark.len;
+    @memcpy(buf[at..][0..mark.len], mark);
+    return buf[at..][0 .. mark.len + end.len];
 }
 
 fn writeKey(lw: *std.Io.Writer, key: []const u8, action: []const u8) !void {
@@ -592,8 +662,8 @@ test "an engine's label takes the same column with an escape in it as without" {
 test "a name or a path of any length is cut to its row, not lost with the frame" {
     var v = testView();
     v.done = true;
-    v.model = "/models/\x1b[31m" ++ "m" ** 3000 ++ ".gguf";
-    v.receipt = "/receipts/" ++ "r" ** 3000;
+    v.model = "/models/" ++ "m" ** 3000 ++ "/\x1b[31mlast.gguf";
+    v.receipt = "/receipts/" ++ "r" ** 3000 ++ "/last";
     v.device = "d" ** 100;
     for ([_]bool{ false, true }) |incomplete| {
         v.receipt_incomplete = incomplete;
@@ -601,8 +671,8 @@ test "a name or a path of any length is cut to its row, not lost with the frame"
         const frame = try drawToBuf(v, &buf);
         var lines = std.mem.splitScalar(u8, frame, '\n');
         while (lines.next()) |line| try testing.expect(tui.cell.width(line) <= theme.margin + 92);
-        try testing.expect(std.mem.indexOf(u8, frame, "/models/?[31mmmm") != null);
-        try testing.expect(std.mem.indexOf(u8, frame, "/receipts/rrr") != null);
+        try testing.expect(std.mem.indexOf(u8, frame, "mmm/?[31mlast.gguf") != null);
+        try testing.expect(std.mem.indexOf(u8, frame, "rrr/last") != null);
     }
 }
 
@@ -646,6 +716,97 @@ test "no row is wider than the terminal, and none shows half a number" {
             try expectWhole(out.buffered(), "12.34x");
             try testing.expectEqual(std.mem.count(u8, out.buffered(), "spread 2"), std.mem.count(u8, out.buffered(), "spread 20.00%"));
         };
+    }
+}
+
+test "a frame fits a terminal of any size, and says which key ends what it shows" {
+    var buf: [frame_buf_size]u8 = undefined;
+    for ([_]u16{ 3, 8, 14, 30, 38, 52, 56, 120 }) |cols| for (1..25) |rows| {
+        const port = tui.Viewport.fromWinsize(.{ .col = cols, .row = @intCast(rows), .xpixel = 0, .ypixel = 0 }, theme.limits);
+        inline for (.{ .running, .done, .failed }) |stage| for ([_]usize{ 1, 2, 5 }) |arm_count| for ([_]bool{ false, true }) |incomplete| {
+            var v = stagedView(stage, 3);
+            v.arms[4] = v.arms[1];
+            v.arm_count = arm_count;
+            v.live = if (v.live) |live| .{ .arm = arm_count - 1, .round = live.round } else null;
+            v.receipt_incomplete = incomplete;
+            var out: std.Io.Writer = .fixed(&buf);
+            try draw(v, port, &out);
+            const frame = out.buffered();
+            errdefer std.debug.print("{d}x{d} {t}, {d} engines\n{s}\n", .{ cols, rows, stage, arm_count, frame });
+            try testing.expect(std.mem.count(u8, frame, "\n") + 1 <= rows);
+            var lines = std.mem.splitScalar(u8, frame, '\n');
+            while (lines.next()) |line| try testing.expect(tui.cell.width(line) < cols);
+            if (cols >= 14) try testing.expect(std.mem.indexOf(u8, frame, if (v.done) "any key" else "q" ++ theme.faint ++ "]") != null);
+            // One row for each engine, what is running, the receipt and the key.
+            const needed = arm_count + 1 + @intFromBool(!v.done) + @intFromBool(v.done or incomplete);
+            // No row is left out that has room.
+            const drawn = std.mem.count(u8, frame, "\n") + 1;
+            if (rows < needed) {
+                try testing.expectEqual(1, drawn);
+                continue;
+            }
+            try testing.expect(drawn >= @min(rows, needed + 8));
+            if (cols < 56) continue;
+            for ([_][]const u8{ "zzz ", "llama", "examp", "engin", "llama" }, 0..) |label, index| {
+                if (index < arm_count) try testing.expect(std.mem.indexOf(u8, frame, label) != null);
+            }
+            // The heading of the numbers is the last of the others to go.
+            try testing.expectEqual(rows >= needed + 1, std.mem.indexOf(u8, frame, "PREFILL") != null);
+        };
+    };
+}
+
+test "a path wider than its row shows its end, where the file's name is" {
+    var v = testView();
+    v.done = true;
+    v.model = "/home/user/.cache/huggingface/hub/models--example--Demo-1B-GGUF/snapshots/0123456789abcdef0123456789abcdef01234567/Demo-1B-Q4_0.gguf";
+    v.receipt = "/home/user/.local/state/zzzbench/runs/20260828-120631-6b3265ad1762a";
+    for ([_]u16{ 56, 80, 200 }) |cols| {
+        var buf: [16 * 1024]u8 = undefined;
+        var out: std.Io.Writer = .fixed(&buf);
+        try draw(v, tui.Viewport.fromWinsize(.{ .col = cols, .row = 24, .xpixel = 0, .ypixel = 0 }, theme.limits), &out);
+        errdefer std.debug.print("{d} columns\n{s}\n", .{ cols, out.buffered() });
+        try testing.expect(std.mem.indexOf(u8, out.buffered(), "/Demo-1B-Q4_0.gguf" ++ theme.reset) != null);
+        try testing.expect(std.mem.indexOf(u8, out.buffered(), "/20260828-120631-6b3265ad1762a" ++ theme.reset) != null);
+        // Each says that it is not whole, where it is not.
+        try testing.expectEqual(cols < 200, std.mem.indexOf(u8, out.buffered(), theme.sub ++ "…") != null);
+        try testing.expectEqual(cols == 200, std.mem.indexOf(u8, out.buffered(), v.model) != null);
+    }
+}
+
+test "the end of a path fills its room, whatever the path is made of" {
+    const Case = struct { path: []const u8, cells: usize, shown: []const u8 };
+    for ([_]Case{
+        .{ .path = "", .cells = 4, .shown = "" },
+        .{ .path = "", .cells = 0, .shown = "" },
+        .{ .path = "/m/a.gguf", .cells = 9, .shown = "/m/a.gguf" },
+        .{ .path = "/m/a.gguf", .cells = 8, .shown = "…/a.gguf" },
+        .{ .path = "/m/a.gguf", .cells = 1, .shown = "…" },
+        .{ .path = "/m/a.gguf", .cells = 0, .shown = "" },
+        // A wide character that does not fit is left out whole.
+        .{ .path = "/模型/a", .cells = 6, .shown = "…型/a" },
+        .{ .path = "/模型/a", .cells = 4, .shown = "…/a" },
+        // An accent goes with its letter.
+        .{ .path = "/ae\u{301}/b", .cells = 3, .shown = "…/b" },
+        // What the terminal would act on is measured as it is shown.
+        .{ .path = "/m\x1b[2J/\xe9.gguf", .cells = 11, .shown = "…[2J/?.gguf" },
+    }) |case| {
+        var buf: [value_bytes]u8 = undefined;
+        errdefer std.debug.print("{f} in {d} cells\n", .{ tty.safe(case.path), case.cells });
+        try testing.expectEqualStrings(case.shown, pathEnd(&buf, case.path, case.cells));
+    }
+}
+
+test "the end of a path longer than its buffer begins with a whole character" {
+    // At each distance from the end, so that the buffer begins at every byte
+    // of a character.
+    inline for (.{ "", "a", "ab", "abc" }) |name| {
+        var buf: [value_bytes]u8 = undefined;
+        const shown = pathEnd(&buf, "\u{1f4c1}" ** 1000 ++ name, 196);
+        try testing.expectStringStartsWith(shown, "…\u{1f4c1}");
+        try testing.expectStringEndsWith(shown, "\u{1f4c1}" ++ name);
+        try testing.expectEqual(null, std.mem.indexOfScalar(u8, shown, '?'));
+        try testing.expect(tui.cell.width(shown) <= 196 and tui.cell.width(shown) >= 194);
     }
 }
 

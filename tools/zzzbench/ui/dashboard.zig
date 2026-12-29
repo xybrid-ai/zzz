@@ -15,6 +15,7 @@ const cli = @import("../cli.zig");
 const credit_mod = @import("credit.zig");
 const engine_mod = @import("../engine.zig");
 const test_marks = @import("test_marks.zig");
+const test_viewport = @import("test_viewport.zig");
 const peer_mod = @import("../peer.zig");
 const Peer = peer_mod.Peer;
 const Series = @import("../series.zig").Series;
@@ -293,7 +294,12 @@ fn raceEntries(snap: Snapshot, buf: []race.Entry) []race.Entry {
     buf[0] = .{
         .name = primaryName(snap),
         .soc = proto.Hello.nameSlice(&snap.hello.soc_name),
-        .rate = if (engine_mod.validTokS(p.decode_tok_s)) p.decode_tok_s else snap.engine.tok_s,
+        .rate = if (p.state() == .failed)
+            std.math.nan(f32)
+        else if (engine_mod.validTokS(p.decode_tok_s))
+            p.decode_tok_s
+        else
+            snap.engine.tok_s,
         .tokens = p.token_index,
         .tokens_total = p.tokens_total,
         .elapsed_ns = p.elapsed_ns,
@@ -311,7 +317,7 @@ fn raceEntries(snap: Snapshot, buf: []race.Entry) []race.Entry {
         buf[n] = .{
             .name = peerName(peer),
             .soc = if (peer.have_hello) proto.Hello.nameSlice(&peer.helloPtr().soc_name) else "",
-            .rate = if (!peer.have_engine_report)
+            .rate = if (!peer.have_engine_report or pp.state() == .failed)
                 std.math.nan(f32)
             else if (engine_mod.validTokS(pp.decode_tok_s))
                 pp.decode_tok_s
@@ -362,7 +368,7 @@ test "single-device synthetic telemetry is explicitly unavailable" {
                 .prime_lane = &series,
                 .peers = &.{},
             }, &ui, view, &out);
-            try expectFits(out.buffered(), cols, rows, view.content_w, "synthetic telemetry");
+            try test_viewport.expectFits(out.buffered(), view, "synthetic telemetry");
             try std.testing.expect(std.mem.indexOf(u8, out.buffered(), "Device telemetry unavailable") != null);
             try std.testing.expect(std.mem.indexOf(u8, out.buffered(), "T H E R M A L") == null);
         }
@@ -400,7 +406,7 @@ test "a sampled Mac shows its telemetry instead of the unavailable notice" {
                 .prime_lane = &series,
                 .peers = &.{},
             }, &ui, view, &out);
-            try expectFits(out.buffered(), cols, rows, view.content_w, "sampled Mac telemetry");
+            try test_viewport.expectFits(out.buffered(), view, "sampled Mac telemetry");
             try std.testing.expect(std.mem.indexOf(u8, out.buffered(), "Device telemetry unavailable") == null);
             try std.testing.expect(std.mem.indexOf(u8, out.buffered(), "P-core") != null);
         }
@@ -444,6 +450,84 @@ test "comparison shows a loading peer and omits synthetic load measurements" {
     }
 }
 
+test "a run that failed has no rate to lead, sort or show" {
+    const frame = proto.sentinelFrame(0);
+    const series: Series = .{};
+    var hello: proto.Hello = .{};
+    fillName(&hello.device_name, "example-phone");
+    var report: proto.EngineReport = .{ .phase = engine_mod.phase_decode, .ts_ns = 1_000_000_000, .token_index = 30, .tokens_total = 64, .decode_tok_s = 30, .prefill_tok_s = 0 };
+    var decoding: engine_mod.Progress = .{};
+    decoding.update(report);
+    var done = decoding;
+    done.phase = engine_mod.phase_done;
+    done.decode_tok_s = 24.5;
+
+    var ends: [3]Peer = @splat(.{ .label = "example-pi", .endpoint = "tcp:7780", .sock_opt = 0 });
+    for (&ends) |*peer| _ = peer.applyFrame(.{ .telemetry = frame });
+    // A run given up, one that broke off, and a rate with no tokens behind it.
+    for (ends[0..2]) |*peer| _ = peer.applyFrame(.{ .engine_report = report });
+    const still_running = ends[0];
+    ends[0].engine_progress.markAbandoned();
+    ends[1].engine_progress.markFailed();
+    report.phase = engine_mod.phase_done;
+    report.token_index = 0;
+    report.decode_tok_s = 250_000;
+    _ = ends[2].applyFrame(.{ .engine_report = report });
+
+    var snap: Snapshot = .{
+        .frame = &frame,
+        .tok_lane = &series,
+        .prime_lane = &series,
+        .engine = .{ .name = "zzz", .tok_s = 24.5, .progress = done },
+        .compare = .{ .name = "llama.cpp", .tok_s = 20 },
+        .hello = &hello,
+        .hardware_info = null,
+        .peers = &.{},
+    };
+    const view = tui.Viewport.fromWinsize(.{ .col = 110, .row = 40, .xpixel = 0, .ypixel = 0 }, theme.limits);
+    const figure = theme.label ++ "avg" ++ theme.reset;
+    var ui: UiState = .{ .sort_race = true };
+    var buf: [frame_buf_size]u8 = undefined;
+    var entry_buf: [2]race.Entry = undefined;
+    for (ends) |peer| {
+        snap.peers = &.{peer};
+        const entries = raceEntries(snap, &entry_buf);
+        try std.testing.expectEqual(engine_mod.State.failed, entries[1].state);
+        try std.testing.expect(!engine_mod.validTokS(entries[1].rate));
+        std.sort.insertion(race.Entry, entries, {}, race.fasterFirst);
+        try std.testing.expectEqualStrings("example-phone", entries[0].name);
+        // One figure among the columns, the primary's, and none in the bands.
+        for ([_]cli.Multi{ .race, .bands }, [_]usize{ 1, 0 }) |multi, figures| {
+            snap.multi = multi;
+            var out: std.Io.Writer = .fixed(&buf);
+            try draw(snap, &ui, view, &out);
+            try std.testing.expectEqual(figures, std.mem.count(u8, out.buffered(), figure));
+            try std.testing.expect(std.mem.indexOf(u8, out.buffered(), "✗ failed") != null);
+        }
+    }
+
+    // A run still going leads on the average it has so far.
+    snap.peers = &.{still_running};
+    try std.testing.expectEqual(@as(f32, 30), raceEntries(snap, &entry_buf)[1].rate);
+    snap.multi = .bands;
+    var out: std.Io.Writer = .fixed(&buf);
+    try draw(snap, &ui, view, &out);
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, out.buffered(), figure));
+
+    // The same of the primary, and of its ratio to the engine compared with.
+    snap.peers = &.{};
+    for ([_]bool{ false, true }) |failed| {
+        var progress = decoding;
+        if (failed) progress.markFailed();
+        snap.engine = .{ .name = "zzz", .tok_s = 30, .progress = progress };
+        try std.testing.expectEqual(!failed, engine_mod.validTokS(raceEntries(snap, &entry_buf)[0].rate));
+        out = .fixed(&buf);
+        try draw(snap, &ui, view, &out);
+        try std.testing.expect(std.mem.indexOf(u8, out.buffered(), "20.00 tok/s") != null);
+        try std.testing.expectEqual(!failed, std.mem.indexOf(u8, out.buffered(), "1.50×") != null);
+    }
+}
+
 fn primaryName(snap: Snapshot) []const u8 {
     const dev = proto.Hello.nameSlice(&snap.hello.device_name);
     return if (dev.len > 0) dev else "this device";
@@ -465,7 +549,6 @@ fn modelName(snap: Snapshot) []const u8 {
 }
 
 fn renderRaceFooter(canvas: *tui.Canvas, ui: *UiState, content_w: usize, needs_model: bool, busy: bool) !void {
-    if (try renderExportNotice(canvas, ui, content_w)) return;
     var line_buf: [tui.scratch_len]u8 = undefined;
     var lw: std.Io.Writer = .fixed(&line_buf);
     try lw.print("{s} ", .{theme.margin_pad});
@@ -481,8 +564,7 @@ fn renderRaceFooter(canvas: *tui.Canvas, ui: *UiState, content_w: usize, needs_m
     if (content_w >= 70) try lw.print("{s}[s]{s}ort  ", .{ theme.accent, theme.label });
     if (content_w >= 70) try lw.print("{s}[e]{s}xport  ", .{ theme.accent, theme.label });
     try lw.print("{s}[q]{s}uit{s}", .{ theme.accent, theme.label, theme.reset });
-    try writeFlash(&lw, ui, content_w);
-    try canvas.writeRaw(tui.cell.truncate(lw.buffered(), theme.margin + content_w));
+    try finishFooter(canvas, ui, &lw, content_w);
 }
 
 /// The message for a viewport too small for the dashboard, in the longest of
@@ -515,10 +597,7 @@ fn renderTooSmall(canvas: *tui.Canvas, view: tui.Viewport, min_rows: usize) !voi
 /// four of separation, `« `, and ` »`.
 const flash_decoration_w: usize = 4 + 2 + 2;
 
-/// The footer is the last row of the frame, so it is written without a
-/// line break — `canvas.finish()` supplies the erase codes.
 fn renderFooter(canvas: *tui.Canvas, ui: *UiState, content_w: usize, needs_model: bool) !void {
-    if (try renderExportNotice(canvas, ui, content_w)) return;
     var line_buf: [tui.scratch_len]u8 = undefined;
     var lw: std.Io.Writer = .fixed(&line_buf);
     try lw.print("{s} ", .{theme.margin_pad});
@@ -533,20 +612,32 @@ fn renderFooter(canvas: *tui.Canvas, ui: *UiState, content_w: usize, needs_model
         theme.label,  theme.accent, theme.label,  theme.accent, theme.label,
         theme.reset,
     });
-
-    try writeFlash(&lw, ui, content_w);
-    // With `[o]utput` the keys alone are wider than the narrowest layouts.
-    try canvas.writeRaw(tui.cell.truncate(lw.buffered(), theme.margin + content_w));
+    try finishFooter(canvas, ui, &lw, content_w);
 }
 
-fn renderExportNotice(canvas: *tui.Canvas, ui: *UiState, content_w: usize) !bool {
-    if (!ui.export_notice or ui.status_msg != null) return false;
-    const notice = ui.currentFlash() orelse return false;
-    var safe_buf: [256]u8 = undefined;
-    try canvas.writeRaw(theme.margin_pad ++ theme.sub);
-    try canvas.writeRaw(tui.cell.truncate(tui.sanitize.into(&safe_buf, notice), content_w));
-    try canvas.writeRaw(theme.reset);
-    return true;
+/// Draws every footer's row: its `keys`, and the message beside them, which
+/// can be any text, such as a line an engine wrote to stderr. One that does
+/// not fit there whole has the row to itself for the seconds it is shown. A
+/// status is cut beside the keys instead, since it lasts as long as an outage.
+///
+/// The row is the frame's last, so it is written without a line break —
+/// `canvas.finish()` supplies the erase codes.
+fn finishFooter(canvas: *tui.Canvas, ui: *UiState, keys: *std.Io.Writer, content_w: usize) !void {
+    const right_edge = theme.margin + content_w;
+    if (ui.currentFlash()) |msg| {
+        // Filtered before it is measured: an escape counts as no cells.
+        var safe_buf: [512]u8 = undefined;
+        const safe = tui.sanitize.into(&safe_buf, msg);
+        const room = right_edge -| (tui.cell.width(keys.buffered()) + flash_decoration_w);
+        if (!ui.isDisconnected() and (ui.export_notice or tui.cell.width(safe) > room)) {
+            try canvas.writeRaw(theme.margin_pad ++ theme.sub);
+            try canvas.writeRaw(tui.cell.truncate(safe, content_w));
+            return canvas.writeRaw(theme.reset);
+        }
+        if (room > 0) try keys.print("    {s}« {s} »{s}", .{ theme.sub, tui.cell.truncate(safe, room), theme.reset });
+    }
+    // With `[o]utput` the keys alone are wider than the narrowest layouts.
+    try canvas.writeRaw(tui.cell.truncate(keys.buffered(), right_edge));
 }
 
 test "export confirmation keeps its saved path visible in both narrow footers" {
@@ -565,28 +656,12 @@ test "export confirmation keeps its saved path visible in both narrow footers" {
     }
 }
 
-/// The message at the end of every footer, cut to what the keys leave of
-/// `content_w`. It can be any text, such as a line an engine wrote to stderr.
-fn writeFlash(lw: anytype, ui: *UiState, content_w: usize) !void {
-    const msg = ui.currentFlash() orelse return;
-    const right_edge = theme.margin + content_w;
-    const used = tui.cell.width(lw.buffered());
-    if (used + flash_decoration_w >= right_edge) return;
-
-    // Filtered before it is measured: an escape counts as no cells.
-    var safe_buf: [512]u8 = undefined;
-    const safe = tui.sanitize.into(&safe_buf, msg);
-    const room = right_edge - used - flash_decoration_w;
-    try lw.print("    {s}« ", .{theme.sub});
-    try lw.writeAll(tui.cell.truncate(safe, room));
-    try lw.print(" »{s}", .{theme.reset});
-}
-
 // --- golden test ---------------------------------------------------
 //
-// `dashboard.golden` pins the exact bytes of a fixed snapshot across five
-// terminal sizes and six states. Regenerate it only for a change you meant,
-// and read the diff:
+// `dashboard.golden` pins the exact bytes of fixed snapshots at five terminal
+// sizes: one device in six states of its run, and once with every reading;
+// then with peers, with the OUTPUT panel, and as a race. Regenerate it only
+// for a change you meant, and read the diff:
 //
 //     zig build update-golden
 //     git diff tools/zzzbench/ui/testdata/dashboard.golden
@@ -620,6 +695,16 @@ pub fn goldenFrames(out: *std.Io.Writer) !void {
     }
 
     const frame = proto.sentinelFrame(12 * std.time.ns_per_s);
+    // The other frames have no reading of the primary's own.
+    var full_frame = frame;
+    full_frame.cpu_util_pct = .{ 87, 64, 58, 61, 55, 23, 19, 21 };
+    full_frame.cpu_freq_mhz = .{ 2914, 2367, 2367, 2367, 2367, 1704, 1704, 1704 };
+    full_frame.proc_rss_mb = 1240;
+    full_frame.sys_used_mb = 5210;
+    full_frame.sys_total_mb = 7680;
+    full_frame.skin_temp_mc = 34_500;
+    full_frame.soc_temp_mc = 58_200;
+    full_frame.power_mw = 4_350;
 
     var running_engine = engine_mod.Engine{ .name = "zzz", .tok_s = 12.34, .model = "Sample-8B-Q4_0" };
     running_engine.progress = .{
@@ -660,17 +745,18 @@ pub fn goldenFrames(out: *std.Io.Writer) !void {
 
     for (sizes) |ws| {
         const view = tui.Viewport.fromWinsize(ws, theme.limits);
-        for ([_]struct { engine: engine_mod.Engine, compare: ?engine_mod.Engine }{
+        for ([_]struct { engine: engine_mod.Engine, compare: ?engine_mod.Engine = null, full: bool = false }{
             .{ .engine = running_engine, .compare = compare },
             .{ .engine = idle_engine, .compare = compare },
-            .{ .engine = idle_engine, .compare = null },
-            .{ .engine = fresh_engine, .compare = null },
-            .{ .engine = crashed_engine, .compare = null },
-            .{ .engine = killed_engine, .compare = null },
+            .{ .engine = idle_engine },
+            .{ .engine = fresh_engine },
+            .{ .engine = crashed_engine },
+            .{ .engine = killed_engine },
+            .{ .engine = running_engine, .full = true },
         }) |case| {
             var ui = UiState{};
             try draw(.{
-                .frame = &frame,
+                .frame = if (case.full) &full_frame else &frame,
                 .tok_lane = &tok_lane,
                 .prime_lane = &prime_lane,
                 .engine = case.engine,
@@ -854,6 +940,7 @@ test "short accepted viewports never draw past the terminal" {
     };
 
     for (cases) |case| {
+        const view = test_viewport.viewport(case.cols, case.rows);
         var ui = UiState{};
         var buf: [frame_buf_size]u8 = undefined;
         var out: std.Io.Writer = .fixed(&buf);
@@ -866,13 +953,10 @@ test "short accepted viewports never draw past the terminal" {
             .hello = &hello,
             .hardware_info = null,
             .peers = case.peers,
-        }, &ui, tui.Viewport.fromWinsize(
-            .{ .col = case.cols, .row = case.rows, .xpixel = 0, .ypixel = 0 },
-            theme.limits,
-        ), &out);
+        }, &ui, view, &out);
 
         const rendered = out.buffered();
-        try std.testing.expect(renderedRowCount(rendered) <= case.rows);
+        try test_viewport.expectFits(rendered, view, "a terminal too short");
         try std.testing.expect(std.mem.indexOf(u8, rendered, "terminal too small") != null);
 
         var need_buf: [16]u8 = undefined;
@@ -908,6 +992,7 @@ test "tall viewport stays within the fixed frame buffer" {
     var engine = engine_mod.Engine{ .name = "zzz", .tok_s = 12.34 };
     engine.progress = .{ .have_report = true, .phase = 1 };
     const compare = engine_mod.Engine{ .name = "llama.cpp", .tok_s = 25 };
+    const view = test_viewport.viewport(200, 250);
     var ui = UiState{};
     var buf: [frame_buf_size]u8 = undefined;
     var out: std.Io.Writer = .fixed(&buf);
@@ -920,13 +1005,10 @@ test "tall viewport stays within the fixed frame buffer" {
         .hello = &hello,
         .hardware_info = null,
         .peers = &peers,
-    }, &ui, tui.Viewport.fromWinsize(
-        .{ .col = 200, .row = 250, .xpixel = 0, .ypixel = 0 },
-        theme.limits,
-    ), &out);
+    }, &ui, view, &out);
 
     try std.testing.expect(out.buffered().len < frame_buf_size);
-    try std.testing.expect(renderedRowCount(out.buffered()) <= 250);
+    try test_viewport.expectFits(out.buffered(), view, "a tall terminal");
 }
 
 test "telemetry and rates at the edges of their types draw a frame that fits" {
@@ -998,7 +1080,7 @@ test "telemetry and rates at the edges of their types draw a frame that fits" {
                         .peers = &peers,
                         .multi = multi,
                     }, &ui, view, &out);
-                    try expectFits(out.buffered(), cols, 60, view.content_w, "extreme telemetry");
+                    try test_viewport.expectFits(out.buffered(), view, "extreme telemetry");
                     try std.testing.expect(std.mem.indexOf(u8, out.buffered(), "inf") == null);
                 }
             }
@@ -1006,49 +1088,7 @@ test "telemetry and rates at the edges of their types draw a frame that fits" {
     }
 }
 
-fn renderedRowCount(rendered: []const u8) usize {
-    return std.mem.count(u8, rendered, "\n") + 1;
-}
-
-/// Assert a frame stays inside the viewport it was drawn for. A row wider than
-/// the terminal wraps, and a frame taller than it scrolls the header away,
-/// which a redraw from `[H` never brings back.
-fn expectFits(rendered: []const u8, cols: u16, rows: u16, content_w: usize, label: []const u8) !void {
-    // Rows end at the content's edge, which leaves the gutter free. Only the
-    // too-small message may use the whole width of the terminal.
-    const too_small = std.mem.indexOf(u8, rendered, "too small") != null or
-        std.mem.indexOf(u8, rendered, "need ≥") != null;
-    const budget: usize = if (too_small) cols else @min(cols, theme.margin + content_w);
-
-    var line_count: usize = 0;
-    var it = std.mem.splitScalar(u8, rendered, '\n');
-    while (it.next()) |line| {
-        line_count += 1;
-        const w = tui.cell.width(line);
-        if (w > budget) {
-            std.debug.print(
-                "{s}: row {d} is {d} cells wide against a budget of {d} ({d}-column terminal)\n",
-                .{ label, line_count, w, budget, cols },
-            );
-            return error.RowOverflowsViewport;
-        }
-    }
-    if (line_count > rows) {
-        std.debug.print(
-            "{s}: frame is {d} rows tall in a {d}-row terminal\n",
-            .{ label, line_count, rows },
-        );
-        return error.FrameOverflowsViewport;
-    }
-}
-
-// Widths and heights straddle every threshold the layout switches
-// on: the too-small floors, the stats column tiers (64, 100), the
-// vertical rhythm cutoff (28), and the double-size digit gates
-// (192 wide, 30 tall).
-const sweep_widths = [_]u16{ 20, 40, 55, 56, 57, 63, 64, 65, 79, 80, 99, 100, 101, 131, 132, 160, 191, 192, 199, 200, 201, 240 };
-const sweep_heights = [_]u16{ 6, 10, 19, 20, 21, 22, 23, 24, 25, 27, 28, 29, 30, 31, 36, 47, 60, 120 };
-const sweep_viewports = sweep_widths.len * sweep_heights.len;
+const sweep_viewports = test_viewport.widths.len * test_viewport.heights.len;
 /// Content cases per viewport, all drawn by an exhaustive sweep.
 const sweep_cases = 1920;
 /// A sampled sweep draws every `sweep_stride`-th of them.
@@ -1058,7 +1098,7 @@ test "no viewport renders a frame that overflows it" {
     // By default every viewport is visited but draws only every
     // `sweep_stride`-th content case, rotated per viewport so each case
     // still meets many viewports. `zig build ci` and `-Dexhaustive` draw
-    // all of them, ~760k frames. Frames are independent, so viewports are
+    // all of them, ~840k frames. Frames are independent, so viewports are
     // shared out over threads; the cases drawn do not depend on how many.
     const exhaustive = @import("test_options").exhaustive;
     var sweep: ViewportSweep = .{ .exhaustive = exhaustive };
@@ -1100,8 +1140,8 @@ const ViewportSweep = struct {
 /// Draw one viewport's content cases and check that each fits. Returns how
 /// many were drawn.
 fn sweepViewport(viewport: usize, exhaustive: bool) !usize {
-    const cols = sweep_widths[viewport / sweep_heights.len];
-    const rows = sweep_heights[viewport % sweep_heights.len];
+    const cols = test_viewport.widths[viewport / test_viewport.heights.len];
+    const rows = test_viewport.heights[viewport % test_viewport.heights.len];
 
     // Wide glyphs in the title bar: a phone can be named in Chinese.
     var hello = proto.Hello{};
@@ -1148,6 +1188,8 @@ fn sweepViewport(viewport: usize, exhaustive: bool) !usize {
 
     // One for every branch of `formatRate`, the clamp included.
     const rates = [_]f32{ 0, 9.87, 12.34, 123.4, 1234, 999_999 };
+    // By turns, as the rates go: the name is what the user types.
+    const compare_names = [_][]const u8{ "llama.cpp", "llama.cpp-b0000-a-build-of-forty-letters", "推理引擎推理引擎推理引擎推理引擎" };
 
     const flashes = [_]?[]const u8{
         null,
@@ -1166,7 +1208,6 @@ fn sweepViewport(viewport: usize, exhaustive: bool) !usize {
         .decode_tok_s = 12.34,
         .prefill_tok_s = 96.4,
     };
-    const compare = engine_mod.Engine{ .name = "llama.cpp", .tok_s = 25.0 };
 
     // No plate and every placement of one, in both art formats. With them the
     // output panel: off, empty, and full with the gap warning.
@@ -1229,20 +1270,22 @@ fn sweepViewport(viewport: usize, exhaustive: bool) !usize {
     var case_index: usize = 0;
     var drawn: usize = 0;
 
-    const view = tui.Viewport.fromWinsize(
-        .{ .col = cols, .row = rows, .xpixel = 0, .ypixel = 0 },
-        theme.limits,
-    );
+    const view = test_viewport.viewport(cols, rows);
+    // The narrowest footer there is shows this much of a message.
+    const flash_cells = theme.limits.min_cols - 1 - 2 * theme.margin;
     for ([_]usize{ 0, all_peers.len }) |peer_count| {
         for ([_]bool{ true, false }) |is_running| {
             for ([_]bool{ true, false }) |with_compare| {
-                for (rates) |rate| for (flashes) |flash| {
+                for (rates, 0..) |rate, rate_index| for (flashes) |flash| {
+                    const compare: engine_mod.Engine = .{ .name = compare_names[rate_index % compare_names.len], .tok_s = 25.0 };
                     var engine = running;
                     engine.tok_s = rate;
                     if (!is_running) engine.progress.phase = engine_mod.phase_done;
 
                     var ui = UiState{};
                     if (flash) |text| ui.flash(text);
+                    // However long the machine takes to draw what follows.
+                    ui.flash_until_ns = std.math.maxInt(i128);
                     for (plate_cases) |plate| for ([_]cli.Multi{ .bands, .race }) |multi| {
                         case_index += 1;
                         if (!exhaustive and (case_index + viewport + 1) % sweep_stride != 0) continue;
@@ -1269,7 +1312,17 @@ fn sweepViewport(viewport: usize, exhaustive: bool) !usize {
                             "{d}x{d} peers={d} running={} compare={} rate={d} flash={} plate={s} multi={s}",
                             .{ cols, rows, peer_count, is_running, with_compare, rate, flash != null, @tagName(plate.at), @tagName(multi) },
                         ) catch "case";
-                        try expectFits(out.buffered(), cols, rows, view.content_w, label);
+                        try test_viewport.expectFits(out.buffered(), view, label);
+                        if (test_viewport.isMessage(out.buffered())) continue;
+                        if (with_compare and multi == .bands) {
+                            errdefer std.debug.print("{s}: no rate to compare with\n", .{label});
+                            try std.testing.expect(std.mem.indexOf(u8, out.buffered(), " 25.00 tok/s") != null);
+                        }
+                        if (flash) |text| {
+                            errdefer std.debug.print("{s}: no message in the footer\n", .{label});
+                            const footer = out.buffered()[std.mem.lastIndexOfScalar(u8, out.buffered(), '\n').?..];
+                            try std.testing.expect(std.mem.indexOf(u8, footer, tui.cell.truncate(text, flash_cells)) != null);
+                        }
                     };
                 };
             }
@@ -1433,6 +1486,89 @@ test "the race footer shows a flash, like every other footer" {
     try std.testing.expect(std.mem.indexOf(u8, out.buffered(), "saved bench-") != null);
 }
 
+test "a lost probe is said on the frame of any terminal, whatever the names" {
+    var hello: proto.Hello = .{};
+    fillName(&hello.device_name, "Pixel 8 Pro");
+    fillName(&hello.soc_name, "Tensor G3");
+    const frame = proto.sentinelFrame(1);
+    const series: Series = .{};
+    var buf: [frame_buf_size]u8 = undefined;
+    for ([_]u16{ 56, 80, 90, 132 }) |cols| {
+        var ui: UiState = .{};
+        ui.setStatus("probe disconnected — reconnecting...");
+        var out: std.Io.Writer = .fixed(&buf);
+        const view = tui.Viewport.fromWinsize(.{ .col = cols, .row = 30, .xpixel = 0, .ypixel = 0 }, theme.limits);
+        try draw(.{
+            .frame = &frame,
+            .tok_lane = &series,
+            .prime_lane = &series,
+            .engine = .{ .name = "zzz", .tok_s = 0, .model = "DeepSeek-R1-Distill-Qwen-1.5B" },
+            .compare = null,
+            .hello = &hello,
+            .hardware_info = null,
+            .peers = &.{},
+        }, &ui, view, &out);
+        try test_viewport.expectFits(out.buffered(), view, "a lost probe");
+        try std.testing.expect(std.mem.indexOf(u8, out.buffered(), "○ reconnecting") != null);
+    }
+}
+
+test "a message is read whole at any width, and a lost probe leaves the keys" {
+    const prompt = "comparison still running — press r again to abandon it";
+    var buf: [frame_buf_size]u8 = undefined;
+    for ([_]bool{ false, true }) |race_view| {
+        for (theme.limits.min_cols - 1 - 2 * theme.margin..theme.limits.max_cols - 2 * theme.margin + 1) |content_w| {
+            var ui: UiState = .{};
+            ui.flash(prompt);
+            ui.flash_until_ns = std.math.maxInt(i128);
+            for ([_]bool{ false, true }) |lost| {
+                if (lost) ui.setStatus("probe disconnected — reconnecting...");
+                var out: std.Io.Writer = .fixed(&buf);
+                var canvas = tui.Canvas.init(&out, theme.margin, theme.canvas_style);
+                if (race_view) try renderRaceFooter(&canvas, &ui, content_w, false, false) else try renderFooter(&canvas, &ui, content_w, false);
+                const footer = out.buffered();
+                errdefer std.debug.print("{d} cells: {s}\n", .{ content_w, footer });
+                try std.testing.expect(tui.cell.width(footer) <= theme.margin + content_w);
+                const keys = std.mem.indexOf(u8, footer, "[r]") != null;
+                if (lost) {
+                    try std.testing.expect(keys);
+                    try std.testing.expect(std.mem.indexOf(u8, footer, "press r again") == null);
+                } else {
+                    // Beside the keys only when all of it fits there.
+                    try std.testing.expectEqual(keys, std.mem.indexOf(u8, footer, "« " ++ prompt ++ " »") != null);
+                    try std.testing.expect(std.mem.indexOf(u8, footer, tui.cell.truncate(prompt, content_w)) != null);
+                    try std.testing.expect(std.mem.indexOf(u8, footer, "press r again") != null);
+                }
+            }
+        }
+    }
+
+    const hello: proto.Hello = .{};
+    const frame = proto.sentinelFrame(1);
+    const series: Series = .{};
+    for ([_]cli.Multi{ .bands, .race }) |multi| {
+        for ([_]u16{ 56, 78, 80, 100 }) |cols| {
+            var ui: UiState = .{};
+            ui.flash(prompt);
+            var out: std.Io.Writer = .fixed(&buf);
+            const view = tui.Viewport.fromWinsize(.{ .col = cols, .row = 40, .xpixel = 0, .ypixel = 0 }, theme.limits);
+            try draw(.{
+                .frame = &frame,
+                .tok_lane = &series,
+                .prime_lane = &series,
+                .engine = .{ .name = "zzz", .tok_s = 0 },
+                .compare = null,
+                .hello = &hello,
+                .hardware_info = null,
+                .peers = &.{},
+                .multi = multi,
+            }, &ui, view, &out);
+            try test_viewport.expectFits(out.buffered(), view, "a message in the footer");
+            try std.testing.expect(std.mem.indexOf(u8, out.buffered(), "press r again") != null);
+        }
+    }
+}
+
 test "a dashboard without a model leads with model selection in both layouts" {
     const hello = proto.Hello{};
     const frame = proto.sentinelFrame(0);
@@ -1472,7 +1608,7 @@ test "a dashboard without a model leads with model selection in both layouts" {
                         try std.testing.expect(std.mem.indexOf(u8, rendered, "choose a model") != null);
                     }
                 }
-                try expectFits(rendered, cols, 32, view.content_w, "model selection guidance");
+                try test_viewport.expectFits(rendered, view, "model selection guidance");
             }
         }
     }

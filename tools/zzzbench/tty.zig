@@ -36,6 +36,14 @@ pub fn writeErr(bytes: []const u8) !void {
     try writeFd(std.posix.STDERR_FILENO, bytes);
 }
 
+/// The size of the terminal `writeErr` reaches, or null when that is none.
+/// What `write` reaches may be another: `tui.terminal.size` asks there.
+pub fn sizeErr() ?std.posix.winsize {
+    var size: std.posix.winsize = undefined;
+    if (std.c.ioctl(std.posix.STDERR_FILENO, std.c.T.IOCGWINSZ, &size) != 0) return null;
+    return size;
+}
+
 /// A writer for a command's output, through `buffer`. The caller flushes it,
 /// and returns the error of a write that failed.
 pub fn output(io: std.Io, buffer: []u8) std.Io.File.Writer {
