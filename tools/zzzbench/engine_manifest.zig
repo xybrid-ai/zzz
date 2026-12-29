@@ -1,12 +1,17 @@
 //! Declarative engine manifests and command resolution.
 
 const std = @import("std");
+const proto = @import("proto");
 
 pub const schema_version: u32 = 1;
 pub const manifest_bytes_max: usize = 64 * 1024;
-pub const argument_count_max: usize = 32;
-pub const environment_count_max: usize = 16;
-pub const command_bytes_max: usize = 8 * 1024;
+
+/// A command travels in one `proto.ExecRequest`, which sets these limits.
+/// `command_bytes_max` covers the text of each argument and `KEY=VALUE` entry
+/// and the two length bytes before it.
+pub const argument_count_max: usize = proto.ExecRequest.argv_count_max;
+pub const environment_count_max: usize = proto.ExecRequest.env_count_max;
+pub const command_bytes_max: usize = proto.ExecRequest.max_payload;
 
 pub const Parser = enum {
     zzz_binary,
@@ -43,6 +48,9 @@ pub const Fidelity = enum {
 /// is a device reached over SSH (a Raspberry Pi): a remote filesystem like
 /// Android's, but with its own layout.
 pub const Platform = enum { host, android, linux };
+
+/// What a template can name between braces.
+pub const Placeholder = enum { bin, model, threads, n_prompt, n_generate, prompt, kernel, workspace };
 
 pub const EnvironmentEntry = struct {
     key: []const u8,
@@ -131,8 +139,8 @@ pub const Diagnostic = struct {
             .invalid_value => "invalid field value",
             .invalid_id => "id must match [a-z0-9][a-z0-9_-]*",
             .invalid_placeholder => "unknown or misplaced placeholder",
-            .too_many_arguments => "resolved argv exceeds 32 entries",
-            .too_many_environment_entries => "environment exceeds 16 entries",
+            .too_many_arguments => std.fmt.comptimePrint("resolved argv exceeds {d} entries", .{argument_count_max}),
+            .too_many_environment_entries => std.fmt.comptimePrint("environment exceeds {d} entries", .{environment_count_max}),
         };
     }
 };
@@ -524,7 +532,7 @@ fn validateTemplates(scanner: *Scanner, field: []const u8, templates: []const []
         while (std.mem.indexOfScalarPos(u8, template, index, '{')) |open| {
             const close = std.mem.indexOfScalarPos(u8, template, open + 1, '}') orelse
                 return scanner.fail(.invalid_placeholder, field);
-            if (!validPlaceholder(template[open + 1 .. close])) {
+            if (std.meta.stringToEnum(Placeholder, template[open + 1 .. close]) == null) {
                 return scanner.fail(.invalid_placeholder, field);
             }
             index = close + 1;
@@ -533,17 +541,6 @@ fn validateTemplates(scanner: *Scanner, field: []const u8, templates: []const []
             return scanner.fail(.invalid_placeholder, field);
         }
     }
-}
-
-fn validPlaceholder(name: []const u8) bool {
-    const names = [_][]const u8{
-        "bin",        "model",  "threads", "n_prompt",
-        "n_generate", "prompt", "kernel",  "workspace",
-    };
-    for (names) |known| {
-        if (std.mem.eql(u8, name, known)) return true;
-    }
-    return false;
 }
 
 fn validID(id: []const u8) bool {
@@ -701,4 +698,86 @@ fn parseUnknownField(gpa: std.mem.Allocator) !void {
 test "a diagnostic that cannot be recorded for want of memory is not an invalid manifest" {
     const failing_allocator = @import("failing_allocator.zig");
     try failing_allocator.checkEach(parseUnknownField, .{});
+}
+
+test "templates reject placeholders that resolution could not expand" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const fields = [_]struct { name: []const u8, format: []const u8 }{
+        .{ .name = "bin.host", .format = "\"?\"" },
+        .{ .name = "bin.android", .format = "\"?\"" },
+        .{ .name = "bin.linux", .format = "\"?\"" },
+        .{ .name = "env.host", .format = "{ FIXTURE = \"?\" }" },
+        .{ .name = "env.android", .format = "{ FIXTURE = \"?\" }" },
+        .{ .name = "env.linux", .format = "{ FIXTURE = \"?\" }" },
+        .{ .name = "argv", .format = "[\"{bin}\", \"?\"]" },
+        .{ .name = "argv_prompt", .format = "[\"?\"]" },
+        .{ .name = "argv_kernel", .format = "[\"?\"]" },
+    };
+    const templates = [_][]const u8{
+        "{shell}",      "{Workspace}", "{workspace }",           "{}", "{{workspace}}",
+        "{",            "{workspace",  "x{workspace}{workspace", "}",  "workspace}",
+        "{workspace}}",
+    };
+    for (fields) |field| {
+        for (templates) |template| {
+            errdefer std.debug.print("{s} accepts {s}\n", .{ field.name, template });
+            const value = try std.mem.replaceOwned(u8, arena, field.format, "?", template);
+            var text: std.ArrayListUnmanaged(u8) = .empty;
+            try text.appendSlice(arena,
+                \\schema = 1
+                \\id = "fixture"
+                \\label = "Fixture"
+                \\parser = "zzz-binary"
+                \\fidelity = "streaming"
+                \\
+            );
+            if (!std.mem.startsWith(u8, field.name, "bin.")) try text.appendSlice(arena, "bin.host = \"/fixture\"\n");
+            if (!std.mem.eql(u8, field.name, "argv")) try text.appendSlice(arena, "argv = [\"{bin}\"]\n");
+            try text.print(arena, "{s} = {s}\n", .{ field.name, value });
+            var diagnostic: Diagnostic = .{};
+            try std.testing.expectError(error.InvalidManifest, parse(arena, "fixture.toml", text.items, &diagnostic));
+            try std.testing.expectEqual(Kind.invalid_placeholder, diagnostic.kind);
+            try std.testing.expectEqualStrings(field.name, diagnostic.field);
+        }
+    }
+}
+
+test "a manifest may list as many arguments and variables as a request can carry" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const head =
+        \\schema = 1
+        \\id = "fixture"
+        \\label = "Fixture"
+        \\parser = "zzz-binary"
+        \\fidelity = "streaming"
+        \\bin.host = "/fixture"
+        \\
+    ;
+    const arguments = "argv = [\"{bin}\"" ++ ", \"x\"" ** 31;
+    const variables = "env.host = { A = \"1\", B = \"1\", C = \"1\", D = \"1\", E = \"1\", F = \"1\", G = \"1\", H = \"1\"," ++
+        " I = \"1\", J = \"1\", K = \"1\", L = \"1\", M = \"1\", N = \"1\", O = \"1\", P = \"1\"";
+    var diagnostic: Diagnostic = .{};
+    const manifest = try parse(arena, "fixture.toml", head ++ variables ++ " }\n" ++ arguments ++ "]\n", &diagnostic);
+    try std.testing.expectEqual(@as(usize, 32), manifest.argv.len);
+    try std.testing.expectEqual(@as(usize, 16), manifest.environment.host.len);
+
+    try std.testing.expectError(
+        error.InvalidManifest,
+        parse(arena, "fixture.toml", head ++ arguments ++ ", \"x\"]\n", &diagnostic),
+    );
+    try std.testing.expectEqual(Kind.too_many_arguments, diagnostic.kind);
+    try std.testing.expectEqualStrings("argv", diagnostic.field);
+    try std.testing.expectEqualStrings("resolved argv exceeds 32 entries", diagnostic.message());
+
+    try std.testing.expectError(
+        error.InvalidManifest,
+        parse(arena, "fixture.toml", head ++ variables ++ ", Q = \"1\" }\n", &diagnostic),
+    );
+    try std.testing.expectEqual(Kind.too_many_environment_entries, diagnostic.kind);
+    try std.testing.expectEqualStrings("env.host", diagnostic.field);
+    try std.testing.expectEqualStrings("environment exceeds 16 entries", diagnostic.message());
 }

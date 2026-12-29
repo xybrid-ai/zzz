@@ -423,6 +423,7 @@ test "a comparison leaves a receipt that can be re-derived from" {
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
     const result = try comparison.execute(
+        testing.allocator,
         arena.allocator(),
         plan,
         EchoTransport.transport(),
@@ -502,6 +503,6 @@ test "a receipt that cannot be written for want of memory says so" {
     };
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
-    const result = try comparison.execute(arena.allocator(), plan, EchoTransport.transport(), null);
+    const result = try comparison.execute(testing.allocator, arena.allocator(), plan, EchoTransport.transport(), null);
     try failing_allocator.checkEach(writeWholeReceipt, .{ root, plan, result });
 }

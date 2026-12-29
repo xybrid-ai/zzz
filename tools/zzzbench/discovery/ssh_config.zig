@@ -982,13 +982,14 @@ test "at its byte limits a listing is whole; a file one byte past them is left o
     defer config.deinit();
     const main_text = try config.print("Include {s}/d/1 {s}/d/2\nHost last\n", .{ config.root, config.root });
     try config.write("config", main_text);
-    const long = "Host long" ++ "g" ** 200 ++ "\n";
+    // Longer than `main_text`, whose length depends on where this checkout is.
+    const name = try config.arena_state.allocator().alloc(u8, main_text.len);
+    @memset(name, 'g');
+    const long = try config.print("Host {s}\n", .{name});
     try config.write("d/1", long);
     try config.write("d/2", "Host two\n");
-    const name = long["Host ".len .. long.len - 1];
-    const file_bytes = @max(main_text.len, long.len);
-    try config.expect(.{ .file_bytes = file_bytes }, null, &.{ name, "two", "last" });
-    try config.write("d/1", "#" ** 512 ++ "\n" ++ long);
+    try config.expect(.{ .file_bytes = long.len }, null, &.{ name, "two", "last" });
+    try config.write("d/1", try config.print("{s}\n{s}", .{ "#" ** 512, long }));
     try config.expect(.{ .file_bytes = 513 + long.len }, null, &.{ name, "two", "last" });
     try config.expect(.{ .file_bytes = 512 + long.len }, .file_bytes, &.{ "two", "last" });
 

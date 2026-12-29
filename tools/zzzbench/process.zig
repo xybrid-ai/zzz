@@ -432,7 +432,7 @@ test "an answered collect ends the input only once the answer is in" {
 test "EOF does not turn an unexited TERM ignoring child into an unbounded wait" {
     const started = now();
     try std.testing.expectError(error.Timeout, capture(std.testing.allocator, std.testing.io, &.{
-        "/bin/sh", "-c", "trap '' TERM; exec 1>&- 2>&-; while :; do :; done",
+        "/bin/sh", "-c", "trap '' TERM; exec 1>&- 2>&-; exec sleep 30",
     }, 80, null));
     try std.testing.expect(now() - started < 2 * std.time.ns_per_s);
 }
@@ -473,7 +473,7 @@ test "a child that never exits is ended at the deadline, whatever it does with i
     var tool: StandIn = try .init("tool",
         \\case "$1" in
         \\  closed) exec 1>&- 2>&- ;;
-        \\  stubborn) trap '' TERM; while :; do :; done ;;
+        \\  stubborn) trap '' TERM ;;
         \\esac
         \\exec sleep 30
     );
@@ -811,7 +811,7 @@ test "running out of memory for output is not the child running out of time" {
 
 test "a cancelled task still ends and reaps its child" {
     const io = std.testing.io;
-    var tool: StandIn = try .init("tool", "trap '' TERM; echo >\"$STAND_IN/ready\"; while :; do :; done");
+    var tool: StandIn = try .init("tool", "trap '' TERM; echo >\"$STAND_IN/ready\"; exec sleep 30");
     defer tool.deinit();
     const Task = struct {
         fn ended(child: *std.process.Child) bool {

@@ -47,6 +47,9 @@ pub const ScanOptions = struct {
     config_home: ?[]const u8 = null,
 };
 
+/// Every model under the workspace, the Hugging Face cache and the configured
+/// directories, by name. `arena` owns the list and its strings; the work of
+/// finding them comes from `gpa` and is freed.
 pub fn scan(
     gpa: std.mem.Allocator,
     arena: std.mem.Allocator,
@@ -55,12 +58,13 @@ pub fn scan(
 ) ![]Model {
     var models: std.ArrayListUnmanaged(Model) = .empty;
     defer models.deinit(gpa);
-    // Resolved paths of everything already listed. Kept beside the
-    // models rather than inside them so the JSON contract stays the
-    // path the operator can actually type.
-    var seen: std.ArrayListUnmanaged([:0]u8) = .empty;
+    // Resolved paths of everything already listed, each owned by the set.
+    // Kept beside the models rather than inside them so the JSON contract
+    // stays the path the operator can actually type.
+    var seen: std.StringHashMapUnmanaged(void) = .empty;
     defer {
-        for (seen.items) |path| gpa.free(path);
+        var paths = seen.keyIterator();
+        while (paths.next()) |path| gpa.free(path.*);
         seen.deinit(gpa);
     }
 
@@ -96,7 +100,7 @@ fn scanRoot(
     root: []const u8,
     source: Source,
     models: *std.ArrayListUnmanaged(Model),
-    seen: *std.ArrayListUnmanaged([:0]u8),
+    seen: *std.StringHashMapUnmanaged(void),
 ) !void {
     var dir = std.Io.Dir.cwd().openDir(io, root, .{ .iterate = true }) catch |err| switch (err) {
         error.FileNotFound, error.NotDir, error.AccessDenied => return,
@@ -116,34 +120,28 @@ fn scanRoot(
         // `Sample-8B.gguf` pointing at a blob named after its SHA, and
         // the name is where both the display name and the quant tag
         // live. Symlinks open fine on every consumer of this path.
-        const canonical = std.Io.Dir.cwd().realPathFileAlloc(io, joined, gpa) catch |err| switch (err) {
-            error.OutOfMemory, error.Canceled => |e| return e,
+        var canonical_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+        const canonical_len = std.Io.Dir.cwd().realPathFile(io, joined, &canonical_buf) catch |err| switch (err) {
+            error.Canceled => return error.Canceled,
             else => continue,
         };
-        var keep_canonical = false;
-        defer if (!keep_canonical) gpa.free(canonical);
-        if (contains(seen.items, canonical)) continue;
+        const canonical = canonical_buf[0..canonical_len];
+        if (seen.contains(canonical)) continue;
         // Unreadable, or not a GGUF: not a model to offer.
         const model = inspect(gpa, arena, joined, source) catch |err| switch (err) {
             error.OutOfMemory, error.Canceled => |e| return e,
             else => continue,
         };
-        try models.append(gpa, model);
-        try seen.append(gpa, canonical);
-        keep_canonical = true;
+        try models.ensureUnusedCapacity(gpa, 1);
+        try seen.ensureUnusedCapacity(gpa, 1);
+        seen.putAssumeCapacityNoClobber(try gpa.dupe(u8, canonical), {});
+        models.appendAssumeCapacity(model);
     }
 }
 
 fn endsWithGguf(path: []const u8) bool {
     if (path.len < ".gguf".len) return false;
     return std.ascii.eqlIgnoreCase(path[path.len - ".gguf".len ..], ".gguf");
-}
-
-fn contains(paths: []const [:0]u8, path: []const u8) bool {
-    for (paths) |seen| {
-        if (std.mem.eql(u8, seen, path)) return true;
-    }
-    return false;
 }
 
 /// One GGUF, described from its path and header.
@@ -777,4 +775,114 @@ test "a path that cannot be resolved for want of memory is not an unknown model"
     const failing_io = @import("failing_io.zig");
     try std.testing.expectError(error.Canceled, select(gpa, failing_io.realPath(error.Canceled), tmp.dir, &models, "Demo-1B-Q4_0.gguf"));
     try std.testing.expectError(error.Canceled, select(gpa, failing_io.access(error.Canceled), tmp.dir, &models, "elsewhere.gguf"));
+}
+
+const Listed = struct { name: []const u8, path: []const u8, source: Source };
+
+/// What `scan` lists, worked out the plainest way: every root in turn, a file
+/// kept unless one before it resolves to the same path, then an insertion sort
+/// by name and path. `arena` owns the result.
+fn referenceList(arena: std.mem.Allocator, roots: []const struct { []const u8, Source }) ![]const Listed {
+    const io = std.testing.io;
+    var listed: std.ArrayListUnmanaged(Listed) = .empty;
+    var resolved: std.ArrayListUnmanaged([]const u8) = .empty;
+    for (roots) |root| {
+        var dir = try std.Io.Dir.cwd().openDir(io, root[0], .{ .iterate = true });
+        defer dir.close(io);
+        var walker = try dir.walk(arena);
+        defer walker.deinit();
+        next_file: while (try walker.next(io)) |entry| {
+            if (!std.ascii.endsWithIgnoreCase(entry.basename, ".gguf")) continue;
+            const path = try std.fmt.allocPrint(arena, "{s}/{s}", .{ root[0], entry.path });
+            const text = std.Io.Dir.cwd().readFileAlloc(io, path, arena, .unlimited) catch continue;
+            if (!std.mem.eql(u8, text, empty_gguf)) continue;
+            const canonical = try std.Io.Dir.cwd().realPathFileAlloc(io, path, arena);
+            for (resolved.items) |other| if (std.mem.eql(u8, other, canonical)) continue :next_file;
+            try resolved.append(arena, canonical);
+            const model: Listed = .{ .name = proto.deriveModelName(path), .path = path, .source = root[1] };
+            var at: usize = 0;
+            while (at < listed.items.len) : (at += 1) {
+                const other = listed.items[at];
+                const order = std.ascii.orderIgnoreCase(model.name, other.name);
+                if (order == .lt or (order == .eq and std.mem.order(u8, model.path, other.path) == .lt)) break;
+            }
+            try listed.insert(arena, at, model);
+        }
+    }
+    return listed.items;
+}
+
+test "a file reached by many links is listed once, by the name first walked, in name order" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const hub = ".cache/huggingface/hub/models--example";
+    for ([_][]const u8{ "fixtures/models/nested", hub ++ "/blobs", hub ++ "/snapshots/1", hub ++ "/snapshots/2", "more", ".config/zzzbench" }) |path| {
+        try tmp.dir.createDirPath(io, path);
+    }
+    // Each blob is reached from both snapshots, every second one from a
+    // configured directory too, and every third from the workspace first.
+    var buf: [2][128]u8 = undefined;
+    for (0..40) |i| {
+        const blob = try std.fmt.bufPrint(&buf[0], hub ++ "/blobs/{x:0>12}", .{i * 0x9e3779b1});
+        try tmp.dir.writeFile(io, .{ .sub_path = blob, .data = empty_gguf });
+        const target = try tmp.dir.realPathFileAlloc(io, blob, arena);
+        const name = if (i % 4 == 0) "demo" else "Demo";
+        for ([_][]const u8{ "1", "2" }) |snapshot| {
+            try tmp.dir.symLink(io, target, try std.fmt.bufPrint(&buf[1], hub ++ "/snapshots/{s}/{s}-{d}B-Q4_0.gguf", .{ snapshot, name, i }), .{});
+        }
+        if (i % 2 == 0) try tmp.dir.symLink(io, target, try std.fmt.bufPrint(&buf[1], "more/Again-{d}B-Q8_0.gguf", .{i}), .{});
+        if (i % 3 == 0) try tmp.dir.symLink(io, target, try std.fmt.bufPrint(&buf[1], "fixtures/models/nested/Work-{d}B-F16.GGUF", .{i}), .{});
+    }
+    // Two files that share a name are two models.
+    try tmp.dir.writeFile(io, .{ .sub_path = "more/Demo-1B-Q4_0.gguf", .data = empty_gguf });
+    try tmp.dir.writeFile(io, .{ .sub_path = "more/not-a-model.gguf", .data = "GGUF" });
+    try tmp.dir.symLink(io, "nowhere.gguf", "more/dangling.gguf", .{});
+    try tmp.dir.symLink(io, "../fixtures", "more/directory.gguf", .{ .is_directory = true });
+    try tmp.dir.writeFile(io, .{ .sub_path = ".config/zzzbench/config.toml", .data = "model_dirs = [\"~/more\"]\n" });
+
+    const root = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    const models = try scan(gpa, arena, io, .{ .workspace_path = root, .home = root });
+    const expected = try referenceList(arena, &.{
+        .{ try std.fs.path.join(arena, &.{ root, "fixtures", "models" }), .workspace },
+        .{ try std.fs.path.join(arena, &.{ root, ".cache", "huggingface", "hub" }), .huggingface },
+        .{ try std.fs.path.join(arena, &.{ root, "more" }), .config },
+    });
+    try std.testing.expectEqual(@as(usize, 41), models.len);
+    try std.testing.expectEqual(expected.len, models.len);
+    for (expected, models) |want, model| {
+        try std.testing.expectEqualStrings(want.path, model.path);
+        try std.testing.expectEqualStrings(want.name, model.name);
+        try std.testing.expectEqual(want.source, model.source);
+    }
+}
+
+test "one blob linked from two roots is listed under the first root's name, not the blob's" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const hub = ".cache/huggingface/hub";
+    for ([_][]const u8{ "fixtures/models", hub }) |path| try tmp.dir.createDirPath(io, path);
+    try tmp.dir.writeFile(io, .{ .sub_path = hub ++ "/0123abcd", .data = empty_gguf });
+    try tmp.dir.symLink(io, "../../" ++ hub ++ "/0123abcd", "fixtures/models/Sample-8B-Q4_0.gguf", .{});
+    try tmp.dir.symLink(io, "0123abcd", hub ++ "/Other-1B-Q8_0.gguf", .{});
+    const root = try tmp.dir.realPathFileAlloc(io, ".", arena);
+
+    const models = try scan(gpa, arena, io, .{ .workspace_path = root, .home = root });
+    try std.testing.expectEqual(@as(usize, 1), models.len);
+    try std.testing.expectEqualStrings("Sample-8B", models[0].name);
+    try std.testing.expectEqualStrings("Q4_0", models[0].quant);
+    try std.testing.expectEqual(Source.workspace, models[0].source);
+    try std.testing.expectEqualStrings(
+        try std.fs.path.join(arena, &.{ root, "fixtures", "models", "Sample-8B-Q4_0.gguf" }),
+        models[0].path,
+    );
 }

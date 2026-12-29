@@ -25,6 +25,7 @@
 //!   # terminal B:
 //!   zig build zzzbench -- /tmp/zzzprobe.sock
 
+const builtin = @import("builtin");
 const std = @import("std");
 const proto = @import("proto");
 const net = @import("net_compat");
@@ -44,6 +45,7 @@ const device = @import("discovery/device.zig");
 const logos_preview = @import("logos_preview.zig");
 const model_catalog = @import("model_catalog.zig");
 const model_picker = @import("model_picker.zig");
+const model_selection = @import("model_selection.zig");
 const params_editor = @import("params_editor.zig");
 const picker_screen = @import("ui/picker_screen.zig");
 const model_sync = @import("model_sync.zig");
@@ -371,7 +373,6 @@ fn bench(init: std.process.Init) !cli.ExitStatus {
         peers,
         model_target_buf[0..model_target_count],
         allocator,
-        init.arena.allocator(),
         init.io,
         workspace_path,
         cache_root,
@@ -632,7 +633,6 @@ const ssh_model_refusal = "model picker unavailable: no model target for this SS
 const Session = struct {
     io: std.Io,
     allocator: std.mem.Allocator,
-    arena: std.mem.Allocator,
     endpoint: []const u8,
     peers: []Peer,
     model_targets: []const model_sync.Target,
@@ -649,7 +649,10 @@ const Session = struct {
     runner: engine_mod.Runner,
     engine_bin: []const u8,
     engine_model: []const u8,
-    selected_model: ?model_catalog.Model = null,
+    /// Owns the chosen model and its paths on the devices. `adoptSelection`
+    /// points the fields that borrow from it at a new one; `replaceDevices`
+    /// moves it to the session it builds; `deinit` frees it.
+    selection: model_selection.Selection = .{},
     model_sync_required: bool = false,
     /// Title-bar model name to use when the probe's Hello carries
     /// none. Held separately rather than assigned once, because
@@ -742,7 +745,6 @@ const Session = struct {
         peers: []Peer,
         model_targets: []const model_sync.Target,
         allocator: std.mem.Allocator,
-        arena: std.mem.Allocator,
         io: std.Io,
         workspace_path: []const u8,
         cache_root: []const u8,
@@ -761,7 +763,6 @@ const Session = struct {
         return .{
             .io = io,
             .allocator = allocator,
-            .arena = arena,
             .endpoint = opts.endpoint,
             .peers = peers,
             .model_targets = model_targets,
@@ -799,6 +800,7 @@ const Session = struct {
         for (self.peers) |*peer| peer.deinit();
         if (self.sock_opt) |s| net.close(s);
         self.sock_opt = null;
+        self.selection.deinit();
         // Last: `peers` and `endpoint` may live in it.
         if (self.device_arena) |*owned| owned.deinit();
         self.device_arena = null;
@@ -1107,7 +1109,6 @@ const Session = struct {
     /// visibly moves between frames.
     const SyncPainter = struct {
         tick: usize = 0,
-        render: bool = true,
 
         fn reporter(self: *SyncPainter) model_sync.Reporter {
             return .{ .ctx = self, .paint = paintErased };
@@ -1119,7 +1120,8 @@ const Session = struct {
         }
 
         fn paint(self: *SyncPainter, status: model_sync.Status) void {
-            if (!self.render) return;
+            // Zig's build runner reserves a test's stdout for its protocol.
+            if (builtin.is_test) return;
             self.tick += 1;
             var shown = status;
             shown.tick = self.tick;
@@ -1341,9 +1343,7 @@ const Session = struct {
     fn chooseComparisonDevices(self: *Session) !void {
         try device_picker.searching();
         // The candidate lists are needed until the selection is
-        // installed and no longer. `self.arena` lives as long as the
-        // process, so taking them from it kept every list from every
-        // `c` press — cancelled ones included — for the whole session.
+        // installed or cancelled, and no longer.
         var scratch_state = std.heap.ArenaAllocator.init(self.allocator);
         defer scratch_state.deinit();
         const scratch = scratch_state.allocator();
@@ -1431,6 +1431,8 @@ const Session = struct {
         endpoint: []const u8 = "",
         peers: []Peer,
         targets: []model_sync.Target,
+        /// A kept device's model path, still owned by the session's
+        /// `selection`: unlike the rest, that goes on to the next session.
         paths: [model_sync.max_targets][]const u8 = @splat(""),
         policies: [model_sync.max_targets]RunPolicy,
         pinned: [model_sync.max_targets]bool,
@@ -1456,7 +1458,7 @@ const Session = struct {
         // will refuse this set. Finding that out after the swap traded
         // a working session for one where `r` and `m` both repeat the
         // refusal, with no way out but removing the device again.
-        if (self.selected_model != null and mixesModelSupport(set.targets)) {
+        if (self.selection.current() != null and mixesModelSupport(set.targets)) {
             owned.deinit();
             self.ui.flash("devices unchanged — a manual or iOS device cannot take the selected model");
             return;
@@ -1471,7 +1473,7 @@ const Session = struct {
         };
         self.settlePeers();
         self.adoptPeerCoreCounts();
-        if (self.selected_model) |model| {
+        if (self.selection.current()) |model| {
             const plan = self.planSinks();
             if (plan.refusal) |why| {
                 self.ui.flash(why);
@@ -1580,21 +1582,32 @@ const Session = struct {
         options.prompt = self.prompt;
         options.show_output = self.ui.show_output;
         options.multi = .race;
-        const chosen_model = self.selected_model;
+        const launch_model = self.launch_options.engine_model;
+        // `paths` and `engine_model` may point into the selection, so it is
+        // moved past `deinit` rather than copied.
+        const selection = self.selection.take();
         // No live object is copied: close the old sockets and construct fresh
         // state in place, then connect only after its buffers are stable.
         self.deinit();
-        self.* = Session.init(options, peers, targets, self.allocator, self.arena, self.io, self.workspace_path, self.cache_root, self.environ);
+        self.* = Session.init(options, peers, targets, self.allocator, self.io, self.workspace_path, self.cache_root, self.environ);
         self.model_paths = paths;
         self.policies = policies;
         self.threads_pinned = pinned;
-        self.selected_model = chosen_model;
-        self.model_sync_required = chosen_model != null;
+        self.selection = selection;
+        self.model_sync_required = selection.current() != null;
+        // The launch options outlast a selection: they name only what `main`
+        // owns.
+        self.launch_options.engine_model = launch_model;
     }
 
     /// True only after every target has accepted the selection. A run
     /// requested through the picker must not continue on cancel or failure.
     fn selectModel(self: *Session) bool {
+        return self.selectModelWith(model_picker.interactive);
+    }
+
+    // As with `startRunWithPicker`, the terminal stays at the boundary.
+    fn selectModelWith(self: *Session, comptime pick: fn ([]const model_catalog.Model) anyerror!usize) bool {
         if (self.isAnyRunning()) {
             self.ui.flash("finish the current benchmark before changing model");
             return false;
@@ -1610,7 +1623,11 @@ const Session = struct {
         // read as a hang if the dashboard just sits there.
         var painter: SyncPainter = .{};
         painter.paint(.{ .phase = .scanning });
-        const models = model_catalog.scan(self.allocator, self.arena, self.io, .{
+        // The catalogue goes when this attempt ends, however it ends:
+        // `applyModel` copies the one model that is kept.
+        var catalogue: std.heap.ArenaAllocator = .init(self.allocator);
+        defer catalogue.deinit();
+        const models = model_catalog.scan(self.allocator, catalogue.allocator(), self.io, .{
             .workspace_path = self.workspace_path,
             .home = self.home,
             .config_home = self.config_home,
@@ -1623,7 +1640,7 @@ const Session = struct {
             self.ui.flash("no models found — run `zzzbench models`");
             return false;
         }
-        const selected = model_picker.interactive(models) catch |err| {
+        const selected = pick(models) catch |err| {
             if (err == error.SelectionCancelled) {
                 self.ui.flash("model selection cancelled");
             } else {
@@ -1660,7 +1677,11 @@ const Session = struct {
         }
         var painter: SyncPainter = .{};
         painter.paint(.{ .phase = .scanning });
-        const models = model_catalog.scan(self.allocator, self.arena, self.io, .{
+        // The catalogue goes when this attempt ends, however it ends:
+        // `applyModel` copies the one model that is kept.
+        var catalogue: std.heap.ArenaAllocator = .init(self.allocator);
+        defer catalogue.deinit();
+        const models = model_catalog.scan(self.allocator, catalogue.allocator(), self.io, .{
             .workspace_path = self.workspace_path,
             .home = self.home,
             .config_home = self.config_home,
@@ -1700,65 +1721,87 @@ const Session = struct {
         try self.applyModel(plan, model, &painter);
     }
 
+    /// Put `choice` on every device in `plan` and run it from now on. It is
+    /// copied first, so it may come from a catalogue the caller frees or be
+    /// `selection.current()`; the caller must not use it after.
     fn applyModel(
         self: *Session,
         plan: SinkPlan,
-        model: model_catalog.Model,
+        choice: model_catalog.Model,
         painter: *SyncPainter,
     ) !void {
-        if (model.unavailableReason()) |reason| {
-            self.ui.flashFmt("{s}: {s}", .{ model.name, reason });
-            try tty.diagLine("zzzbench: {s}: {s}\n", .{ model.name, reason });
+        if (choice.unavailableReason()) |reason| {
+            self.ui.flashFmt("{s}: {s}", .{ choice.name, reason });
+            try tty.diagLine("zzzbench: {s}: {s}\n", .{ choice.name, reason });
             return error.UnsupportedDecodeModel;
         }
+        const requested = self.selection.request(self.allocator, choice) catch |err| return self.syncFailed(err);
+        const model = requested.model;
         // Keep the requested choice across a partial sync failure. Until all
         // devices accept it, r retries this selection instead of racing a
         // mixture of the old and new models.
-        self.selected_model = model;
         self.model_sync_required = true;
         var targets: [model_sync.max_targets]model_sync.Target = undefined;
         for (plan.sinks[0..plan.len], 0..) |sink, i| targets[i] = self.syncTarget(sink);
-        const prepared = model_sync.prepare(
+        requested.prepared = model_sync.prepare(
             self.allocator,
-            self.arena,
+            requested.arena.allocator(),
             self.io,
             self.workspace_path,
             self.cache_root,
             targets[0..plan.len],
             model,
             painter.reporter(),
-        ) catch |err| {
-            self.ui.flashFmt("model sync failed: {s}", .{@errorName(err)});
-            try tty.diagLine("zzzbench: model sync failed: {s}\n", .{@errorName(err)});
-            return error.ModelSyncFailed;
-        };
+        ) catch |err| return self.syncFailed(err);
 
         painter.paint(.{ .phase = .pointing, .model = model.name });
-        for (plan.sinks[0..plan.len], 0..) |sink, i| {
-            switch (sink.target.kind) {
-                .host => {
-                    self.engine_model = prepared.paths[i];
-                    // The title bar names the *primary*. A host peer
-                    // sharing that field would relabel the phone.
-                    if (sink.socket == null or sink.socket.? == 0) {
-                        self.fallback_model_name = model.name;
-                        self.engine.model = model.name;
-                    }
-                },
-                .android, .ssh => {
-                    const socket = sink.socket.?;
-                    self.model_paths[socket] = prepared.paths[i];
-                    self.configureRemote(socket, prepared.paths[i]) catch |err| {
-                        self.ui.flashFmt("model select failed: {s}", .{@errorName(err)});
-                        try tty.diagLine("zzzbench: model select failed: {s}\n", .{@errorName(err)});
-                        return error.ModelSelectFailed;
-                    };
-                },
-                .unsupported => unreachable,
-            }
+        self.adoptSelection(plan);
+        for (plan.sinks[0..plan.len]) |sink| {
+            if (sink.target.kind == .host) continue;
+            const socket = sink.socket.?;
+            self.configureRemote(socket, self.model_paths[socket]) catch |err| {
+                self.ui.flashFmt("model select failed: {s}", .{@errorName(err)});
+                try tty.diagLine("zzzbench: model select failed: {s}\n", .{@errorName(err)});
+                return error.ModelSelectFailed;
+            };
         }
         self.model_sync_required = false;
         self.ui.flashFmt("model selected: {s}", .{model.name});
+    }
+
+    fn syncFailed(self: *Session, err: anyerror) anyerror {
+        self.ui.flashFmt("model sync failed: {s}", .{@errorName(err)});
+        try tty.diagLine("zzzbench: model sync failed: {s}\n", .{@errorName(err)});
+        return error.ModelSyncFailed;
+    }
+
+    /// Point every field that names a model at the requested one, which every
+    /// device in `plan` has, and only then free the one it replaces. Nothing
+    /// here can fail, so the session is never left between the two.
+    ///
+    /// No field is missed. Every path is reset, and the fields a host sink
+    /// sets borrow from a selection only while the host is one of the
+    /// devices: `replaceDevices`, which can take it out, resets them.
+    fn adoptSelection(self: *Session, plan: SinkPlan) void {
+        const requested = self.selection.requested.?;
+        self.model_paths = @splat("");
+        for (plan.sinks[0..plan.len], requested.prepared.paths[0..plan.len]) |sink, path| {
+            switch (sink.target.kind) {
+                .host => {
+                    self.engine_model = path;
+                    // The title bar names the *primary*. A host peer
+                    // sharing that field would relabel the phone.
+                    if (sink.socket == null or sink.socket.? == 0) {
+                        self.fallback_model_name = requested.model.name;
+                        self.engine.model = requested.model.name;
+                    }
+                },
+                .android, .ssh => self.model_paths[sink.socket.?] = path,
+                .unsupported => unreachable,
+            }
+        }
+        if (self.selection.applied) |replaced| std.debug.assert(self.engine_model.ptr != replaced.model.path.ptr);
+        self.selection.apply();
     }
 
     /// What model sync is handed for a sink. An SSH device's models go to
@@ -2017,11 +2060,12 @@ const Session = struct {
         if (!self.hasRunModel()) {
             const plan = self.planSinks();
             if (plan.refusal == null) {
-                if (self.model_sync_required and self.selected_model != null) {
+                const chosen = if (self.model_sync_required) self.selection.current() else null;
+                if (chosen) |model| {
                     // A device that reconnects after selection still needs
                     // the chosen model; retry that sync before starting.
                     var painter: SyncPainter = .{};
-                    self.applyModel(plan, self.selected_model.?, &painter) catch return;
+                    self.applyModel(plan, model, &painter) catch return;
                 } else if (!pick(self)) return;
             } else {
                 self.ui.flash(plan.refusal.?);
@@ -2852,8 +2896,7 @@ const RunTest = struct {
     const targets = [_]model_sync.Target{ .{ .kind = .host, .id = "localhost" }, .{ .kind = .android, .id = "test-phone" } };
 
     fn choose(session: *Session) bool {
-        // Zig's build runner reserves stdout for its test protocol.
-        var painter: Session.SyncPainter = .{ .render = false };
+        var painter: Session.SyncPainter = .{};
         session.applyModel(session.planSinks(), model, &painter) catch return false;
         return true;
     }
@@ -2897,7 +2940,7 @@ test "host dashboard checks the exact exit before accepting buffered stdout" {
     var environ: std.process.Environ.Map = .init(std.testing.allocator);
     defer environ.deinit();
     // With no discovery targets and no connected probe, use local fallback.
-    var session = Session.init(.{}, &.{}, &.{}, std.testing.allocator, std.testing.allocator, std.testing.io, "/workspace", "/cache", &environ);
+    var session = Session.init(.{}, &.{}, &.{}, std.testing.allocator, std.testing.io, "/workspace", "/cache", &environ);
     defer session.deinit();
     inline for (.{ 7, 0 }) |code| {
         var fixture = try RunTest.startHost(&session, RunTest.done ++ std.fmt.comptimePrint("exit {d}", .{code}));
@@ -2911,7 +2954,7 @@ test "host dashboard grants a late terminal report one full finish window" {
     if (@import("builtin").os.tag != .macos) return error.SkipZigTest;
     var environ: std.process.Environ.Map = .init(std.testing.allocator);
     defer environ.deinit();
-    var session = Session.init(.{}, &.{}, RunTest.targets[0..1], std.testing.allocator, std.testing.allocator, std.testing.io, "/workspace", "/cache", &environ);
+    var session = Session.init(.{}, &.{}, RunTest.targets[0..1], std.testing.allocator, std.testing.io, "/workspace", "/cache", &environ);
     defer session.deinit();
     var fixture = try RunTest.startHost(&session, RunTest.done ++ "kill -STOP $$; exit 0");
     defer fixture.deinit();
@@ -2942,7 +2985,7 @@ test "host dashboard grants exit one full finish window despite buffered stdout"
     if (@import("builtin").os.tag != .macos) return error.SkipZigTest;
     var environ: std.process.Environ.Map = .init(std.testing.allocator);
     defer environ.deinit();
-    var session = Session.init(.{}, &.{}, RunTest.targets[0..1], std.testing.allocator, std.testing.allocator, std.testing.io, "/workspace", "/cache", &environ);
+    var session = Session.init(.{}, &.{}, RunTest.targets[0..1], std.testing.allocator, std.testing.io, "/workspace", "/cache", &environ);
     defer session.deinit();
     var fixture = try RunTest.startHost(&session, RunTest.done ++ "exit 0");
     defer fixture.deinit();
@@ -2965,7 +3008,7 @@ test "host dashboard expires idle and finishing runs at their deadlines" {
     if (@import("builtin").os.tag != .macos) return error.SkipZigTest;
     var environ: std.process.Environ.Map = .init(std.testing.allocator);
     defer environ.deinit();
-    var session = Session.init(.{}, &.{}, RunTest.targets[0..1], std.testing.allocator, std.testing.allocator, std.testing.io, "/workspace", "/cache", &environ);
+    var session = Session.init(.{}, &.{}, RunTest.targets[0..1], std.testing.allocator, std.testing.io, "/workspace", "/cache", &environ);
     defer session.deinit();
     for ([_]bool{ false, true }) |finishing| {
         const stop = "kill -STOP $$; exit 0";
@@ -2987,7 +3030,7 @@ test "host dashboard retires both pipes before exit and stays cancellable" {
     if (@import("builtin").os.tag != .macos) return error.SkipZigTest;
     var environ: std.process.Environ.Map = .init(std.testing.allocator);
     defer environ.deinit();
-    var session = Session.init(.{}, &.{}, RunTest.targets[0..1], std.testing.allocator, std.testing.allocator, std.testing.io, "/workspace", "/cache", &environ);
+    var session = Session.init(.{}, &.{}, RunTest.targets[0..1], std.testing.allocator, std.testing.io, "/workspace", "/cache", &environ);
     defer session.deinit();
     const Action = enum { resume_child, cancel, timeout };
     for (std.enums.values(Action)) |action| {
@@ -3022,7 +3065,7 @@ test "host dashboard drains a noisy engine while servicing a peer" {
     var peers = [_]Peer{.{ .label = "phone", .endpoint = "tcp:8001" }};
     const phone = try RunTest.connectPhone(&peers[0]);
     defer net.close(phone);
-    var session = Session.init(.{}, &peers, &RunTest.targets, std.testing.allocator, std.testing.allocator, std.testing.io, "/workspace", "/cache", &environ);
+    var session = Session.init(.{}, &peers, &RunTest.targets, std.testing.allocator, std.testing.io, "/workspace", "/cache", &environ);
     defer session.deinit();
     // Two MiB exceeds pipe capacity. Only a reader that keeps draining
     // past the prefix lets the child reach the terminal report.
@@ -3052,7 +3095,7 @@ test "host dashboard drains a noisy engine while servicing a peer" {
 test "host dashboard rejects signals, missing or invalid measurements and broken tails" {
     var environ: std.process.Environ.Map = .init(std.testing.allocator);
     defer environ.deinit();
-    var session = Session.init(.{}, &.{}, RunTest.targets[0..1], std.testing.allocator, std.testing.allocator, std.testing.io, "/workspace", "/cache", &environ);
+    var session = Session.init(.{}, &.{}, RunTest.targets[0..1], std.testing.allocator, std.testing.io, "/workspace", "/cache", &environ);
     defer session.deinit();
     const done = RunTest.done;
     const empty = comptime blk: {
@@ -3085,7 +3128,7 @@ test "run selection starts the local process immediately after the model is appl
     defer environ.deinit();
     var engine_fixture = try RunTest.engineFixture();
     defer engine_fixture.deinit();
-    var session = Session.init(.{ .engine_bin = engine_fixture.path, .n_generate = 64 }, &.{}, RunTest.targets[0..1], std.testing.allocator, std.testing.allocator, std.testing.io, "/workspace", "/cache", &environ);
+    var session = Session.init(.{ .engine_bin = engine_fixture.path, .n_generate = 64 }, &.{}, RunTest.targets[0..1], std.testing.allocator, std.testing.io, "/workspace", "/cache", &environ);
     defer session.deinit();
     try std.testing.expect(!session.hasRunModel());
     session.startRunWithPicker(RunTest.choose);
@@ -3101,14 +3144,14 @@ test "run selection cancellation neither launches nor clears the previous result
     defer environ.deinit();
     var engine_fixture = try RunTest.engineFixture();
     defer engine_fixture.deinit();
-    var session = Session.init(.{ .engine_bin = engine_fixture.path }, &.{}, RunTest.targets[0..1], std.testing.allocator, std.testing.allocator, std.testing.io, "/workspace", "/cache", &environ);
+    var session = Session.init(.{ .engine_bin = engine_fixture.path }, &.{}, RunTest.targets[0..1], std.testing.allocator, std.testing.io, "/workspace", "/cache", &environ);
     defer session.deinit();
     session.engine.tok_s = 42;
     session.tok_lane.push(42);
     session.startRunWithPicker(RunTest.cancel);
     try std.testing.expect(!session.runner.isRunning());
     try std.testing.expect(!session.isAnyRunning());
-    try std.testing.expect(session.selected_model == null);
+    try std.testing.expect(session.selection.current() == null);
     try std.testing.expectEqual(@as(f32, 42), session.engine.tok_s);
     try std.testing.expectEqual(@as(usize, 1), session.tok_lane.count);
     try std.testing.expectEqualStrings("model selection cancelled", session.ui.currentFlash().?);
@@ -3122,7 +3165,7 @@ test "run selection launches the Mac and sends one phone request with its model 
     defer net.close(phone);
     var engine_fixture = try RunTest.engineFixture();
     defer engine_fixture.deinit();
-    var session = Session.init(.{ .multi = .race, .engine_bin = engine_fixture.path, .engine_model = RunTest.model.path, .prompt = "shared prompt" }, &peers, &RunTest.targets, std.testing.allocator, std.testing.allocator, std.testing.io, "/workspace", "/cache", &environ);
+    var session = Session.init(.{ .multi = .race, .engine_bin = engine_fixture.path, .engine_model = RunTest.model.path, .prompt = "shared prompt" }, &peers, &RunTest.targets, std.testing.allocator, std.testing.io, "/workspace", "/cache", &environ);
     defer session.deinit();
     session.model_paths[1] = "/data/local/tmp/selected.gguf";
     session.policies[1] = .{ .threads = 2, .n_prompt = 16, .n_generate = 64 };
@@ -3155,11 +3198,11 @@ test "run selection sync failure launches neither device and preserves the previ
     defer net.close(phone);
     var engine_fixture = try RunTest.engineFixture();
     defer engine_fixture.deinit();
-    var session = Session.init(.{ .multi = .race, .engine_bin = engine_fixture.path, .engine_model = "/models/old.gguf" }, &peers, &RunTest.targets, std.testing.allocator, std.testing.allocator, std.testing.io, "/workspace", "/cache", &environ);
+    var session = Session.init(.{ .multi = .race, .engine_bin = engine_fixture.path, .engine_model = "/models/old.gguf" }, &peers, &RunTest.targets, std.testing.allocator, std.testing.io, "/workspace", "/cache", &environ);
     defer session.deinit();
     var requested = RunTest.model;
     requested.path = "/nonexistent-zzzbench-test/requested.gguf";
-    session.selected_model = requested;
+    _ = try session.selection.request(std.testing.allocator, requested);
     session.model_sync_required = true;
     session.engine.tok_s = 42;
     session.tok_lane.push(42);
@@ -3167,7 +3210,7 @@ test "run selection sync failure launches neither device and preserves the previ
     try std.testing.expect(!session.runner.isRunning());
     try std.testing.expect(!session.isAnyRunning());
     try std.testing.expect(session.model_sync_required);
-    try std.testing.expectEqualStrings(requested.path, session.selected_model.?.path);
+    try std.testing.expectEqualStrings(requested.path, session.selection.current().?.path);
     try std.testing.expectEqual(@as(f32, 42), session.engine.tok_s);
     try std.testing.expectEqual(@as(usize, 1), session.tok_lane.count);
     try std.testing.expectEqualStrings("model sync failed: FileNotFound", session.ui.currentFlash().?);
@@ -3178,11 +3221,11 @@ test "changing comparison devices clears stale results and preserves selected mo
     var environ: std.process.Environ.Map = .init(std.testing.allocator);
     defer environ.deinit();
     var old_peers = [_]Peer{.{ .label = "old", .endpoint = "tcp:8001" }};
-    var session = Session.init(.{ .endpoint = "tcp:8000", .engine_model = "/models/shared.gguf" }, &old_peers, &.{}, std.testing.allocator, std.testing.allocator, std.testing.io, "/workspace", "/cache", &environ);
+    var session = Session.init(.{ .endpoint = "tcp:8000", .engine_model = "/models/shared.gguf" }, &old_peers, &.{}, std.testing.allocator, std.testing.io, "/workspace", "/cache", &environ);
     session.engine.tok_s = 99;
     session.tok_lane.push(99);
     session.model_paths[0] = "/old-device/model.gguf";
-    session.selected_model = .{
+    _ = try session.selection.request(std.testing.allocator, .{
         .path = "/models/shared.gguf",
         .name = "shared",
         .quant = "Q4_0",
@@ -3190,7 +3233,7 @@ test "changing comparison devices clears stale results and preserves selected mo
         .parameter_count = 600_000_000,
         .size_bytes = 400_000_000,
         .source = .workspace,
-    };
+    });
     var new_peers = [_]Peer{.{ .label = "phone", .endpoint = "tcp:8003" }};
     const targets = [_]model_sync.Target{ .{ .kind = .host, .id = "localhost" }, .{ .kind = .android, .id = "phone" } };
     var policies: [model_sync.max_targets]RunPolicy = @splat(.{});
@@ -3204,7 +3247,7 @@ test "changing comparison devices clears stale results and preserves selected mo
     try std.testing.expectEqual(@as(usize, 0), session.tok_lane.count);
     try std.testing.expectEqual(engine_mod.State.never_ran, session.engine.progress.state());
     try std.testing.expectEqualStrings("", session.model_paths[0]);
-    try std.testing.expectEqualStrings("/models/shared.gguf", session.selected_model.?.path);
+    try std.testing.expectEqualStrings("/models/shared.gguf", session.selection.current().?.path);
     try std.testing.expectEqual(@as(u32, 2), session.policies[1].threads);
     try std.testing.expect(session.threads_pinned[1]);
     try std.testing.expect(!session.hasRunModel());
@@ -3214,7 +3257,7 @@ test "comparison startup blocks reruns and changes while a peer is loading" {
     var environ: std.process.Environ.Map = .init(std.testing.allocator);
     defer environ.deinit();
     var peers = [_]Peer{.{ .label = "phone", .endpoint = "tcp:8001" }};
-    var session = Session.init(.{ .endpoint = "tcp:8000", .multi = .race }, &peers, &.{}, std.testing.allocator, std.testing.allocator, std.testing.io, "/workspace", "/cache", &environ);
+    var session = Session.init(.{ .endpoint = "tcp:8000", .multi = .race }, &peers, &.{}, std.testing.allocator, std.testing.io, "/workspace", "/cache", &environ);
     session.markRunStarted(1, 64);
     try std.testing.expect(session.isAnyRunning());
     session.startRun();
@@ -3231,7 +3274,7 @@ test "comparison startup blocks reruns and changes while a peer is loading" {
 test "an unsupported model is refused before changing or syncing the active model" {
     var environ: std.process.Environ.Map = .init(std.testing.allocator);
     defer environ.deinit();
-    var session = Session.init(.{ .endpoint = "tcp:8000", .engine_model = "/models/working.gguf" }, &.{}, &.{}, std.testing.allocator, std.testing.allocator, std.testing.io, "/workspace", "/cache", &environ);
+    var session = Session.init(.{ .endpoint = "tcp:8000", .engine_model = "/models/working.gguf" }, &.{}, &.{}, std.testing.allocator, std.testing.io, "/workspace", "/cache", &environ);
     const model: model_catalog.Model = .{
         .path = "/models/bge.gguf",
         .name = "BGE",
@@ -3245,7 +3288,7 @@ test "an unsupported model is refused before changing or syncing the active mode
     try std.testing.expectError(error.UnsupportedDecodeModel, session.applyModel(.{}, model, &painter));
     try std.testing.expectEqualStrings("/models/working.gguf", session.engine_model);
     try std.testing.expect(!session.model_sync_required);
-    try std.testing.expect(session.selected_model == null);
+    try std.testing.expect(session.selection.current() == null);
     try std.testing.expect(std.mem.indexOf(u8, session.ui.currentFlash().?, "Embedding model") != null);
 }
 
@@ -3253,7 +3296,7 @@ test "Mac-only run with missing setup keeps its result and gives one recovery ac
     var environ: std.process.Environ.Map = .init(std.testing.allocator);
     defer environ.deinit();
     const targets = [_]model_sync.Target{.{ .kind = .host, .id = "localhost" }};
-    var session = Session.init(.{}, &.{}, &targets, std.testing.allocator, std.testing.allocator, std.testing.io, "/workspace", "/cache", &environ);
+    var session = Session.init(.{}, &.{}, &targets, std.testing.allocator, std.testing.io, "/workspace", "/cache", &environ);
     session.engine.tok_s = 42;
     session.startRun();
     try std.testing.expectEqualStrings(engine_mod.setup_hint, session.ui.currentFlash().?);
@@ -3265,7 +3308,7 @@ test "comparison keeps the completed host chart and waits for the last device" {
     var environ: std.process.Environ.Map = .init(std.testing.allocator);
     defer environ.deinit();
     var peers = [_]Peer{.{ .label = "phone", .endpoint = "tcp:8001" }};
-    var session = Session.init(.{ .endpoint = "tcp:8000", .multi = .race }, &peers, &.{}, std.testing.allocator, std.testing.allocator, std.testing.io, "/workspace", "/cache", &environ);
+    var session = Session.init(.{ .endpoint = "tcp:8000", .multi = .race }, &peers, &.{}, std.testing.allocator, std.testing.io, "/workspace", "/cache", &environ);
     session.markRunStarted(1, 64);
     var report = std.mem.zeroes(proto.EngineReport);
     report.phase = engine_mod.phase_done;
@@ -3289,7 +3332,7 @@ test "a probe's report without a usable rate is no figure, no history and no res
     var environ: std.process.Environ.Map = .init(std.testing.allocator);
     defer environ.deinit();
     for ([_]f32{ std.math.inf(f32), -std.math.inf(f32), std.math.nan(f32), -5, 0 }) |bad| {
-        var session = Session.init(.{ .endpoint = "tcp:8000" }, &.{}, &.{}, std.testing.allocator, std.testing.allocator, std.testing.io, "/workspace", "/cache", &environ);
+        var session = Session.init(.{ .endpoint = "tcp:8000" }, &.{}, &.{}, std.testing.allocator, std.testing.io, "/workspace", "/cache", &environ);
         var report: proto.EngineReport = .{ .phase = engine_mod.phase_decode, .ts_ns = 1, .token_index = 8, .tokens_total = 64, .decode_tok_s = 30, .prefill_tok_s = 0 };
         session.applyFrame(.{ .engine_report = report });
         report.decode_tok_s = bad;
@@ -3308,7 +3351,7 @@ test "a probe's report without a usable rate is no figure, no history and no res
 test "both hero lanes advance on every telemetry frame, whatever load it carries" {
     var environ: std.process.Environ.Map = .init(std.testing.allocator);
     defer environ.deinit();
-    var session = Session.init(.{ .endpoint = "tcp:8000" }, &.{}, &.{}, std.testing.allocator, std.testing.allocator, std.testing.io, "/workspace", "/cache", &environ);
+    var session = Session.init(.{ .endpoint = "tcp:8000" }, &.{}, &.{}, std.testing.allocator, std.testing.io, "/workspace", "/cache", &environ);
     var frame = proto.sentinelFrame(1);
     for ([_]f32{ 40, std.math.nan(f32), std.math.inf(f32), -std.math.inf(f32) }, 1..) |util, ticks| {
         frame.cpu_util_pct[0] = util;
@@ -3322,7 +3365,7 @@ test "a second r abandons a comparison whose device never reports" {
     var environ: std.process.Environ.Map = .init(std.testing.allocator);
     defer environ.deinit();
     var peers = [_]Peer{.{ .label = "phone", .endpoint = "tcp:8001" }};
-    var session = Session.init(.{ .endpoint = "tcp:8000", .multi = .race }, &peers, &.{}, std.testing.allocator, std.testing.allocator, std.testing.io, "/workspace", "/cache", &environ);
+    var session = Session.init(.{ .endpoint = "tcp:8000", .multi = .race }, &peers, &.{}, std.testing.allocator, std.testing.io, "/workspace", "/cache", &environ);
     // The probe took the run and went silent: no report will ever clear it.
     session.markRunStarted(1, 64);
     session.startRun();
@@ -3348,7 +3391,7 @@ test "an abandoned device's late reports are not drawn as the next run" {
     defer net.close(phone);
     var engine_fixture = try RunTest.engineFixture();
     defer engine_fixture.deinit();
-    var session = Session.init(.{ .multi = .race, .engine_bin = engine_fixture.path, .engine_model = RunTest.model.path }, &peers, &RunTest.targets, std.testing.allocator, std.testing.allocator, std.testing.io, "/workspace", "/cache", &environ);
+    var session = Session.init(.{ .multi = .race, .engine_bin = engine_fixture.path, .engine_model = RunTest.model.path }, &peers, &RunTest.targets, std.testing.allocator, std.testing.io, "/workspace", "/cache", &environ);
     defer session.deinit();
     session.model_paths[1] = "/data/local/tmp/selected.gguf";
     session.policies[1] = .{ .threads = 2, .n_prompt = 16, .n_generate = 64 };
@@ -3397,7 +3440,7 @@ test "an abandoned device's late reports are not drawn as the next run" {
 test "a session drawn before its primary connects has an empty Hello, not stale bytes" {
     var environ: std.process.Environ.Map = .init(std.testing.allocator);
     defer environ.deinit();
-    var session = Session.init(.{ .endpoint = "tcp:8000" }, &.{}, &.{}, std.testing.allocator, std.testing.allocator, std.testing.io, "/workspace", "/cache", &environ);
+    var session = Session.init(.{ .endpoint = "tcp:8000" }, &.{}, &.{}, std.testing.allocator, std.testing.io, "/workspace", "/cache", &environ);
     const hello = session.helloPtr();
     try std.testing.expectEqualStrings("", proto.Hello.nameSlice(&hello.device_name));
     try std.testing.expectEqualStrings("", proto.Hello.nameSlice(&hello.model_name));
@@ -3419,7 +3462,7 @@ test "a kept Android device that dropped off is prepared again, a connected one 
     var environ: std.process.Environ.Map = .init(std.testing.allocator);
     defer environ.deinit();
     var peers = [_]Peer{.{ .label = "phone", .endpoint = "tcp:8001" }};
-    var session = Session.init(.{ .multi = .race }, &peers, &RunTest.targets, std.testing.allocator, std.testing.allocator, std.testing.io, "/workspace", "/cache", &environ);
+    var session = Session.init(.{ .multi = .race }, &peers, &RunTest.targets, std.testing.allocator, std.testing.io, "/workspace", "/cache", &environ);
     defer session.deinit();
     // Replugged: the forward behind `tcp:8001` is gone.
     try std.testing.expect(session.needsPreparing(1));
@@ -3434,7 +3477,7 @@ test "a comparison does not wait on a device that never took the run" {
     var environ: std.process.Environ.Map = .init(std.testing.allocator);
     defer environ.deinit();
     var peers = [_]Peer{.{ .label = "phone", .endpoint = "tcp:8001" }};
-    var session = Session.init(.{ .endpoint = "tcp:8000", .multi = .race }, &peers, &.{}, std.testing.allocator, std.testing.allocator, std.testing.io, "/workspace", "/cache", &environ);
+    var session = Session.init(.{ .endpoint = "tcp:8000", .multi = .race }, &peers, &.{}, std.testing.allocator, std.testing.io, "/workspace", "/cache", &environ);
     // `r` reached the Mac only; the phone's probe was not up to take it.
     session.markRunStarted(0, 64);
     var report = std.mem.zeroes(proto.EngineReport);
@@ -3450,7 +3493,7 @@ test "a comparison does not wait on a device that never took the run" {
 test "a bands session does not feed the split-view series" {
     var environ: std.process.Environ.Map = .init(std.testing.allocator);
     defer environ.deinit();
-    var session = Session.init(.{ .endpoint = "tcp:8000" }, &.{}, &.{}, std.testing.allocator, std.testing.allocator, std.testing.io, "/workspace", "/cache", &environ);
+    var session = Session.init(.{ .endpoint = "tcp:8000" }, &.{}, &.{}, std.testing.allocator, std.testing.io, "/workspace", "/cache", &environ);
     var report = std.mem.zeroes(proto.EngineReport);
     report.phase = engine_mod.phase_decode;
     report.token_index = 8;
@@ -3467,7 +3510,7 @@ test "a device added to a comparison is not seeded with the primary's thread cou
     var environ: std.process.Environ.Map = .init(std.testing.allocator);
     defer environ.deinit();
     var peers = [_]Peer{.{ .label = "phone", .endpoint = "tcp:8001" }};
-    var session = Session.init(.{ .endpoint = "tcp:8000", .multi = .race, .n_generate = 128 }, &peers, &.{}, std.testing.allocator, scratch.allocator(), std.testing.io, "/workspace", "/cache", &environ);
+    var session = Session.init(.{ .endpoint = "tcp:8000", .multi = .race, .n_generate = 128 }, &peers, &.{}, std.testing.allocator, std.testing.io, "/workspace", "/cache", &environ);
     // The operator moved the Mac's thread count in the params grid.
     session.policies[0].threads = 12;
     session.threads_pinned[0] = true;
@@ -3501,7 +3544,7 @@ test "device selection waits for a running peer even when the primary is idle" {
     var environ: std.process.Environ.Map = .init(std.testing.allocator);
     defer environ.deinit();
     var peers = [_]Peer{.{ .label = "phone", .endpoint = "tcp:8001" }};
-    var session = Session.init(.{}, &peers, &.{}, std.testing.allocator, std.testing.allocator, std.testing.io, "/workspace", "/cache", &environ);
+    var session = Session.init(.{}, &peers, &.{}, std.testing.allocator, std.testing.io, "/workspace", "/cache", &environ);
     try std.testing.expect(!session.isAnyRunning());
     peers[0].engine_progress = .{ .have_report = true, .phase = engine_mod.phase_decode };
     try std.testing.expect(session.isAnyRunning());
@@ -3512,7 +3555,7 @@ test "a disconnected manual device is not mistaken for this Mac during compariso
     defer scratch.deinit();
     var environ: std.process.Environ.Map = .init(std.testing.allocator);
     defer environ.deinit();
-    var session = Session.init(.{ .endpoint = "tcp:8100", .engine_bin = "/host/engine" }, &.{}, &.{}, std.testing.allocator, scratch.allocator(), std.testing.io, "/workspace", "/cache", &environ);
+    var session = Session.init(.{ .endpoint = "tcp:8100", .engine_bin = "/host/engine" }, &.{}, &.{}, std.testing.allocator, std.testing.io, "/workspace", "/cache", &environ);
     const current = try session.currentDevices(scratch.allocator());
     try std.testing.expectEqualStrings("tcp:8100", current[0].id);
     try std.testing.expectEqualStrings("manual", current[0].transport);
@@ -3524,7 +3567,7 @@ test "this Mac's probe on a local endpoint is this Mac, whether it samples or no
     var environ: std.process.Environ.Map = .init(std.testing.allocator);
     defer environ.deinit();
     for ([_][]const u8{ proto.source_darwin, "synthetic" }) |source| {
-        var session = Session.init(.{ .endpoint = "tcp:7779", .engine_bin = "/host/engine" }, &.{}, &.{}, std.testing.allocator, scratch.allocator(), std.testing.io, "/workspace", "/cache", &environ);
+        var session = Session.init(.{ .endpoint = "tcp:7779", .engine_bin = "/host/engine" }, &.{}, &.{}, std.testing.allocator, std.testing.io, "/workspace", "/cache", &environ);
         defer session.deinit();
         var fds: [2]std.posix.fd_t = undefined;
         try std.testing.expectEqual(@as(c_int, 0), std.c.socketpair(@intCast(std.posix.AF.UNIX), @intCast(std.posix.SOCK.STREAM), 0, &fds));
@@ -3540,11 +3583,10 @@ test "this Mac's probe on a local endpoint is this Mac, whether it samples or no
 }
 
 test "failed comparison model sync keeps the requested model pending" {
-    var scratch = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer scratch.deinit();
     var environ: std.process.Environ.Map = .init(std.testing.allocator);
     defer environ.deinit();
-    var session = Session.init(.{ .multi = .race, .engine_bin = "/host/engine", .engine_model = "/models/old.gguf" }, &.{}, &.{}, std.testing.allocator, scratch.allocator(), std.testing.io, "/workspace", "/cache", &environ);
+    var session = Session.init(.{ .multi = .race, .engine_bin = "/host/engine", .engine_model = "/models/old.gguf" }, &.{}, &.{}, std.testing.allocator, std.testing.io, "/workspace", "/cache", &environ);
+    defer session.deinit();
     const model: model_catalog.Model = .{
         .path = "/nonexistent-zzzbench-test/requested.gguf",
         .name = "requested",
@@ -3559,8 +3601,361 @@ test "failed comparison model sync keeps the requested model pending" {
     plan.sinks[0] = .{ .target = .{ .kind = .android, .id = "unreachable-test-device" }, .socket = 0 };
     plan.len = 1;
     try std.testing.expectError(error.ModelSyncFailed, session.applyModel(plan, model, &painter));
-    try std.testing.expectEqualStrings(model.path, session.selected_model.?.path);
+    try std.testing.expectEqualStrings(model.path, session.selection.current().?.path);
     try std.testing.expect(!session.hasRunModel());
+}
+
+/// Alpha over SSH, this Mac, and beta over SSH, with a script standing in for
+/// each ssh command. Both models are the same 24 bytes, so one digest answers
+/// for them.
+const SelectTest = struct {
+    const failing_io = @import("failing_io.zig");
+
+    /// The smallest GGUF: version 3, no tensors, no metadata.
+    const gguf = "GGUF" ++ "\x03\x00\x00\x00" ++ "\x00" ** 16;
+    const hashed = "echo 'a4e5e156ddec27e286f75328784d7106b60a4eb1d246e950a001a3f944fbda99  -'";
+    /// A shell that says nothing: the model directory cannot be prepared.
+    const no_answer = "exit 0";
+
+    fn slot(comptime path: []const u8) []const u8 {
+        return "printf '" ++ ssh_store.marker ++ "\\n" ++ path ++ "\\n24\\n/dev/sda1 9 1 8 1%% /srv\\n'";
+    }
+
+    const targets = [_]model_sync.Target{
+        .{ .kind = .ssh, .id = "ssh:alpha" },
+        .{ .kind = .host, .id = "localhost" },
+        .{ .kind = .ssh, .id = "ssh:beta" },
+    };
+
+    directory: std.testing.TmpDir,
+    /// The workspace, with `First-1B` and `Other-2B` in its catalogue.
+    root: [:0]const u8,
+    environ: std.process.Environ.Map,
+    peers: [2]Peer = .{ .{ .label = "Mac", .endpoint = "tcp:7779" }, .{ .label = "beta", .endpoint = "ssh:beta:/srv/zzz" } },
+    session: Session = undefined,
+    /// The far ends of the connections to alpha and beta.
+    probes: [2]std.posix.fd_t = undefined,
+
+    /// A session on the first `count` devices. `self` stays where it is until
+    /// `deinit`: the session points into it.
+    fn init(self: *SelectTest, io: std.Io, gpa: std.mem.Allocator, count: usize) !void {
+        var directory = std.testing.tmpDir(.{});
+        errdefer directory.cleanup();
+        try directory.dir.createDirPath(std.testing.io, "fixtures/models");
+        for ([_][]const u8{ "First-1B", "Other-2B" }) |name| {
+            var path_buf: [64]u8 = undefined;
+            const path = try std.fmt.bufPrint(&path_buf, "fixtures/models/{s}-Q4_0.gguf", .{name});
+            try directory.dir.writeFile(std.testing.io, .{ .sub_path = path, .data = gguf });
+        }
+        const root = try directory.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
+        self.* = .{ .directory = directory, .root = root, .environ = .init(std.testing.allocator) };
+        ssh_transport.setClient(.{ .path = "/usr/bin/ssh", .failure = null });
+        self.session = Session.init(
+            .{ .multi = .race, .endpoint = "ssh:alpha:/srv/zzz", .engine_bin = "/host/engine" },
+            self.peers[0 .. count - 1],
+            targets[0..count],
+            gpa,
+            io,
+            root,
+            root,
+            &self.environ,
+        );
+        try self.connectAlpha();
+        self.probes[1] = try RunTest.connectPhone(&self.peers[1]);
+    }
+
+    fn connectAlpha(self: *SelectTest) !void {
+        var alpha: Peer = .{ .label = "alpha", .endpoint = "ssh:alpha:/srv/zzz" };
+        self.probes[0] = try RunTest.connectPhone(&alpha);
+        self.session.sock_opt = alpha.sock_opt;
+        self.session.hello_buf = std.mem.toBytes(alpha.helloPtr().*);
+    }
+
+    fn deinit(self: *SelectTest) void {
+        self.session.deinit();
+        for (&self.peers) |*peer| peer.deinit();
+        for (self.probes) |fd| if (fd >= 0) net.close(fd);
+        ssh_transport.setClient(.{});
+        self.environ.deinit();
+        std.testing.allocator.free(self.root);
+        self.directory.cleanup();
+    }
+
+    /// Choose a file of the catalogue from memory that is gone after.
+    fn choose(self: *SelectTest, comptime name: []const u8) !void {
+        var scratch: std.heap.ArenaAllocator = .init(std.testing.allocator);
+        defer scratch.deinit();
+        const path = try std.fs.path.join(scratch.allocator(), &.{ self.root, "fixtures/models", name ++ "-Q4_0.gguf" });
+        const model = try model_catalog.inspect(scratch.allocator(), scratch.allocator(), path, .workspace);
+        var painter: Session.SyncPainter = .{};
+        try self.session.applyModel(self.session.planSinks(), model, &painter);
+    }
+
+    /// Every string the session runs a model by names `name`.
+    fn expectRunning(self: *SelectTest, comptime name: []const u8) !void {
+        const file = name ++ "-Q4_0.gguf";
+        try std.testing.expectEqualStrings("/alpha/" ++ file, self.session.model_paths[0]);
+        try std.testing.expectEqualStrings("", self.session.model_paths[1]);
+        try std.testing.expectEqualStrings(if (self.session.peers.len == 2) "/beta/" ++ file else "", self.session.model_paths[2]);
+        try std.testing.expectEqualStrings(self.root, self.session.engine_model[0..self.root.len]);
+        try std.testing.expectEqualStrings("/fixtures/models/" ++ file, self.session.engine_model[self.root.len..]);
+    }
+
+    fn expectChosen(self: *SelectTest, comptime name: []const u8) !void {
+        const model = self.session.selection.current().?;
+        try std.testing.expectEqualStrings(name, model.name);
+        try std.testing.expectEqualStrings(self.root, model.path[0..self.root.len]);
+        try std.testing.expectEqualStrings("/fixtures/models/" ++ name ++ "-Q4_0.gguf", model.path[self.root.len..]);
+    }
+
+    /// The probe on `fd` is next asked for `path`, to load it or to run it.
+    fn expectSpec(self: *SelectTest, fd: std.posix.fd_t, path: []const u8, run_now: bool) !void {
+        const policy = self.session.policyFor(0);
+        var spec_buf: [proto.max_frame_bytes]u8 align(8) = undefined;
+        try RunTest.expectFrame(fd, try proto.RunSpec.encode(&spec_buf, .{
+            .model = path,
+            .prompt = "",
+            .threads = policy.threads,
+            .n_prompt = policy.n_prompt,
+            .n_generate = policy.n_generate,
+            .run_now = run_now,
+            .want_text = false,
+        }));
+    }
+};
+
+test "r retries the model its second device did not get, and every device then runs it" {
+    const io = SelectTest.failing_io.spawnAfter(&.{
+        // The first choice reaches both devices.
+        SelectTest.slot("/alpha/First-1B-Q4_0.gguf"), SelectTest.hashed,
+        SelectTest.slot("/beta/First-1B-Q4_0.gguf"),  SelectTest.hashed,
+        // The next one reaches only alpha.
+        SelectTest.slot("/alpha/Other-2B-Q4_0.gguf"), SelectTest.hashed,
+        SelectTest.no_answer,
+            // The retry: alpha is recorded as having it, beta takes it.
+                                SelectTest.slot("/alpha/Other-2B-Q4_0.gguf"),
+        SelectTest.slot("/beta/Other-2B-Q4_0.gguf"),  SelectTest.hashed,
+    }, error.FileNotFound);
+    var fixture: SelectTest = undefined;
+    try fixture.init(io, std.testing.allocator, 3);
+    defer fixture.deinit();
+    const session = &fixture.session;
+
+    try fixture.choose("First-1B");
+    try fixture.expectRunning("First-1B");
+    try fixture.expectChosen("First-1B");
+    try std.testing.expect(session.hasRunModel());
+    for (fixture.probes, [_][]const u8{ "/alpha/First-1B-Q4_0.gguf", "/beta/First-1B-Q4_0.gguf" }) |fd, path| {
+        try fixture.expectSpec(fd, path, false);
+    }
+
+    try std.testing.expectError(error.ModelSyncFailed, fixture.choose("Other-2B"));
+    try std.testing.expectEqualStrings("model sync failed: SshQueryMalformed", session.ui.currentFlash().?);
+    // Asked for, on one device of two: nothing runs it, and nothing runs the
+    // first beside it either.
+    try fixture.expectChosen("Other-2B");
+    try fixture.expectRunning("First-1B");
+    try std.testing.expect(session.model_sync_required);
+    try std.testing.expect(!session.hasRunModel());
+    for (fixture.probes) |fd| try RunTest.expectNoRequest(fd);
+
+    session.startRun();
+    try fixture.expectChosen("Other-2B");
+    try fixture.expectRunning("Other-2B");
+    try std.testing.expect(!session.model_sync_required);
+    try std.testing.expect(session.hasRunModel());
+    for (fixture.probes, [_][]const u8{ "/alpha/Other-2B-Q4_0.gguf", "/beta/Other-2B-Q4_0.gguf" }) |fd, path| {
+        try fixture.expectSpec(fd, path, false);
+        try fixture.expectSpec(fd, path, true);
+        try RunTest.expectNoRequest(fd);
+    }
+}
+
+test "a device that hangs up before it is told of its model is told on the retry" {
+    const io = SelectTest.failing_io.spawnAfter(&.{
+        SelectTest.slot("/alpha/First-1B-Q4_0.gguf"), SelectTest.hashed,
+        SelectTest.slot("/alpha/Other-2B-Q4_0.gguf"), SelectTest.hashed,
+        SelectTest.slot("/alpha/Other-2B-Q4_0.gguf"),
+    }, error.FileNotFound);
+    var fixture: SelectTest = undefined;
+    try fixture.init(io, std.testing.allocator, 2);
+    defer fixture.deinit();
+    const session = &fixture.session;
+    try fixture.choose("First-1B");
+
+    net.close(fixture.probes[0]);
+    fixture.probes[0] = -1;
+    try std.testing.expectError(error.ModelSelectFailed, fixture.choose("Other-2B"));
+    // The file is there, so nothing names the first model any more; the probe
+    // does not know, so nothing runs yet.
+    try fixture.expectRunning("Other-2B");
+    try fixture.expectChosen("Other-2B");
+    try std.testing.expect(session.model_sync_required);
+    try std.testing.expect(!session.hasRunModel());
+
+    net.close(session.sock_opt.?);
+    session.sock_opt = null;
+    try fixture.connectAlpha();
+    session.startRun();
+    try fixture.expectRunning("Other-2B");
+    try std.testing.expect(!session.model_sync_required);
+    try fixture.expectSpec(fixture.probes[0], "/alpha/Other-2B-Q4_0.gguf", false);
+    try fixture.expectSpec(fixture.probes[0], "/alpha/Other-2B-Q4_0.gguf", true);
+}
+
+/// Change the model of a session whose memory comes from `gpa`. A failure must
+/// leave the devices on the model they have.
+fn changeModel(gpa: std.mem.Allocator) !void {
+    const io = SelectTest.failing_io.spawnAfter(&.{
+        SelectTest.slot("/alpha/First-1B-Q4_0.gguf"), SelectTest.hashed,
+        SelectTest.slot("/alpha/Other-2B-Q4_0.gguf"), SelectTest.hashed,
+    }, error.FileNotFound);
+    var fixture: SelectTest = undefined;
+    try fixture.init(io, std.testing.allocator, 2);
+    defer fixture.deinit();
+    try fixture.choose("First-1B");
+    fixture.session.allocator = gpa;
+    fixture.choose("Other-2B") catch |err| {
+        try std.testing.expectEqual(error.ModelSyncFailed, err);
+        try fixture.expectRunning("First-1B");
+        // A choice there was no memory to keep was never made.
+        if (fixture.session.hasRunModel()) try fixture.expectChosen("First-1B") else try fixture.expectChosen("Other-2B");
+        if (!std.mem.eql(u8, "model sync failed: OutOfMemory", fixture.session.ui.currentFlash().?)) return err;
+        return error.OutOfMemory;
+    };
+    try fixture.expectRunning("Other-2B");
+    try fixture.expectChosen("Other-2B");
+}
+
+test "running out of memory while changing the model leaves the old one on every device" {
+    const failing_allocator = @import("failing_allocator.zig");
+    try failing_allocator.checkEach(changeModel, .{});
+}
+
+test "changing the model many times keeps the memory of one selection" {
+    var environ: std.process.Environ.Map = .init(std.testing.allocator);
+    defer environ.deinit();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(std.testing.io, "fixtures/models");
+    for ([_][]const u8{ "First-1B", "Other-2B", "Third-3B" }) |name| {
+        var path_buf: [64]u8 = undefined;
+        const path = try std.fmt.bufPrint(&path_buf, "fixtures/models/{s}-Q4_0.gguf", .{name});
+        try tmp.dir.writeFile(std.testing.io, .{ .sub_path = path, .data = SelectTest.gguf });
+    }
+    const root = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
+    defer std.testing.allocator.free(root);
+    var counting: std.testing.FailingAllocator = .init(std.testing.allocator, .{});
+    var session = Session.init(.{ .engine_bin = "/host/engine" }, &.{}, RunTest.targets[0..1], counting.allocator(), std.testing.io, root, "/cache", &environ);
+    defer session.deinit();
+    try session.selectModelNamed("First-1B");
+    const one = counting.allocated_bytes - counting.freed_bytes;
+    for (0..6) |i| {
+        const name = if (i % 2 == 0) "Other-2B" else "Third-3B";
+        try session.selectModelNamed(name);
+        try std.testing.expectEqualStrings(name, session.engine.model);
+        // A probe that names no model leaves the title on this one.
+        session.adoptHelloModelName();
+        try std.testing.expectEqualStrings(name, session.engine.model);
+        try std.testing.expectEqualStrings(name, session.selection.current().?.name);
+        try std.testing.expectEqual(one, counting.allocated_bytes - counting.freed_bytes);
+    }
+    // Neither a name nobody has nor one two files answer to is a choice.
+    try std.testing.expectError(error.ModelNotFound, session.selectModelNamed("Fourth"));
+    try std.testing.expectEqualStrings("Third-3B", session.engine.model);
+    try std.testing.expectEqual(one, counting.allocated_bytes - counting.freed_bytes);
+}
+
+const Picker = struct {
+    fn last(models: []const model_catalog.Model) anyerror!usize {
+        return models.len - 1;
+    }
+
+    fn cancel(_: []const model_catalog.Model) anyerror!usize {
+        return error.SelectionCancelled;
+    }
+};
+
+test "a cancelled model picker changes nothing" {
+    const io = SelectTest.failing_io.spawnAfter(&.{
+        SelectTest.slot("/alpha/Other-2B-Q4_0.gguf"), SelectTest.hashed,
+        SelectTest.slot("/beta/Other-2B-Q4_0.gguf"),  SelectTest.hashed,
+        SelectTest.no_answer,
+    }, error.FileNotFound);
+    var counting: std.testing.FailingAllocator = .init(std.testing.allocator, .{});
+    var fixture: SelectTest = undefined;
+    try fixture.init(io, counting.allocator(), 3);
+    defer fixture.deinit();
+    const session = &fixture.session;
+
+    // Cancelled before anything was ever chosen.
+    try std.testing.expect(!session.selectModelWith(Picker.cancel));
+    try std.testing.expectEqualStrings("model selection cancelled", session.ui.currentFlash().?);
+    try std.testing.expect(session.selection.current() == null);
+    try std.testing.expect(!session.model_sync_required);
+    try std.testing.expectEqual(counting.allocated_bytes, counting.freed_bytes);
+
+    try std.testing.expect(session.selectModelWith(Picker.last));
+    const held = counting.allocated_bytes - counting.freed_bytes;
+    try std.testing.expect(!session.selectModelWith(Picker.cancel));
+    try fixture.expectRunning("Other-2B");
+    try fixture.expectChosen("Other-2B");
+    try std.testing.expect(session.hasRunModel());
+    try std.testing.expectEqual(held, counting.allocated_bytes - counting.freed_bytes);
+
+    // Cancelled while another choice waits for a retry: it still does.
+    try std.testing.expectError(error.ModelSyncFailed, fixture.choose("First-1B"));
+    try std.testing.expect(!session.selectModelWith(Picker.cancel));
+    try fixture.expectRunning("Other-2B");
+    try fixture.expectChosen("First-1B");
+    try std.testing.expect(session.model_sync_required);
+}
+
+test "new devices take over the running and the requested model, each freed once" {
+    const io = SelectTest.failing_io.spawnAfter(&.{
+        SelectTest.slot("/alpha/First-1B-Q4_0.gguf"), SelectTest.hashed,
+        SelectTest.slot("/beta/First-1B-Q4_0.gguf"),  SelectTest.hashed,
+        SelectTest.no_answer,
+            // Beta alone takes the requested model after the change.
+                                SelectTest.slot("/beta/Other-2B-Q4_0.gguf"),
+        SelectTest.hashed,
+    }, error.FileNotFound);
+    var fixture: SelectTest = undefined;
+    try fixture.init(io, std.testing.allocator, 3);
+    defer fixture.deinit();
+    const session = &fixture.session;
+    try fixture.choose("First-1B");
+    try std.testing.expectError(error.ModelSyncFailed, fixture.choose("Other-2B"));
+
+    // This Mac first, beta kept with the path it has, alpha gone.
+    var peers = [_]Peer{.{ .label = "beta", .endpoint = "ssh:beta:/srv/zzz" }};
+    const targets = SelectTest.targets[1..];
+    var paths: [model_sync.max_targets][]const u8 = @splat("");
+    paths[1] = session.model_paths[2];
+    session.replaceDevices("tcp:7779", &peers, targets, paths, @splat(.{}), @splat(false));
+    try std.testing.expectEqualStrings("/beta/First-1B-Q4_0.gguf", session.model_paths[1]);
+    try std.testing.expectEqualStrings("First-1B", session.engine.model);
+    try std.testing.expect(std.mem.endsWith(u8, session.engine_model, "/First-1B-Q4_0.gguf"));
+    try fixture.expectChosen("Other-2B");
+    try std.testing.expect(session.model_sync_required);
+
+    const beta = try RunTest.connectPhone(&peers[0]);
+    defer net.close(beta);
+    var painter: Session.SyncPainter = .{};
+    try session.applyModel(session.planSinks(), session.selection.current().?, &painter);
+    try std.testing.expectEqualStrings("/beta/Other-2B-Q4_0.gguf", session.model_paths[1]);
+    try std.testing.expectEqualStrings("Other-2B", session.engine.model);
+    // A probe that names no model leaves the title on this one.
+    session.adoptHelloModelName();
+    try std.testing.expectEqualStrings("Other-2B", session.engine.model);
+    try std.testing.expect(std.mem.endsWith(u8, session.engine_model, "/Other-2B-Q4_0.gguf"));
+    try fixture.expectSpec(beta, "/beta/Other-2B-Q4_0.gguf", false);
+
+    // Once more with nothing pending, and only strings that are still owned.
+    session.replaceDevices("tcp:7779", &.{}, targets[0..1], @splat(""), @splat(.{}), @splat(false));
+    try std.testing.expectEqualStrings("", session.launch_options.engine_model);
+    try std.testing.expectEqualStrings("Other-2B", session.engine.model);
+    try fixture.expectChosen("Other-2B");
 }
 
 test "an SSH device stays one row while it reconnects" {
@@ -3588,7 +3983,7 @@ test "an SSH primary never falls back to this Mac's runner" {
         .endpoint = "ssh:pi:/home/pi/.cache/zzzbench/zzz-1a2b3c4d5e6f",
         .engine_bin = engine_fixture.path,
         .engine_model = RunTest.model.path,
-    }, &.{}, &.{}, std.testing.allocator, std.testing.allocator, std.testing.io, "/workspace", "/cache", &environ);
+    }, &.{}, &.{}, std.testing.allocator, std.testing.io, "/workspace", "/cache", &environ);
     defer session.deinit();
     const plan = session.planSinks();
     try std.testing.expectEqual(@as(usize, 0), plan.len);
@@ -3612,7 +4007,7 @@ test "a disconnected SSH host from discovery is prepared again, a manual SSH end
         // Typed by hand with its own directory: only reconnected.
         .{ .kind = .ssh },
     };
-    var session = Session.init(.{ .multi = .race }, &peers, &targets, std.testing.allocator, std.testing.allocator, std.testing.io, "/workspace", "/cache", &environ);
+    var session = Session.init(.{ .multi = .race }, &peers, &targets, std.testing.allocator, std.testing.io, "/workspace", "/cache", &environ);
     defer session.deinit();
     try std.testing.expect(session.needsPreparing(1));
     try std.testing.expect(!session.needsPreparing(2));

@@ -9,7 +9,9 @@ pub const MmapReader = struct {
     pub fn init(path: []const u8) !MmapReader {
         var threaded: std.Io.Threaded = .init_single_threaded;
         const io = threaded.io();
-        const file = try std.Io.Dir.cwd().openFile(io, path, .{});
+        // macOS calls mapping a directory an invalid argument, which `mmap` below
+        // takes for a mistake of its caller and panics.
+        const file = try std.Io.Dir.cwd().openFile(io, path, .{ .allow_directory = false });
         defer file.close(io);
         const stat = try file.stat(io);
         if (stat.size == 0) return error.EmptyFile;

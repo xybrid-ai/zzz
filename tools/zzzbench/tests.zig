@@ -54,6 +54,7 @@ test {
     _ = @import("keys.zig");
     _ = @import("model_catalog.zig");
     _ = @import("model_picker.zig");
+    _ = @import("model_selection.zig");
     _ = @import("model_sync.zig");
     _ = @import("params_editor.zig");
     _ = @import("run_policy.zig");

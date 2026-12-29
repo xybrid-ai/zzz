@@ -229,3 +229,7 @@ test "element counts past 64 bits are refused, in one tensor and across them" {
         try std.testing.expectError(error.Overflow, parse(w.buffered()));
     }
 }
+
+test "a directory is refused, not mapped" {
+    try std.testing.expectError(error.IsDir, MmapReader.init("."));
+}
