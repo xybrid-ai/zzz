@@ -17,17 +17,19 @@ pub fn interactive(models: []const catalog.Model) !usize {
         return error.InteractiveSelectionNeedsTty;
     }
     var cursor = initialCursor(models);
+    var typed: keys.Splitter = .{};
     draw: while (true) {
         const size = tui.terminal.size();
         const visible = try picker_screen.renderPicker(models, cursor, picker_screen.visibleRows(models.len));
         var pfd = [_]std.posix.pollfd{.{ .fd = std.posix.STDIN_FILENO, .events = std.posix.POLL.IN, .revents = 0 }};
         while (try std.posix.poll(&pfd, picker_screen.tick_ms) == 0) {
+            if (typed.settle()) return error.SelectionCancelled;
             if (!std.meta.eql(size, tui.terminal.size())) continue :draw;
         }
         var input: [keys.read_max]u8 = undefined;
         const n = try std.posix.read(std.posix.STDIN_FILENO, &input);
         if (n == 0) return error.SelectionCancelled;
-        var burst: keys.Iterator = .{ .bytes = input[0..n] };
+        var burst: keys.Iterator = .{ .bytes = input[0..n], .splitter = &typed };
         while (burst.next()) |key| {
             if (try press(models, &cursor, key, visible)) |index| return index;
         }

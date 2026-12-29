@@ -141,6 +141,8 @@ for the rest. The places that still differ are listed under
   is borrowed, what makes it invalid.
 - Put `defer` beside a temporary and `errdefer` beside each acquisition that a later
   failure must undo. Reserve room in a collection before handing it something owned.
+- Return an exit status to `main`; never call `std.process.exit`, which leaves what is
+  open, such as an ssh session, behind (*checked*).
 - Take the allocator as a parameter: an arena for what lives as long as the result,
   a general-purpose one for what is freed on return.
 

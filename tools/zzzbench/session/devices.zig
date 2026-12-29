@@ -67,8 +67,8 @@ pub fn change(session: *Session) void {
         if (err == error.SelectionCancelled) {
             session.ui.flash("device selection cancelled");
         } else if (err == error.IncompatibleProbeRunning) {
-            // The dashboard has drawn over what was said on stderr, the pid
-            // and the command to stop it.
+            // stderr says more, the pid and the command to stop it, but not
+            // until the dashboard is gone.
             session.ui.flash(if (session.launchDiscovery().replace_probe)
                 "another probe still holds the Android port — stop it on the device and retry"
             else

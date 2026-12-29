@@ -2,6 +2,7 @@
 //! directory of its own, for tests of what the bench makes of a tool or
 //! device that hangs, floods or fails, and of what is left behind afterwards.
 
+const builtin = @import("builtin");
 const std = @import("std");
 const net = @import("net_compat");
 
@@ -170,6 +171,8 @@ pub const Probe = struct {
     listener: net.fd_t,
     /// What it says to whoever connects before it ends its side. Borrowed.
     greeting: []const u8 = "",
+    /// It keeps its side open instead, for as long as whoever connected does.
+    stays: bool = false,
     /// The probe closes this descriptor first, once somebody has connected.
     hangs_up: ?net.fd_t = null,
     failure: ?anyerror = null,
@@ -214,13 +217,239 @@ pub const Probe = struct {
         if (self.hangs_up) |other| net.close(other);
         self.hangs_up = null;
         if (try net.write(fd, self.greeting) != self.greeting.len) return error.ShortWrite;
-        if (std.c.shutdown(fd, std.posix.SHUT.WR) != 0) return error.NotShutDown;
+        if (!self.stays and std.c.shutdown(fd, std.posix.SHUT.WR) != 0) return error.NotShutDown;
         while (self.received_len < self.received_buf.len) {
             const n = try std.posix.read(fd, self.received_buf[self.received_len..]);
             if (n == 0) return;
             self.received_len += n;
         }
         return error.ReceivedTooMuch;
+    }
+};
+
+/// A terminal for one test, which has the far end of it: it reads there what a
+/// program draws, however slow the machine is.
+pub const Terminal = struct {
+    far: std.c.fd_t,
+    /// The program's end. The test keeps it open too, so that what was written
+    /// last can be read, and the mode asked for, once the program is gone.
+    near: std.c.fd_t,
+    /// The path of the program's end, for `fill`.
+    path: [128]u8,
+    /// The mode it began in.
+    mode: std.posix.termios,
+    /// All that has been read. `finish` and `readRest` read what is left.
+    drawn: std.Io.Writer.Allocating,
+    /// The test's own streams while it is on the terminal itself (`attach`).
+    streams: ?[3]std.c.fd_t = null,
+    /// Whether it takes no output (`hold`).
+    held: bool = false,
+
+    /// The signals that end a program unless it ignores them.
+    pub const ending_signals = [_]std.posix.SIG{ .TERM, .HUP, .INT, .QUIT };
+
+    /// What ends a frame of every screen: nothing of the last is left below it.
+    pub const frame_end = "\x1b[J";
+
+    const limit_ns = 10 * std.time.ns_per_s;
+
+    extern "c" fn openpty(far: *std.c.fd_t, near: *std.c.fd_t, name: ?[*]u8, mode: ?*const std.posix.termios, size: ?*const std.posix.winsize) c_int;
+
+    pub fn init() !Terminal {
+        var far: std.c.fd_t = undefined;
+        var near: std.c.fd_t = undefined;
+        const size: std.posix.winsize = .{ .col = 100, .row = 40, .xpixel = 0, .ypixel = 0 };
+        var path: [128]u8 = @splat(0);
+        if (openpty(&far, &near, &path, null, &size) != 0) return error.NoTerminal;
+        errdefer for ([_]std.c.fd_t{ far, near }) |fd| net.close(fd);
+        // No other program may hold either end open.
+        for ([_]std.c.fd_t{ far, near }) |fd| if (std.c.fcntl(fd, std.c.F.SETFD, @as(c_int, std.c.FD_CLOEXEC)) != 0) return error.NoTerminal;
+        return .{ .far = far, .near = near, .path = path, .mode = try std.posix.tcgetattr(near), .drawn = .init(gpa) };
+    }
+
+    pub fn deinit(self: *Terminal) void {
+        self.detach();
+        self.drawn.deinit();
+        for ([_]std.c.fd_t{ self.far, self.near }) |fd| net.close(fd);
+    }
+
+    /// Puts the test itself on it until `detach`, with what the bench says on
+    /// stderr. The streams it has otherwise are the test runner's, which waits
+    /// for the test meanwhile.
+    pub fn attach(self: *Terminal) !void {
+        var streams: [3]std.c.fd_t = undefined;
+        for (&streams, 0..) |*own, fd| {
+            own.* = std.c.dup(@intCast(fd));
+            if (own.* < 0) return error.NotAttached;
+        }
+        self.streams = streams;
+        for (0..streams.len) |fd| if (std.c.dup2(self.near, @intCast(fd)) < 0) return error.NotAttached;
+        tty.diagnostics_in_tests = true;
+    }
+
+    pub fn detach(self: *Terminal) void {
+        const streams = self.streams orelse return;
+        self.streams = null;
+        tty.diagnostics_in_tests = false;
+        for (streams, 0..) |own, fd| {
+            _ = std.c.dup2(own, @intCast(fd));
+            net.close(own);
+        }
+    }
+
+    /// Starts `argv` on it. The caller ends it with `process.cleanup`.
+    pub fn start(self: *Terminal, argv: []const []const u8, environ: *const std.process.Environ.Map, stderr: enum { terminal, pipe }) !std.process.Child {
+        // A signal ignored here would be ignored there, and a run of the tests
+        // in the background may ignore some. One of the signals leaves a core.
+        const default: std.posix.Sigaction = .{ .handler = .{ .handler = std.posix.SIG.DFL }, .mask = std.posix.sigemptyset(), .flags = 0 };
+        var before: [ending_signals.len]std.posix.Sigaction = undefined;
+        for (ending_signals, &before) |signal, *action| std.posix.sigaction(signal, &default, action);
+        defer for (ending_signals, &before) |signal, *action| std.posix.sigaction(signal, action, null);
+        const launched = try std.mem.concat(gpa, []const u8, &.{ &.{ "/bin/sh", "-c", "ulimit -c 0; exec \"$0\" \"$@\"" }, argv });
+        defer gpa.free(launched);
+        const near: std.Io.File = .{ .handle = self.near, .flags = .{ .nonblocking = false } };
+        return process.spawn(io, .{
+            .argv = launched,
+            .environ_map = environ,
+            .stdin = .{ .file = near },
+            .stdout = .{ .file = near },
+            .stderr = switch (stderr) {
+                .terminal => .{ .file = near },
+                .pipe => .pipe,
+            },
+        });
+    }
+
+    /// What a user does with the window. The program is sent no signal: this is
+    /// not the terminal that controls it.
+    pub fn resize(self: *Terminal, cols: u16, rows: u16) !void {
+        const size: std.posix.winsize = .{ .col = cols, .row = rows, .xpixel = 0, .ypixel = 0 };
+        if (ioctl(self.far, set_size, &size) != 0) return error.NotResized;
+    }
+
+    /// `TIOCSWINSZ`, which std does not have for macOS. It does not fit the
+    /// signed type std gives a request either.
+    const set_size: c_ulong = if (builtin.os.tag.isDarwin()) 0x80087467 else std.c.T.IOCSWINSZ;
+    extern "c" fn ioctl(fd: std.c.fd_t, request: c_ulong, ...) c_int;
+
+    /// Takes no output until `release`, as while its user holds it. Whoever writes
+    /// to it waits, the test too.
+    ///
+    /// Elsewhere than on Linux a held terminal still takes some output, and any key
+    /// may release it. There it is one that is full and that nobody reads.
+    pub fn hold(self: *Terminal) !void {
+        if (holds_by_flow) {
+            if (tcflow(self.near, tcooff) != 0) return error.NotHeld;
+        } else try self.fill();
+        self.held = true;
+    }
+
+    pub fn release(self: *Terminal) !void {
+        if (holds_by_flow and tcflow(self.near, tcoon) != 0) return error.NotReleased;
+        self.held = false;
+    }
+
+    const holds_by_flow = builtin.os.tag == .linux;
+    /// Linux's `TCOOFF` and `TCOON`, which std does not have.
+    const tcooff = 0;
+    const tcoon = 1;
+    extern "c" fn tcflow(fd: std.c.fd_t, action: c_int) c_int;
+
+    /// Writes blanks until it takes no more. Through a descriptor of its own: not to
+    /// wait is a flag that all who share one have.
+    fn fill(self: *Terminal) !void {
+        const fd = std.c.open(@ptrCast(&self.path), .{ .ACCMODE = .WRONLY, .NOCTTY = true, .NONBLOCK = true, .CLOEXEC = true });
+        if (fd < 0) return error.NotHeld;
+        defer net.close(fd);
+        const blanks: [64]u8 = @splat(' ');
+        while (std.c.write(fd, &blanks, blanks.len) > 0) {}
+        if (std.c.errno(@as(c_int, -1)) != .AGAIN) return error.NotHeld;
+    }
+
+    /// Types `bytes`, which arrive in one read.
+    pub fn press(self: *Terminal, bytes: []const u8) !void {
+        if (try net.write(self.far, bytes) != bytes.len) return error.ShortWrite;
+    }
+
+    /// Reads until `text` has been drawn.
+    pub fn waitFor(self: *Terminal, text: []const u8) !void {
+        const limits: process.Limits = .within(limit_ns);
+        while (std.mem.indexOf(u8, self.drawn.written(), text) == null) {
+            try limits.check();
+            _ = try self.read(100);
+        }
+    }
+
+    /// Reads until `child` has ended, and then all that is left. How it ended.
+    ///
+    /// On a terminal that is held it has to end all the same, with the first mode
+    /// back, though it is told of a new size the whole time. Then it is released.
+    pub fn finish(self: *Terminal, child: *std.process.Child) !std.process.Child.Term {
+        const limits: process.Limits = .within(limit_ns);
+        const term = while (true) {
+            if (try process.poll(child)) |term| break term;
+            try limits.check();
+            if (self.held) try std.posix.kill(child.id.?, .WINCH);
+            _ = try self.read(5);
+        };
+        if (self.held) {
+            try std.testing.expectEqual(self.mode, try self.modeNow());
+            try self.release();
+        }
+        try self.readRest();
+        return term;
+    }
+
+    /// Waits until it has its first mode back.
+    pub fn waitForFirstMode(self: *Terminal) !void {
+        const limits: process.Limits = .within(limit_ns);
+        while (!std.meta.eql(self.mode, try self.modeNow())) {
+            try limits.check();
+            _ = try self.read(5);
+        }
+    }
+
+    fn modeNow(self: *Terminal) !std.posix.termios {
+        var mode = try std.posix.tcgetattr(self.near);
+        // macOS sets it when line editing comes back, until the next read.
+        mode.lflag.PENDIN = self.mode.lflag.PENDIN;
+        return mode;
+    }
+
+    /// Reads all that has been written.
+    pub fn readRest(self: *Terminal) !void {
+        while (try self.read(0)) {}
+        // Some may still be on its way. This comes after it.
+        const mark = "<nothing follows>";
+        if (try net.write(self.near, mark) != mark.len) return error.ShortWrite;
+        try self.waitFor(mark);
+        self.drawn.shrinkRetainingCapacity(self.drawn.written().len - mark.len);
+    }
+
+    /// The screen was entered `count` times and left as often, the last time
+    /// with nothing drawn after it, and the terminal has its first mode back.
+    /// Returns what was written to it since.
+    pub fn expectLeft(self: *Terminal, count: usize) ![]const u8 {
+        const drawn = self.drawn.written();
+        try std.testing.expectEqual(count, std.mem.count(u8, drawn, "\x1b[?1049h"));
+        try std.testing.expectEqual(count, std.mem.count(u8, drawn, "\x1b[?1049l"));
+        const left = std.mem.lastIndexOf(u8, drawn, "\x1b[?1049l").?;
+        try std.testing.expect(left > std.mem.lastIndexOf(u8, drawn, "\x1b[?1049h").?);
+        try std.testing.expectEqual(self.mode, try self.modeNow());
+        return drawn[left + "\x1b[?1049l".len ..];
+    }
+
+    /// Waits for something to read, and reads it. False when nothing came.
+    fn read(self: *Terminal, wait_ms: i32) !bool {
+        if (self.held and !holds_by_flow) {
+            _ = std.c.poll(&.{}, 0, wait_ms);
+            return false;
+        }
+        var pending = [_]std.posix.pollfd{.{ .fd = self.far, .events = std.posix.POLL.IN, .revents = 0 }};
+        if (try std.posix.poll(&pending, wait_ms) == 0) return false;
+        var buf: [4096]u8 = undefined;
+        try self.drawn.writer.writeAll(buf[0..try std.posix.read(self.far, &buf)]);
+        return true;
     }
 };
 

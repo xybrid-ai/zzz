@@ -631,6 +631,33 @@ test "a device lost in the middle of a comparison has failed, not stood by" {
     }
 }
 
+test "a device that has finished keeps its result when its connection is lost" {
+    var environ: std.process.Environ.Map = .init(std.testing.allocator);
+    defer environ.deinit();
+    var peers = [_]Peer{.{ .label = "phone", .endpoint = "tcp:8001" }};
+    var session = Session.init(.{ .endpoint = "tcp:8000", .multi = .race }, &peers, &.{}, std.testing.allocator, std.testing.io, "/workspace", "/cache", &environ);
+    for (0..2) |index| session.progressFor(index).markStarted(64);
+    var report = std.mem.zeroes(proto.EngineReport);
+    report.phase = engine_mod.phase_done;
+    report.token_index = 64;
+    report.tokens_total = 64;
+    report.decode_tok_s = 30;
+    _ = peers[0].applyFrame(.{ .engine_report = report });
+    for (0..2) |_| {
+        peers[0].scheduleReconnect();
+        try std.testing.expectEqual(engine_mod.State.complete, peers[0].engine_progress.state());
+        try std.testing.expectEqual(30, peers[0].last_tok_s);
+        try std.testing.expectEqual(1, peers[0].tok_series.count);
+    }
+    applyReport(&session, report);
+    try std.testing.expectEqualStrings("comparison complete · 2 devices", session.ui.currentFlash().?);
+
+    // Until the next run, which the device is not there to take.
+    reset(&session);
+    try std.testing.expectEqual(engine_mod.State.never_ran, peers[0].engine_progress.state());
+    try std.testing.expectEqual(0, peers[0].tok_series.count);
+}
+
 test "a bands session does not feed the split-view series" {
     var environ: std.process.Environ.Map = .init(std.testing.allocator);
     defer environ.deinit();

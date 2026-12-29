@@ -462,7 +462,10 @@ test "the sources keep the conventions a program can decide" {
     const sources = try parseSources(arena);
     var report: Report = .{ .arena = arena };
     for (sources) |*source| {
-        if (isApplication(source.path)) try checkTerminal(&report, source);
+        if (isApplication(source.path)) {
+            try checkTerminal(&report, source);
+            try checkExits(&report, source);
+        }
         try checkNames(&report, source);
         try checkImports(&report, sources, source);
     }
@@ -534,6 +537,29 @@ fn reachesTerminal(source: *const Source, token: Ast.TokenIndex) bool {
     if (std.mem.eql(u8, text, "fatal")) return source.follows(token, &.{ ".", "process" });
     const writes = std.mem.eql(u8, text, "print") or std.mem.eql(u8, text, "lockStderr") or std.mem.startsWith(u8, text, "dump");
     return writes and source.follows(token, &.{ ".", "debug" });
+}
+
+/// The declarations that may end the process where they stand. Each runs before
+/// the bench has opened anything, in a process that is ssh's askpass program or
+/// a login's first step.
+const process_enders = [_][2][]const u8{
+    .{ "tools/zzzbench/ssh_askpass.zig", "run" },
+    .{ "tools/zzzbench/ssh_login.zig", "terminalTrampoline" },
+};
+
+/// `std.process.exit` skips every `defer` on the way out, and with them the
+/// end of the ssh sessions, which then stay behind on the operator's computer.
+fn checkExits(report: *Report, source: *const Source) !void {
+    const decls = source.ast.rootDecls();
+    for (source.ast.tokens.items(.tag), 0..) |tag, index| {
+        const token: Ast.TokenIndex = @intCast(index);
+        if (tag != .identifier or !std.mem.eql(u8, source.ast.tokenSlice(token), "exit")) continue;
+        if (!source.follows(token, &.{ ".", "process" })) continue;
+        const name = declName(source, decls[rootDeclAt(source, token) orelse continue]);
+        for (process_enders) |ender| {
+            if (std.mem.eql(u8, ender[0], source.path) and std.mem.eql(u8, ender[1], name)) break;
+        } else try report.addAt(source, token, "{s} ends the process without closing what is open; return a status to main", .{name});
+    }
 }
 
 /// Which of the file's own declarations `token` is part of, by index.
@@ -1125,6 +1151,23 @@ test "tidy finds what reaches the terminal by itself, and leaves tests alone" {
         \\    std.process.fatal("b", .{});
         \\}
     }});
+}
+
+test "tidy finds what ends the process past its defers" {
+    try expectFindings("", checkExits, &.{
+        .{ "tools/zzzbench/ssh_askpass.zig", "pub fn run() noreturn {\n    std.process.exit(1);\n}" },
+        .{
+            "tools/zzzbench/a.zig",
+            \\// std.process.exit(1);
+            \\fn leave(self: *Screen) void {
+            \\    self.exit();
+            \\}
+        },
+    });
+    try expectFindings(
+        \\tidy: tools/zzzbench/a.zig:2: open ends the process without closing what is open; return a status to main
+        \\
+    , checkExits, &.{.{ "tools/zzzbench/a.zig", "fn open() void {\n    connect() catch std.process.exit(2);\n}" }});
 }
 
 test "tidy tells the tests of a container from its functions" {

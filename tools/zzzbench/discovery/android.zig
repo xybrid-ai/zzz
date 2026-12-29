@@ -298,19 +298,41 @@ pub fn sha256(gpa: std.mem.Allocator, io: std.Io, adb: Adb, serial: []const u8, 
 }
 
 /// Told, at every look at an upload, how much of it the device has, and, when
-/// adb gives up on it, the last line adb wrote: unfiltered, "" when it wrote
-/// none, and valid only during the call.
+/// adb gives up on it, why (`whyFailed`): unfiltered, "" when adb did not say, and
+/// valid only during the call.
 pub const UploadProgress = struct {
     context: *anyopaque,
     arrived: *const fn (context: *anyopaque, bytes: u64) void,
     failed: *const fn (context: *anyopaque, reason: []const u8) void,
 };
 
-/// What a program's stderr ends in, which is what it failed of: the last line
-/// that is not blank, as a part of `stderr`.
-pub fn lastLine(stderr: []const u8) []const u8 {
-    const said = std.mem.trim(u8, stderr, " \t\r\n");
-    return if (std.mem.lastIndexOfScalar(u8, said, '\n')) |at| said[at + 1 ..] else said;
+/// All that adb said, for the caller to free. It says why an upload failed on
+/// stderr, but before 35.0.2 on stdout, whatever else is on stderr then.
+pub fn allSaid(gpa: std.mem.Allocator, output: process.Output) error{OutOfMemory}![]u8 {
+    const stderr = std.mem.trim(u8, output.stderr, " \t\r\n");
+    const stdout = std.mem.trim(u8, output.stdout, " \t\r\n");
+    const between = if (stderr.len > 0 and stdout.len > 0) "\n" else "";
+    return std.mem.concat(gpa, u8, &.{ stderr, between, stdout });
+}
+
+/// How much of `allSaid` a message quotes: room for the paths of an upload,
+/// which adb names before the reason and once more after it.
+pub const quoted_bytes_max = 4 * 1024;
+
+/// Why adb failed, as a part of all it `said`, for a place without room for that:
+/// the first line it calls an error. That is seldom the last, since adb sums up an
+/// upload that failed as it does any. Without one it is the last line adb says in
+/// its own name, or else everything, as from a command on the device.
+pub fn whyFailed(said: []const u8) []const u8 {
+    var own: ?[]const u8 = null;
+    var lines = std.mem.tokenizeAny(u8, said, "\r\n");
+    while (lines.next()) |line| {
+        for ([_][]const u8{ "adb: error: ", "error: " }) |mark| {
+            if (std.mem.startsWith(u8, line, mark)) return line;
+        }
+        if (std.mem.startsWith(u8, line, "adb: ") and !std.mem.startsWith(u8, line, "adb: warning: ")) own = line;
+    }
+    return own orelse said;
 }
 
 /// `adb push`, for as long as it makes progress: adb prints something, or the
@@ -331,10 +353,8 @@ pub fn push(
         .timeout_ms = null,
         .idle_ms = adb.upload_idle_ms,
         .watch = .{ .context = &arriving, .interval_ms = adb.upload_look_ms, .advanced = Arriving.look },
-        // However much adb says over a long upload, its last words are the
-        // ones that explain a failure.
-        .stdout_limit = 4 * 1024,
-        .stderr_limit = 4 * 1024,
+        // However much adb says over a long upload, what explains a failure
+        // comes at the end of it.
         .overflow = .drop_oldest,
         .environ_map = adb.environ_map,
     }) catch |err| switch (err) {
@@ -347,10 +367,10 @@ pub fn push(
     };
     defer result.deinit(gpa);
     if (result.succeeded()) return;
-    const reason = lastLine(result.stderr);
-    // Room for both paths, which adb puts first.
-    tty.diag("zzzbench: {f}: upload failed: {f}\n", .{ tty.safe(serial), tty.quoted(reason, 2048) });
-    if (progress) |to| to.failed(to.context, reason);
+    const said = try allSaid(gpa, result);
+    defer gpa.free(said);
+    tty.diag("zzzbench: {f}: upload failed: {f}\n", .{ tty.safe(serial), tty.quoted(said, quoted_bytes_max) });
+    if (progress) |to| to.failed(to.context, whyFailed(said));
     return error.AdbCommandFailed;
 }
 
@@ -846,28 +866,68 @@ test "a cancelled task still removes its upload, and learns that it was cancelle
     }
 }
 
-test "why an upload failed is said in full, though adb names both files first" {
+/// The last of what `push` said of why it failed.
+const Reasons = struct {
+    buf: [256]u8 = undefined,
+    len: usize = 0,
+
+    fn keep(context: *anyopaque, reason: []const u8) void {
+        const self: *Reasons = @ptrCast(@alignCast(context));
+        self.len = @min(reason.len, self.buf.len);
+        @memcpy(self.buf[0..self.len], reason[reason.len - self.len ..]);
+    }
+
+    fn ignore(_: *anyopaque, _: u64) void {}
+};
+
+test "why an upload failed is said, wherever in what adb wrote it is" {
     const gpa = std.testing.allocator;
-    var tool: StandIn = try .init("adb", "echo \"adb: error: failed to copy '$4' to '$5': remote write failed: No space left on device\" >&2; exit 1");
-    defer tool.deinit();
     const local = "/home/example/" ++ "models/" ** 30 ++ "Demo-1B-Q4_0.gguf";
-    var arrivals: Arrivals = .{};
-    var stderr: stand_in.Stderr = try .begin();
-    defer stderr.deinit();
-    const failed = push(gpa, std.testing.io, standInAdb(&tool), "test0001", local, "/data/Demo-1B-Q4_0.gguf.upload", arrivals.sink());
-    try std.testing.expectEqualStrings(
-        "zzzbench: test0001: upload failed: adb: error: failed to copy '" ++ local ++ "' to '/data/Demo-1B-Q4_0.gguf.upload': remote write failed: No space left on device\n",
-        try stderr.take(),
-    );
-    try std.testing.expectError(error.AdbCommandFailed, failed);
-    try std.testing.expectEqual(@as(usize, 1), arrivals.failures);
+    const copying = "adb: error: failed to copy '" ++ local ++ "' to '/data/Demo-1B-Q4_0.gguf.upload': remote ";
+    const why = "couldn't create file: No space left on device";
+    const summary = local ++ ": 1 file pushed, 0 skipped. 7.4 MB/s (42 bytes in 0.000s)";
+    // It names both files first, and sums up what it did also when that failed.
+    const report = "echo \"adb: error: failed to copy '$4' to '$5': remote " ++ why ++ "\"; echo \"$4: 1 file pushed, 0 skipped. 7.4 MB/s (42 bytes in 0.000s)\"";
+    const Case = struct { adb: []const u8, said: []const u8, reason: []const u8 };
+    for ([_]Case{
+        // adb 35.0.2 and later say all of it on stderr, those before it on stdout.
+        .{ .adb = "{ " ++ report ++ "; } >&2; exit 1", .said = copying ++ why ++ "\n  | " ++ summary, .reason = why },
+        .{ .adb = report ++ "; exit 1", .said = copying ++ why ++ "\n  | " ++ summary, .reason = why },
+        .{
+            .adb = "echo '* daemon started successfully' >&2; " ++ report ++ "; exit 1",
+            .said = "* daemon started successfully\n  | " ++ copying ++ why ++ "\n  | " ++ summary,
+            .reason = why,
+        },
+        // Something else has the last word.
+        .{ .adb = "printf 'No space left on device\\nlast note\\n' >&2; exit 1", .said = "No space left on device\n  | last note", .reason = "No space left on device\nlast note" },
+        // Longer than a message quotes: the end of a line, and the first of many.
+        .{ .adb = "printf '%05000d: No space left on device\\nlast note' 0 >&2; exit 1", .said = "0: No space left on device\n  | last note", .reason = "last note" },
+        .{ .adb = "echo 'adb: error: device offline' >&2; printf '%05000d\\n%05000d' 0 0 >&2; exit 1", .said = "adb: error: device offline\n  | 0", .reason = "adb: error: device offline" },
+    }) |case| {
+        errdefer std.debug.print("with {s}\n", .{case.adb});
+        var tool: StandIn = try .init("adb", case.adb);
+        defer tool.deinit();
+        var reasons: Reasons = .{};
+        var stderr: stand_in.Stderr = try .begin();
+        defer stderr.deinit();
+        const failed = push(gpa, std.testing.io, standInAdb(&tool), "test0001", local, "/data/Demo-1B-Q4_0.gguf.upload", .{ .context = &reasons, .arrived = Reasons.ignore, .failed = Reasons.keep });
+        const said = try stderr.take();
+        errdefer std.debug.print("said {s}\n", .{said});
+        try std.testing.expectError(error.AdbCommandFailed, failed);
+        try std.testing.expectStringStartsWith(said, "zzzbench: test0001: upload failed: ");
+        try std.testing.expect(std.mem.indexOf(u8, said, case.said) != null);
+        try std.testing.expectStringEndsWith(reasons.buf[0..reasons.len], case.reason);
+    }
 }
 
-test "the last line of what a program said is the last one with anything on it" {
+test "why adb failed is what it calls an error, or what it said last in its own name" {
     for ([_][2][]const u8{
         .{ "", "" },
-        .{ "\r\n \n", "" },
-        .{ "offline", "offline" },
-        .{ "slow\n\n  offline \r\n\n", "  offline" },
-    }) |case| try std.testing.expectEqualStrings(case[1], lastLine(case[0]));
+        .{ "mkdir: denied", "mkdir: denied" },
+        .{ "adb: slow\r\nadb: offline\r\nlast note", "adb: offline" },
+        .{ "adb: warning: slow\nmkdir: denied", "adb: warning: slow\nmkdir: denied" },
+        // The first is what led to the rest.
+        .{ "adb: slow\nadb: error: refused\nadb: error: closed", "adb: error: refused" },
+        .{ "* daemon started\nerror: no devices\nadb: closed", "error: no devices" },
+    }) |case| try std.testing.expectEqualStrings(case[1], whyFailed(case[0]));
 }

@@ -24,6 +24,17 @@ const ssh_transport = @import("ssh_transport.zig");
 const tty = @import("tty.zig");
 const Peer = @import("peer.zig").Peer;
 
+/// std looks for it here, in the root file of the executable, so that no other
+/// program built from these sources has it.
+pub const panic = std.debug.FullPanic(panicOffScreen);
+
+/// The message goes to the terminal as the shell knows it, not to a screen.
+fn panicOffScreen(message: []const u8, first_trace_addr: ?usize) noreturn {
+    @branchHint(.cold);
+    tty.leaveScreenInPanic();
+    std.debug.defaultPanic(message, first_trace_addr);
+}
+
 /// Exits with a `cli.ExitStatus` code. An error nothing below explains is
 /// returned for its trace, which Zig ends with exit 1: a failed run.
 pub fn main(init: std.process.Init) !u8 {

@@ -24,7 +24,6 @@ const engine_mod = @import("../engine.zig");
 const keys = @import("../keys.zig");
 const models = @import("models.zig");
 const runs = @import("runs.zig");
-const ssh_login = @import("../ssh_login.zig");
 const theme = @import("../ui/theme.zig");
 const tty = @import("../tty.zig");
 const wire = @import("../wire.zig");
@@ -37,31 +36,6 @@ const poll_timeout_ms: i32 = 100;
 /// The size drawn for when stdout does not say its own, as when it is a pipe.
 const default_winsize = std.posix.winsize{ .col = 86, .row = 24, .xpixel = 0, .ypixel = 0 };
 
-/// The dashboard's hold on the terminal, released while a login lets ssh
-/// ask on it (`ssh_login.Terminal`) and taken back after. A write that fails
-/// here fails again in the next frame, which reports it.
-const DashboardTerminal = struct {
-    raw: *tui.RawTty,
-
-    fn owner(self: *DashboardTerminal) ssh_login.Terminal {
-        return .{ .context = self, .leave = leave, .enter = enter };
-    }
-
-    fn leave(context: *anyopaque) void {
-        const self: *DashboardTerminal = @ptrCast(@alignCast(context));
-        tty.write(tui.terminal.leave_alt_screen) catch {};
-        self.raw.disable();
-    }
-
-    fn enter(context: *anyopaque) void {
-        const self: *DashboardTerminal = @ptrCast(@alignCast(context));
-        self.raw.* = tui.RawTty.enable();
-        tty.write(tui.terminal.enter_alt_screen) catch {};
-        if (self.raw.enabled) tui.terminal.drainStdin();
-        tty.write(tui.terminal.home_and_clear_below) catch {};
-    }
-};
-
 /// Run the dashboard until the operator quits. `session` stays connected; the
 /// caller closes it.
 pub fn run(session: *Session) !void {
@@ -69,20 +43,10 @@ pub fn run(session: *Session) !void {
     for (session.devices.peers) |*p| p.tryReconnect();
 
     // With a stdin that is no terminal the dashboard runs without keys.
-    var raw_tty = tui.RawTty.enable();
-    defer raw_tty.disable();
-
+    const has_keys = try tty.enterScreen(.stdout);
+    defer tty.leaveScreen();
+    if (has_keys) tui.terminal.watchResize();
     var view = tui.Viewport.fromWinsize(tui.terminal.size() orelse default_winsize, theme.limits);
-    if (raw_tty.enabled) tui.terminal.watchResize();
-
-    try tty.write(tui.terminal.enter_alt_screen);
-    defer tty.write(tui.terminal.leave_alt_screen) catch {};
-    if (raw_tty.enabled) tui.terminal.drainStdin();
-    // A login from here (adding a host in Compare, `l`) steps out of the
-    // dashboard while ssh asks, and back in after.
-    var terminal: DashboardTerminal = .{ .raw = &raw_tty };
-    ssh_login.setTerminalOwner(terminal.owner());
-    defer ssh_login.setTerminalOwner(null);
 
     // `--model` is applied here because its sync screen has to be drawn on the
     // alternate screen, and after the peers have had time to send the Hello
@@ -145,7 +109,7 @@ pub fn run(session: *Session) !void {
             }
         }
         var stdin_idx: ?usize = null;
-        if (raw_tty.enabled) {
+        if (has_keys) {
             stdin_idx = npfd;
             pfds[npfd] = pollIn(std.posix.STDIN_FILENO);
             npfd += 1;
@@ -164,7 +128,7 @@ pub fn run(session: *Session) !void {
         // Not for a signal such as SIGWINCH: `std.posix.poll` starts again on
         // EINTR. What it does return, another try would not mend.
         _ = std.posix.poll(pfds[0..npfd], poll_timeout_ms) catch |e| {
-            tty.diag("\nzzzbench: poll failed: {s}\n", .{@errorName(e)});
+            tty.diag("zzzbench: poll failed: {s}\n", .{@errorName(e)});
             return error.PollFailed;
         };
 
@@ -188,7 +152,7 @@ pub fn run(session: *Session) !void {
         const now_ns = time_compat.nanoTimestamp();
         const primary = &session.devices.primary;
         if (primary.sock_opt != null and wire.silentTooLong(primary.endpoint, primary.link.last_heard_ns, now_ns)) {
-            session.scheduleReconnect();
+            losePrimary(session);
             dirty = true;
         }
         for (session.devices.peers) |*p| {
@@ -238,9 +202,17 @@ const PrimaryDevice = struct {
     }
 
     pub fn scheduleReconnect(self: PrimaryDevice) void {
-        self.session.scheduleReconnect();
+        losePrimary(self.session);
     }
 };
+
+/// The primary's probe is gone, and with it a run it was at. A comparison
+/// counts that as it does for a peer: the primary may be the last it waits for.
+fn losePrimary(session: *Session) void {
+    const was_running = session.engine.progress.isRunning();
+    session.scheduleReconnect();
+    if (session.multi == .race and was_running and !session.engine.progress.isRunning()) runs.noteComparisonProgress(session);
+}
 
 /// Service the primary probe socket. Returns true when a redraw is
 /// warranted.
@@ -428,6 +400,7 @@ fn pressKeys(session: *Session, keyboard: *Keyboard, bytes: []const u8, now_ns: 
 }
 
 const net = @import("net_compat");
+const stand_in = @import("../stand_in.zig");
 const RunTest = @import("test_support.zig").RunTest;
 const Peer = @import("../peer.zig").Peer;
 
@@ -729,6 +702,48 @@ test "comparison keeps the completed host chart and waits for the last device" {
     try std.testing.expectEqualStrings("comparison complete · 2 devices", session.ui.currentFlash().?);
     runs.reset(&session);
     try std.testing.expectEqual(@as(usize, 0), session.race_tok_series.count);
+}
+
+test "a comparison is over when the device it still waits for is lost, the primary too" {
+    var environ: std.process.Environ.Map = .init(std.testing.allocator);
+    defer environ.deinit();
+    var peers = [_]Peer{.{ .label = "phone", .endpoint = "tcp:8001" }};
+    var probe: stand_in.Probe = try .init();
+    defer probe.deinit();
+    const hello: proto.Hello = .{ .has_engine = 1 };
+    probe.greeting = std.mem.asBytes(&hello);
+    var session = Session.init(.{ .endpoint = probe.endpoint, .multi = .race }, &peers, &.{}, std.testing.allocator, std.testing.io, "/workspace", "/cache", &environ);
+    defer session.deinit();
+    var fds: [2]std.posix.fd_t = undefined;
+    if (std.c.socketpair(@intCast(std.posix.AF.UNIX), @intCast(std.posix.SOCK.STREAM), 0, &fds) != 0) return error.SocketPairFailed;
+    session.devices.primary.sock_opt = fds[0];
+    for (0..2) |index| session.progressFor(index).markStarted(64);
+    _ = peers[0].applyFrame(.{ .engine_report = RunTest.final_report });
+    runs.noteComparisonProgress(&session);
+    try std.testing.expectEqualStrings("1/2 finished · waiting for remaining devices", session.ui.currentFlash().?);
+
+    net.close(fds[1]);
+    var primary = [_]std.posix.pollfd{pollIn(fds[0])};
+    try std.testing.expectEqual(1, try std.posix.poll(&primary, 1000));
+    try std.testing.expect(pumpPrimary(&session, primary[0].revents));
+    try std.testing.expectEqual(null, session.devices.primary.sock_opt);
+    try std.testing.expect(session.ui.isDisconnected());
+
+    // Said once the footer is free of the status, ahead of the reconnect.
+    session.devices.primary.link.retryNow();
+    const serving = try std.Thread.spawn(.{}, stand_in.Probe.serve, .{&probe});
+    const reconnected = session.tryReconnect();
+    session.devices.primary.drop();
+    serving.join();
+    try std.testing.expectEqual(null, probe.failure);
+    try std.testing.expect(reconnected);
+    try std.testing.expectEqualStrings("2/2 finished · 1 failed", session.ui.currentFlash().?);
+
+    // Lost with no run at it, the device adds nothing.
+    session.ui.flash("model selected");
+    losePrimary(&session);
+    session.ui.clearStatus();
+    try std.testing.expectEqualStrings("model selected", session.ui.currentFlash().?);
 }
 
 test "a probe's report without a usable rate is no figure, no history and no result" {

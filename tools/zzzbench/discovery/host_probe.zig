@@ -79,8 +79,8 @@ const Error = error{
     HostProbeBootstrapFailed,
 };
 
-/// The reason in one line, for the dashboard's `c` picker: `report` prints
-/// to stderr, which the dashboard has already drawn over. Static.
+/// The reason in one line, for the dashboard's `c` picker: what `report` prints
+/// to stderr waits until the dashboard is gone. Static.
 pub fn flash(err: anyerror) ?[]const u8 {
     return switch (err) {
         error.HostProbeBusy => "this Mac's probe is serving another dashboard — quit that one and retry",

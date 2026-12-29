@@ -109,10 +109,11 @@ pub const Peer = struct {
         self.link.drop(&self.sock_opt);
         self.hardware_info = .{};
         self.have_hardware_info = false;
-        // Engine reports from the previous connection are stale on
-        // reconnect — the new probe may not even be running an engine.
-        // Drop the history + tok/s number so the row reflects "no live
-        // data" instead of the last value from a dead session.
+        // A result stands: the run was over before the connection was.
+        if (state == .complete) return;
+        // Whatever else was reported is stale on reconnect: the new probe may
+        // not even be running an engine. Drop the history and the rate, so the
+        // row does not show the last value of a dead session.
         self.resetRun();
         self.engine_progress.connectionLost();
         // The run it was at is over without a result, which is not the same

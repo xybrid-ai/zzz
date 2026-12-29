@@ -197,7 +197,10 @@ pub const Session = struct {
     pub fn tryReconnect(self: *Session) bool {
         if (!self.devices.primary.tryReconnect()) return false;
         self.ui.clearStatus();
-        self.ui.flash("probe reconnected");
+        // The status covered what was said since the loss, such as that a
+        // comparison is over. That comes first: the status going away says
+        // that the probe is back.
+        if (self.ui.currentFlash() == null) self.ui.flash("probe reconnected");
         self.hardware_info = .{};
         self.have_hardware_info = false;
         self.adoptHelloModelName();

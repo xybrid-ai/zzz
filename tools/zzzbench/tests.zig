@@ -18,6 +18,7 @@ test {
     _ = @import("comparison/run.zig");
     _ = @import("comparison/table.zig");
     _ = @import("config_file.zig");
+    _ = @import("dashboard_command.zig");
     _ = @import("main.zig");
     _ = @import("open_devices.zig");
     _ = @import("session/connection.zig");
@@ -39,6 +40,7 @@ test {
     _ = @import("engine_parser.zig");
     _ = @import("exec_client.zig");
     _ = @import("failing_allocator.zig");
+    _ = @import("held_messages.zig");
     _ = @import("link.zig");
     _ = @import("logos_preview.zig");
     _ = @import("peer.zig");

@@ -133,14 +133,11 @@ pub fn interactive(allocator: std.mem.Allocator, candidates: []device.Candidate,
     var picker = try Picker.init(allocator, candidates, .{ .expanded = options.expanded, .checks = options.checks, .notice = options.notice });
     defer picker.deinit(allocator);
     picker.pickFirst();
-    var raw = tui.RawTty.enable();
-    defer raw.disable();
-    if (!raw.enabled) return error.InteractiveSelectionNeedsTty;
+    const has_keys = try tty.enterScreen(.stderr);
+    defer tty.leaveScreen();
+    if (!has_keys) return error.InteractiveSelectionNeedsTty;
 
-    try tty.writeErr("\x1b[?1049h\x1b[?25l");
-    // With stderr gone there is no screen to leave.
-    defer tty.writeErr("\x1b[?25h\x1b[?1049l") catch {};
-
+    var typed: keys.Splitter = .{};
     var dirty = true;
     var drawn_for: ?std.posix.winsize = null;
     while (true) {
@@ -154,6 +151,7 @@ pub fn interactive(allocator: std.mem.Allocator, candidates: []device.Candidate,
             .revents = 0,
         }};
         if (try std.posix.poll(&pfd, picker_screen.tick_ms) == 0) {
+            if (typed.settle()) return error.SelectionCancelled;
             switch (picker.tick()) {
                 .launch => return picker.selection,
                 .redraw => dirty = true,
@@ -164,7 +162,7 @@ pub fn interactive(allocator: std.mem.Allocator, candidates: []device.Candidate,
         var input: [keys.read_max]u8 = undefined;
         const n = try std.posix.read(std.posix.STDIN_FILENO, &input);
         if (n == 0) return error.SelectionCancelled;
-        var burst: keys.Iterator = .{ .bytes = input[0..n] };
+        var burst: keys.Iterator = .{ .bytes = input[0..n], .splitter = &typed };
         while (burst.next()) |key| switch (picker.press(key)) {
             .launch => return picker.selection,
             .cancel => return error.SelectionCancelled,
@@ -196,19 +194,21 @@ pub fn compare(allocator: std.mem.Allocator, candidates: []device.Candidate, ini
         .initial = availableSelection(candidates, initial),
     });
     defer picker.deinit(allocator);
+    var typed: keys.Splitter = .{};
     while (true) {
         // Every pass, not only on a change: Compare redraws for a resized
         // terminal this way.
         picker.hidden = !try picker_screen.renderCompareDevices(picker.list());
         var pfd = [_]std.posix.pollfd{.{ .fd = std.posix.STDIN_FILENO, .events = std.posix.POLL.IN, .revents = 0 }};
         if (try std.posix.poll(&pfd, picker_screen.tick_ms) == 0) {
+            if (typed.settle()) return error.SelectionCancelled;
             if (picker.tick() == .launch) return picker.selection;
             continue;
         }
         var input: [keys.read_max]u8 = undefined;
         const n = try std.posix.read(std.posix.STDIN_FILENO, &input);
         if (n == 0) return error.SelectionCancelled;
-        var burst: keys.Iterator = .{ .bytes = input[0..n] };
+        var burst: keys.Iterator = .{ .bytes = input[0..n], .splitter = &typed };
         while (burst.next()) |key| switch (picker.press(key)) {
             .launch => return picker.selection,
             .cancel => return error.SelectionCancelled,
@@ -567,10 +567,7 @@ test "comparison picker cancels an empty or single-device selection" {
     var picker = try testPicker(&candidates, .{ .min_selected = 2, .initial = selectAll(&candidates) });
     defer picker.deinit(std.testing.allocator);
     try std.testing.expectEqual(Action.none, picker.press(.select));
-    for ([_][]const u8{ "q", "\x1b" }) |input| {
-        var burst: keys.Iterator = .{ .bytes = input };
-        try std.testing.expectEqual(Action.cancel, picker.press(burst.next().?));
-    }
+    try std.testing.expectEqual(Action.cancel, picker.press(.cancel));
     var empty = [_]device.Candidate{};
     var nothing = try testPicker(&empty, .{ .min_selected = 2 });
     defer nothing.deinit(std.testing.allocator);
@@ -796,4 +793,76 @@ test "the frame of a folded group shows its header and summary, not its hosts" {
     try std.testing.expect(std.mem.indexOf(u8, frame, "ProxyCommand") != null);
     var lines = std.mem.splitScalar(u8, frame, '\n');
     while (lines.next()) |line| try std.testing.expect(tui.cell.width(line) < 140);
+}
+
+/// The built bench on a terminal, showing the picker at startup with two hosts
+/// of an SSH config.
+const BuiltPicker = struct {
+    const process = @import("process.zig");
+    const Terminal = @import("stand_in.zig").Terminal;
+    const io = std.testing.io;
+
+    tmp: std.testing.TmpDir,
+    terminal: Terminal,
+    child: std.process.Child,
+
+    fn init() !BuiltPicker {
+        var tmp = std.testing.tmpDir(.{});
+        errdefer tmp.cleanup();
+        try tmp.dir.createDirPath(io, ".ssh");
+        try tmp.dir.writeFile(io, .{ .sub_path = ".ssh/config", .data = "Host example-pi\nHost example-board\n" });
+        const home = try tmp.dir.realPathFileAlloc(io, ".", std.testing.allocator);
+        defer std.testing.allocator.free(home);
+        var environ: std.process.Environ.Map = .init(std.testing.allocator);
+        defer environ.deinit();
+        try environ.put("PATH", "/no-such-zzzbench-test-path");
+        try environ.put("HOME", home);
+
+        var terminal: Terminal = try .init();
+        errdefer terminal.deinit();
+        var child = try terminal.start(&.{ @import("test_options").zzzbench_exe, "--platform", "linux" }, &environ, .terminal);
+        errdefer process.cleanup(&child, io);
+        try terminal.waitFor(Terminal.frame_end);
+        return .{ .tmp = tmp, .terminal = terminal, .child = child };
+    }
+
+    fn deinit(self: *BuiltPicker) void {
+        process.cleanup(&self.child, io);
+        self.terminal.deinit();
+        self.tmp.cleanup();
+    }
+};
+
+test "a signal ends the picker at startup once the terminal is as it was" {
+    var picker: BuiltPicker = try .init();
+    defer picker.deinit();
+    try std.posix.kill(picker.child.id.?, .TERM);
+    try std.testing.expectEqual(std.process.Child.Term{ .signal = .TERM }, try picker.terminal.finish(&picker.child));
+    _ = try picker.terminal.expectLeft(1);
+}
+
+test "a terminal that takes no output does not keep the picker from ending" {
+    var picker: BuiltPicker = try .init();
+    defer picker.deinit();
+    try picker.terminal.hold();
+    try picker.terminal.press("\x1b");
+    try picker.terminal.waitForFirstMode();
+    try std.posix.kill(picker.child.id.?, .INT);
+    try std.testing.expectEqual(std.process.Child.Term{ .signal = .INT }, try picker.terminal.finish(&picker.child));
+}
+
+test "a function key that a slow connection splits does not cancel the picker" {
+    var picker: BuiltPicker = try .init();
+    defer picker.deinit();
+    const terminal = &picker.terminal;
+    try std.testing.expectEqual(null, std.mem.indexOf(u8, terminal.drawn.written(), "▸"));
+    // Shift-F2, its last byte long after the others. Then the group is closed.
+    try terminal.press("\x1b[1;2");
+    try std.Io.sleep(BuiltPicker.io, .fromMilliseconds(3 * picker_screen.tick_ms), .awake);
+    try terminal.press("Q");
+    try terminal.press("h");
+    try terminal.waitFor("▸");
+    // Nothing follows this one, so it is Escape.
+    try terminal.press("\x1b");
+    try std.testing.expectEqual(std.process.Child.Term{ .exited = 0 }, try terminal.finish(&picker.child));
 }
