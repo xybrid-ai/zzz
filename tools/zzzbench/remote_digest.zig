@@ -29,7 +29,7 @@ pub fn sha256sumPath(platform: Platform) []const u8 {
 
 /// Hashing a multi-GB model on an SD card takes a while; it is bounded,
 /// not hurried.
-const timeout_ms: u32 = 10 * 60 * 1000;
+pub const timeout_ms: u32 = 10 * 60 * 1000;
 
 /// Lowercase hex per path, in order; "" where the device gave none.
 /// `error.HashIncomplete` when its answer did not arrive whole.

@@ -24,8 +24,8 @@
 const std = @import("std");
 const tui = @import("tuiz");
 
+const process = @import("process.zig");
 const ssh_client = @import("ssh_client.zig");
-const ssh_process = @import("ssh_process.zig");
 const ssh_store = @import("ssh_store.zig");
 const ssh_transport = @import("ssh_transport.zig");
 
@@ -177,7 +177,7 @@ fn login(gpa: std.mem.Allocator, io: std.Io, host: []const u8, name: []const u8,
 
     // The user's own environment: ssh may ask here, on the terminal or
     // through an askpass program the user chose.
-    var child = try ssh_process.spawn(io, .{
+    var child = try process.spawn(io, .{
         .argv = argv_buf[0 .. 3 + ssh_args.len],
         .stdin = .pipe,
         .stdout = .pipe,
@@ -186,35 +186,35 @@ fn login(gpa: std.mem.Allocator, io: std.Io, host: []const u8, name: []const u8,
     });
     const outcome = awaitLogin(gpa, io, &child) catch |err| {
         reclaimTerminal();
-        ssh_process.cleanup(&child, io);
+        process.cleanup(&child, io);
         return err;
     };
     reclaimTerminal();
     switch (outcome) {
         .ready => {},
         .cancelled => {
-            ssh_process.cleanup(&child, io);
+            process.cleanup(&child, io);
             std.debug.print("zzzbench: {s}: login cancelled\n", .{name});
             return error.SshLoginCancelled;
         },
         .shell_output => {
-            ssh_process.cleanup(&child, io);
+            process.cleanup(&child, io);
             std.debug.print("zzzbench: {s}: its shell prints text before running a command; the probe's stream needs a quiet one, as scp's does\n", .{name});
             return error.SshShellOutput;
         },
         .timeout => {
-            ssh_process.cleanup(&child, io);
+            process.cleanup(&child, io);
             std.debug.print("zzzbench: {s}: the login did not finish within 10 minutes\n", .{name});
             return error.SshLoginFailed;
         },
         .failed => |failure| {
-            ssh_process.cleanup(&child, io);
+            process.cleanup(&child, io);
             std.debug.print("zzzbench: {s}: login failed: {s} — {s}\n", .{ name, failure.state(), failure.hint() });
             return error.SshLoginFailed;
         },
     }
     register(io, host, control_path, child) catch |err| {
-        ssh_process.cleanup(&child, io);
+        process.cleanup(&child, io);
         return err;
     };
 }
@@ -236,9 +236,9 @@ fn awaitLogin(gpa: std.mem.Allocator, io: std.Io, child: *std.process.Child) !Ou
     var out_len: usize = 0;
     var relay: Relay = .{};
     var open = [2]bool{ true, true };
-    const deadline_ns = ssh_process.now() + login_timeout_ns;
+    const deadline_ns = process.now() + login_timeout_ns;
     while (true) {
-        if (ssh_process.now() >= deadline_ns) return .timeout;
+        if (process.now() >= deadline_ns) return .timeout;
         var pfds: [2]std.posix.pollfd = undefined;
         var which: [2]usize = undefined;
         var count: usize = 0;
@@ -275,7 +275,7 @@ fn awaitLogin(gpa: std.mem.Allocator, io: std.Io, child: *std.process.Child) !Ou
             }
             if (out_len == out_buf.len) return .shell_output;
         }
-        if (try ssh_process.poll(child)) |term| {
+        if (try process.poll(child)) |term| {
             relay.flush();
             return switch (term) {
                 // Ctrl-C at ssh's prompt: it restores the terminal and dies
@@ -361,7 +361,7 @@ fn register(io: std.Io, host: []const u8, control_path: []const u8, child: std.p
 fn watch(master: *Master) void {
     var open = [2]bool{ true, true };
     while (!master.stop.load(.acquire)) {
-        const term = ssh_process.poll(&master.child) catch {
+        const term = process.poll(&master.child) catch {
             master.child.id = null;
             break;
         };
@@ -387,7 +387,7 @@ fn watch(master: *Master) void {
     }
     const stopping = master.stop.load(.acquire);
     if (stopping) end(master);
-    ssh_process.closePipes(&master.child, master.io);
+    process.closePipes(&master.child, master.io);
     master.gone.store(true, .release);
 }
 
@@ -399,13 +399,13 @@ fn end(master: *Master) void {
         master.child.stdin = null;
     }
     if (master.child.id == null) return;
-    const deadline_ns = ssh_process.now() + @as(i128, exit_grace_ms) * std.time.ns_per_ms;
-    while (ssh_process.now() < deadline_ns) {
-        if ((ssh_process.poll(&master.child) catch return) != null) return;
+    const deadline_ns = process.now() + @as(i128, exit_grace_ms) * std.time.ns_per_ms;
+    while (process.now() < deadline_ns) {
+        if ((process.poll(&master.child) catch return) != null) return;
         std.Io.sleep(master.io, .fromMilliseconds(10), .awake) catch {};
     }
-    ssh_process.end(&master.child, master.io, exit_grace_ms) catch {
-        ssh_process.cleanup_unverified.store(true, .release);
+    process.end(&master.child, master.io, exit_grace_ms) catch {
+        process.cleanup_unverified.store(true, .release);
     };
 }
 
@@ -570,7 +570,7 @@ test "a registered master carries every later ssh to its host, and ends with the
     ssh_transport.setClient(.{ .path = "/usr/bin/ssh", .failure = null });
     defer ssh_transport.setClient(.{});
     // A stand-in master that, like the real one, leaves once its input ends.
-    const child = try ssh_process.spawn(io, .{ .argv = &.{"/bin/cat"}, .stdin = .pipe, .stdout = .pipe, .stderr = .pipe });
+    const child = try process.spawn(io, .{ .argv = &.{"/bin/cat"}, .stdin = .pipe, .stdout = .pipe, .stderr = .pipe });
     try register(io, "stand-in-host", "ControlPath=/tmp/zzzbench-stand-in", child);
     try std.testing.expectEqual(State.live, state("stand-in-host"));
     var buf: ssh_client.Argv = undefined;

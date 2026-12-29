@@ -383,17 +383,20 @@ fn groupRow(canvas: *tui.Canvas, list: DeviceList, on_cursor: bool, columns: Dev
 fn groupSummary(list: DeviceList, buf: []u8) []const u8 {
     var ready: usize = 0;
     var checking: usize = 0;
+    var queued: usize = 0;
     var picked: usize = 0;
     for (list.candidates, 0..) |candidate, index| {
         if (candidate.source != .ssh_config) continue;
         ready += @intFromBool(std.mem.eql(u8, candidate.transport_state, "ready"));
         checking += @intFromBool(std.mem.eql(u8, candidate.transport_state, device.state_checking));
+        queued += @intFromBool(std.mem.eql(u8, candidate.transport_state, device.state_queued));
         picked += @intFromBool(isPicked(list.picked, index));
     }
     var w: std.Io.Writer = .fixed(buf);
     w.print("{d} host{s}", .{ list.group_len, if (list.group_len == 1) "" else "s" }) catch {};
     if (ready > 0) w.print(" · {d} ready", .{ready}) catch {};
     if (checking > 0) w.print(" · {d} checking", .{checking}) catch {};
+    if (queued > 0) w.print(" · {d} queued", .{queued}) catch {};
     if (picked > 0) w.print(" · {d} selected", .{picked}) catch {};
     return w.buffered();
 }
@@ -425,6 +428,8 @@ pub fn explainDevice(candidate: device.Candidate, buf: []u8) ?[]const u8 {
         return std.fmt.bufPrint(buf, "{s} is new to this Mac — ssh shows its key fingerprint for you to confirm, after enter", .{name}) catch null;
     if (std.mem.eql(u8, state, device.state_checking))
         return std.fmt.bufPrint(buf, "asking {s} what it is…", .{name}) catch null;
+    if (std.mem.eql(u8, state, device.state_queued))
+        return std.fmt.bufPrint(buf, "{s} is asked what it is once the hosts before it have answered", .{name}) catch null;
     if (std.mem.eql(u8, state, device.state_unchecked)) return if (candidate.route == .command)
         std.fmt.bufPrint(buf, "{s} is reached through a ProxyCommand — it is asked what it is when you launch it", .{name}) catch null
     else
@@ -992,6 +997,27 @@ test "a device frame keeps an unusable device visible with its reason" {
     try std.testing.expect(std.mem.indexOf(u8, frame, "Pixel_8") != null);
     try std.testing.expect(std.mem.indexOf(u8, frame, "unauthorized") != null);
     try std.testing.expect(std.mem.indexOf(u8, frame, "cannot be selected") != null);
+}
+
+test "hosts waiting their turn are counted apart from those being asked, and say why" {
+    const states = [_][]const u8{ "ready", device.state_checking, device.state_queued, device.state_queued, device.state_unchecked };
+    var candidates: [states.len]device.Candidate = undefined;
+    for (&candidates, states) |*candidate, state| candidate.* = .{
+        .platform = .linux,
+        .id = "ssh:example-pi",
+        .name = "example-pi",
+        .transport = "ssh",
+        .transport_state = state,
+        .source = .ssh_config,
+        .address = "bench@192.0.2.10:22",
+    };
+    const list: DeviceList = .{ .candidates = &candidates, .lines = &.{}, .cursor = 0, .picked = &.{2}, .expanded = true, .group_len = candidates.len };
+    var buf: [256]u8 = undefined;
+    try std.testing.expectEqualStrings("5 hosts · 1 ready · 1 checking · 2 queued · 1 selected", groupSummary(list, &buf));
+    try std.testing.expectEqualStrings("asking example-pi what it is…", explainDevice(candidates[1], &buf).?);
+    try std.testing.expectEqualStrings("example-pi is asked what it is once the hosts before it have answered", explainDevice(candidates[2], &buf).?);
+    // Nobody has asked it what it runs yet, so the row does not claim to know.
+    try std.testing.expectEqualStrings("", candidates[2].platformName());
 }
 
 const TestDeviceSelection = struct {

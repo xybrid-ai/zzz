@@ -17,6 +17,7 @@
 const std = @import("std");
 const tui = @import("tuiz");
 
+const process = @import("process.zig");
 const remote_digest = @import("remote_digest.zig");
 const ssh_client = @import("ssh_client.zig");
 const ssh_transport = @import("ssh_transport.zig");
@@ -60,9 +61,11 @@ pub const Mode = enum {
 const stage_io_failed = 2;
 const stage_digest_mismatch = 3;
 
-/// A model upload is minutes of Wi-Fi; this bounds only what follows the
-/// last byte — the host hashing the file — with room for a slow SD card.
-pub const stage_timeout_s = 300;
+/// A model upload is minutes of Wi-Fi, which nothing bounds as a whole. This
+/// bounds each wait for the host to take more of it, as it does for an upload
+/// over adb, and then what follows the last byte: the host hashing the file,
+/// with room for a slow SD card.
+pub const stage_timeout_s = @divExact(process.transfer_idle_ms, std.time.ms_per_s);
 
 /// Put `local_path` at `dir/name` on `host`, verified against `expected`.
 /// `limits` caps the whole upload; ordinary uploads pass none and keep only

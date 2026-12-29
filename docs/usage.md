@@ -46,6 +46,15 @@ zig build zzzbench -Doptimize=ReleaseFast -- devices --json
 zig build zzzbench -Doptimize=ReleaseFast -- --devices DEVICE_ID
 ```
 
+Each `adb` command that finds or sets up a phone has 10 seconds to answer, and
+one that does not is named on stderr. Uploads to a phone or an
+[SSH host](#ssh-hosts) take as long as they need, but zzzbench stops one that
+makes no progress for five minutes. Checksums of files on a phone have 10 minutes.
+
+When `adb` or `devicectl` is installed but fails to list its devices, the picker
+opens and says so, even if your Mac is the only device found. Without a terminal,
+choose with `--devices` or `--platform`.
+
 Only one probe can serve an Android phone at a time. If a probe started from
 another workspace holds it, zzzbench shows that probe's process ID and uptime.
 In a terminal it asks before stopping it; without one it refuses and prints the
@@ -84,9 +93,10 @@ does. The engine and probe come from the runtime bundle or the
 [Linux overrides](installation.md#aarch64-linux-over-ssh).
 
 Hosts in `~/.ssh/config` are listed under one row at the bottom of the picker.
-Open it with **Space** or **→**; each host is contacted only then. Hosts you use
-often can be named in `config.toml` instead, and are checked as soon as the
-picker opens:
+Open it with **Space** or **→**; each host is contacted only then. zzzbench asks
+eight hosts at a time, and the others show `queued` until their turn; those you
+launch are asked next. Hosts you use often can be named in `config.toml` instead
+and are checked as soon as the picker opens:
 
 ```toml
 ssh_hosts = ["bench@board.example"]
@@ -97,6 +107,9 @@ ssh_config_exclude = ["work-*", "nas"]   # hide ~/.ssh/config aliases; ["*"] hid
 zig build zzzbench -Doptimize=ReleaseFast -- --platform linux
 zig build zzzbench -Doptimize=ReleaseFast -- --devices ssh:my-pi
 ```
+
+Past 1024 aliases, or an unusually large set of included files, the rest of
+`~/.ssh/config` is left out and a message on stderr says so.
 
 An SSH host's ID is `ssh:` followed by its `ssh_hosts` entry or alias. Each host
 is asked once what it is, without prompting. A host that cannot be used stays
@@ -164,6 +177,10 @@ zzzbench lists GGUF models from the Hugging Face cache
 ```toml
 model_dirs = ["/absolute/path/to/models"]
 ```
+
+Each list in `config.toml` holds up to 256 entries. A longer `ssh_hosts` or
+`ssh_config_exclude` is ignored, and with a longer `model_dirs` no models are
+listed; the message names the list.
 
 ```sh
 zig build zzzbench -Doptimize=ReleaseFast -- models --json   # list what zzzbench found

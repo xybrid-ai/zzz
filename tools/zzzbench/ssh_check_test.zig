@@ -1,6 +1,6 @@
 //! Black-box tests run the built CLI, never the unit-test runner as a worker.
 const std = @import("std");
-const process = @import("ssh_process.zig");
+const process = @import("process.zig");
 const reports = @import("ssh_check_report.zig");
 const exe = @import("test_options").zzzbench_exe;
 

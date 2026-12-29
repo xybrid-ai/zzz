@@ -31,7 +31,7 @@ pub const files = [_]File{
 
 test "gated SSH flood stays quiet until the control script releases it" {
     if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
-    const process = @import("ssh_process.zig");
+    const process = @import("process.zig");
     const token = "0123456789abcdef0123456789abcdef";
     const Control = struct {
         fn invoke(gpa: std.mem.Allocator, io: std.Io, dir: []const u8, action: []const u8) !process.Output {

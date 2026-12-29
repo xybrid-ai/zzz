@@ -48,8 +48,12 @@ pub fn run(
 ) !Result {
     var search_status = picker.SearchStatus.begin(searchScope(opts.platform, ssh_hosts.len + config_hosts.len > 0));
     defer search_status.clear();
-    const candidates = try catalog.scan(gpa, arena, io, catalogFilter(opts.platform), ssh_hosts, config_hosts);
+    const inventory = try catalog.scan(gpa, arena, io, catalogFilter(opts.platform), ssh_hosts, config_hosts);
+    const candidates = inventory.candidates;
     search_status.clear();
+    // Without a picker, or once it has closed, this is where it can be read.
+    const notice = inventory.unlisted.notice();
+    if (notice) |text| std.debug.print("zzzbench: {s}\n", .{text});
     if (candidates.len == 0 and !allowsEmptyDiscovery(opts)) return error.NoDevices;
     var checks = try ssh_checks.Checks.init(gpa, arena, io, candidates);
     // No check outlives the picker: preparing a host starts its own ssh.
@@ -61,7 +65,7 @@ pub fn run(
     else if (opts.select_all)
         picker.selectAll(candidates)
     else
-        try picker.interactive(arena, candidates, .{ .expanded = opts.platform == .linux, .checks = &checks });
+        try picker.interactive(arena, candidates, .{ .expanded = opts.platform == .linux, .checks = &checks, .notice = notice });
     checks.finish(candidates);
     // The local runner writes the primary's results. Use the same ordering
     // at startup as the dashboard's device picker, even with phone-first IDs.

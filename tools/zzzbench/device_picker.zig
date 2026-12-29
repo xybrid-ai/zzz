@@ -6,10 +6,13 @@ const std = @import("std");
 const tui = @import("tuiz");
 
 const device = @import("discovery/device.zig");
+const ssh = @import("discovery/ssh.zig");
 const ssh_checks = @import("discovery/ssh_checks.zig");
+const ssh_transport = @import("ssh_transport.zig");
 const keys = @import("keys.zig");
 const picker_screen = @import("ui/picker_screen.zig");
 const theme = @import("ui/theme.zig");
+const workers = @import("discovery/workers.zig");
 
 pub const max_selected: usize = 5;
 
@@ -105,6 +108,9 @@ pub const Options = struct {
     /// Asks the group's hosts what they are once it opens; null asks
     /// nothing, and they are asked at launch.
     checks: ?*ssh_checks.Checks = null,
+    /// Said until the first key is pressed: why devices may be missing from
+    /// the list (`catalog.Unlisted.notice`).
+    notice: ?[]const u8 = null,
 };
 
 /// How often a picker looks at checks in flight, and redraws Compare's
@@ -113,20 +119,22 @@ const tick_ms: i32 = 100;
 
 /// The device startup takes without asking: the only one found, usable, and
 /// not named by ~/.ssh/config. Any SSH config host, beside it or alone,
-/// opens the picker: those hosts are a choice, never a default.
-fn soleDevice(candidates: []const device.Candidate) ?Selection {
+/// opens the picker: those hosts are a choice, never a default. So does a
+/// `notice`: the device meant may be one that is missing.
+fn soleDevice(candidates: []const device.Candidate, notice: ?[]const u8) ?Selection {
+    if (notice != null) return null;
     if (candidates.len != 1 or !candidates[0].selectable or candidates[0].source == .ssh_config) return null;
     return selectAll(candidates);
 }
 
 pub fn interactive(allocator: std.mem.Allocator, candidates: []device.Candidate, options: Options) !Selection {
     if (candidates.len == 0) return error.NoDevices;
-    if (soleDevice(candidates)) |only| return only;
+    if (soleDevice(candidates, options.notice)) |only| return only;
     if (std.c.isatty(std.posix.STDIN_FILENO) == 0 or std.c.isatty(std.posix.STDERR_FILENO) == 0) {
         return error.InteractiveSelectionNeedsTty;
     }
 
-    var picker = try Picker.init(allocator, candidates, .{ .expanded = options.expanded, .checks = options.checks });
+    var picker = try Picker.init(allocator, candidates, .{ .expanded = options.expanded, .checks = options.checks, .notice = options.notice });
     defer picker.deinit(allocator);
     picker.pickFirst();
     var raw = tui.RawTty.enable();
@@ -184,6 +192,7 @@ pub fn compare(allocator: std.mem.Allocator, candidates: []device.Candidate, ini
         .min_selected = 2,
         .expanded = options.expanded,
         .checks = options.checks,
+        .notice = options.notice,
         .initial = availableSelection(candidates, initial),
     });
     defer picker.deinit(allocator);
@@ -239,6 +248,7 @@ pub const Picker = struct {
     min_selected: usize = 1,
     /// Enter was pressed while picked hosts were still answering.
     pending_launch: bool = false,
+    /// `Config.notice`, or text in `note_buf`.
     note: ?[]const u8 = null,
     note_buf: [192]u8 = undefined,
 
@@ -247,6 +257,7 @@ pub const Picker = struct {
         expanded: bool = false,
         checks: ?*ssh_checks.Checks = null,
         initial: Selection = .{},
+        notice: ?[]const u8 = null,
     };
 
     pub fn init(allocator: std.mem.Allocator, candidates: []device.Candidate, config: Config) !Picker {
@@ -256,6 +267,7 @@ pub const Picker = struct {
             .selection = config.initial,
             .checks = config.checks,
             .min_selected = config.min_selected,
+            .note = config.notice,
         };
         for (candidates) |candidate| picker.group_len += @intFromBool(candidate.source == .ssh_config);
         // An open group keeps what is picked in it in view.
@@ -331,7 +343,7 @@ pub const Picker = struct {
         return null;
     }
 
-    /// Opening the group asks its hosts what they are, all at once.
+    /// Opening the group asks its hosts what they are, a few at a time.
     fn expand(self: *Picker) void {
         self.expanded = true;
         self.layout();
@@ -380,8 +392,8 @@ pub const Picker = struct {
         return .redraw;
     }
 
-    /// Launch, unless a picked host is still answering: then wait for it,
-    /// and let `tick` launch.
+    /// Launch, unless a picked host is still to answer: then have it asked
+    /// before any host nobody picked, wait for it, and let `tick` launch.
     fn launch(self: *Picker) Action {
         if (self.selection.len < self.min_selected) return .none;
         const checks = self.checks orelse return .launch;
@@ -397,6 +409,12 @@ pub const Picker = struct {
             self.pending_launch = false;
             return .launch;
         };
+        // Each goes to the front, so the first pick goes last.
+        var at = self.selection.len;
+        while (at > 0) {
+            at -= 1;
+            checks.askNext(self.selection.indices[at]);
+        }
         self.pending_launch = true;
         self.say("waiting for {s}{s} to answer…", .{ self.candidates[index].name, if (others) " and others" else "" });
         return .redraw;
@@ -611,6 +629,46 @@ test "SSH config hosts start folded under one header and open on space or right"
     try std.testing.expectEqual(@as(usize, 5), picker.line_count);
 }
 
+/// Answers for SSH config hosts in place of `ssh_checks.Checks.ask`.
+const Answering = struct {
+    var crowd: workers.TestCrowd = undefined;
+
+    fn ask(_: std.mem.Allocator, _: std.mem.Allocator, _: std.Io, host: []const u8, limits: ssh_transport.Limits) error{ OutOfMemory, Canceled }!ssh.Check {
+        crowd.visit(host, limits) catch return .{ .state = "unreachable" };
+        return .{ .state = "ready", .selectable = true };
+    }
+};
+
+test "enter asks the picked hosts ahead of those still queued, then launches" {
+    const gpa = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    var candidates = [_]device.Candidate{
+        configHost("pi-0", .direct), configHost("pi-1", .direct), configHost("pi-2", .direct), configHost("pi-3", .direct),
+        configHost("pi-4", .direct), configHost("pi-5", .direct), configHost("pi-6", .direct), configHost("pi-7", .direct),
+        configHost("pi-8", .direct), configHost("pi-9", .direct), configHost("nas", .direct),  configHost("orb", .direct),
+    };
+    Answering.crowd = .{ .io = std.testing.io, .expected = candidates.len, .passes = 0 };
+    var checks = try ssh_checks.Checks.init(gpa, arena.allocator(), std.testing.io, &candidates);
+    defer checks.finish(&candidates);
+    checks.ask = Answering.ask;
+    var picker = try testPicker(&candidates, .{ .expanded = true, .checks = &checks });
+    defer picker.deinit(gpa);
+    try Answering.crowd.waitArrived(8);
+    try picker.selection.append(10);
+    try picker.selection.append(11);
+    try std.testing.expectEqual(Action.redraw, picker.press(.select));
+    try std.testing.expectEqualStrings("waiting for nas and others to answer…", picker.note.?);
+    Answering.crowd.allow(candidates.len);
+    const patience: ssh_transport.Limits = .within(5 * std.time.ns_per_s);
+    while (picker.tick() != .launch) {
+        try patience.check();
+        try std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake);
+    }
+    try std.testing.expectEqualStrings("nas", Answering.crowd.names[8]);
+    try std.testing.expectEqualStrings("orb", Answering.crowd.names[9]);
+}
+
 test "a group with a picked host opens, and --platform linux opens it too" {
     var candidates = [_]device.Candidate{
         .{ .platform = .host, .id = "localhost", .name = "Mac", .transport = "local" },
@@ -629,15 +687,35 @@ test "a group with a picked host opens, and --platform linux opens it too" {
 
 test "a lone device launches without the picker, unless ~/.ssh/config names a host" {
     const mac: device.Candidate = .{ .platform = .host, .id = "localhost", .name = "Mac", .transport = "local" };
-    const alone = soleDevice(&.{mac}).?;
+    const alone = soleDevice(&.{mac}, null).?;
     try std.testing.expectEqualSlices(usize, &.{0}, alone.indices[0..alone.len]);
     // One SSH config host beside it, or one alone: the picker opens.
-    try std.testing.expect(soleDevice(&.{ mac, configHost("pi", .direct) }) == null);
-    try std.testing.expect(soleDevice(&.{configHost("pi", .direct)}) == null);
+    try std.testing.expect(soleDevice(&.{ mac, configHost("pi", .direct) }, null) == null);
+    try std.testing.expect(soleDevice(&.{configHost("pi", .direct)}, null) == null);
     // A lone device that cannot be used opens it too, to say why.
     var offline = mac;
     offline.selectable = false;
-    try std.testing.expect(soleDevice(&.{offline}) == null);
+    try std.testing.expect(soleDevice(&.{offline}, null) == null);
+    // So does one that may not be the only one.
+    try std.testing.expect(soleDevice(&.{mac}, "adb failed") == null);
+}
+
+test "a picker says which devices may be missing until a key is pressed" {
+    var candidates = [_]device.Candidate{
+        .{ .platform = .host, .id = "localhost", .name = "Mac", .transport = "local" },
+    };
+    var buf: [64 * 1024]u8 = undefined;
+    const v = tui.Viewport.fromWinsize(.{ .col = 100, .row = 30, .xpixel = 0, .ypixel = 0 }, theme.limits);
+    inline for (.{ false, true }) |comparing| {
+        var picker = try testPicker(&candidates, .{ .notice = "adb failed — Android phones are not listed" });
+        defer picker.deinit(std.testing.allocator);
+        picker.pickFirst();
+        var out: std.Io.Writer = .fixed(&buf);
+        try picker_screen.drawDeviceList(picker.list(), v, &out, comparing);
+        try std.testing.expect(std.mem.indexOf(u8, out.buffered(), "adb failed — Android phones are not listed") != null);
+        _ = picker.press(.down);
+        try std.testing.expectEqual(@as(?[]const u8, null), picker.note);
+    }
 }
 
 test "startup never picks an SSH config host by default, and --all skips them" {

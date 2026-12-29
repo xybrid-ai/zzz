@@ -1,6 +1,6 @@
 //! One process-lifetime SSH resolution and one policy for every destination.
 const std = @import("std");
-const process = @import("ssh_process.zig");
+const process = @import("process.zig");
 
 pub const policy = [_][]const u8{
     "BatchMode=yes",       "ConnectTimeout=8",   "ServerAliveInterval=15",     "ServerAliveCountMax=3",

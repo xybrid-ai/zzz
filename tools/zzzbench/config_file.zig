@@ -7,6 +7,22 @@
 
 const std = @import("std");
 
+/// Far past any config a person writes. Larger ones are refused, not cut: a
+/// list missing its end would hide devices without a word.
+const max_file_bytes = 1024 * 1024;
+const max_array_values = 256;
+
+/// What an error from this file says about config.toml, for a diagnostic that
+/// has already named the file or the key.
+pub fn describe(err: anyerror) []const u8 {
+    return switch (err) {
+        error.ConfigTooLarge => std.fmt.comptimePrint("larger than {d} KiB", .{max_file_bytes / 1024}),
+        error.ConfigListTooLong => std.fmt.comptimePrint("more than {d} entries", .{max_array_values}),
+        error.InvalidConfig => "not a list of plain strings",
+        else => @errorName(err),
+    };
+}
+
 /// The config's text, or null when there is none. Caller owns the bytes.
 pub fn read(
     gpa: std.mem.Allocator,
@@ -20,14 +36,18 @@ pub fn read(
     else
         try std.fs.path.join(gpa, &.{ base, ".config", "zzzbench", "config.toml" });
     defer gpa.free(path);
-    return std.Io.Dir.cwd().readFileAlloc(io, path, gpa, .limited(1024 * 1024)) catch |err| switch (err) {
+    // A read that reaches its limit fails, so one more byte is allowed for a
+    // file of exactly the largest size.
+    return std.Io.Dir.cwd().readFileAlloc(io, path, gpa, .limited(max_file_bytes + 1)) catch |err| switch (err) {
         error.FileNotFound, error.AccessDenied => null,
-        else => err,
+        error.StreamTooLong => error.ConfigTooLarge,
+        else => |e| e,
     };
 }
 
 /// The values of `key = ["a", "b"]`, each copied into `allocator`; empty
-/// when the key is absent. Comments between entries are legal TOML. A
+/// when the key is absent, `error.ConfigListTooLong` past
+/// `max_array_values`. Comments between entries are legal TOML. A
 /// backslash is refused: escapes are not decoded, and a path read with its
 /// escape left in would name a different file.
 pub fn stringArray(allocator: std.mem.Allocator, text: []const u8, key: []const u8) ![][]const u8 {
@@ -62,6 +82,7 @@ pub fn stringArray(allocator: std.mem.Allocator, text: []const u8, key: []const 
             },
             '"' => {
                 if (after_value) return error.InvalidConfig;
+                if (values.items.len == max_array_values) return error.ConfigListTooLong;
                 after_value = true;
                 cursor += 1;
                 const end = std.mem.indexOfScalarPos(u8, body, cursor, '"') orelse return error.InvalidConfig;
@@ -182,6 +203,36 @@ test "values the reader cannot represent are refused" {
     try std.testing.expectError(error.InvalidConfig, stringArray(std.testing.allocator, "ssh_hosts = [pi]\n", "ssh_hosts"));
     try std.testing.expectError(error.InvalidConfig, stringArray(std.testing.allocator, "ssh_hosts = [\"a\\\\b\"]\n", "ssh_hosts"));
     try std.testing.expectError(error.InvalidConfig, stringArray(std.testing.allocator, "ssh_hosts = [\"a\", \"b\n", "ssh_hosts"));
+}
+
+test "a config or list at its limit is read; one past it is refused by name" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "zzzbench");
+    const config_home = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(config_home);
+    const text = try gpa.alloc(u8, max_file_bytes + 1);
+    defer gpa.free(text);
+    @memset(text, '#');
+    try tmp.dir.writeFile(io, .{ .sub_path = "zzzbench/config.toml", .data = text[0..max_file_bytes] });
+    const whole = (try read(gpa, io, null, config_home)).?;
+    defer gpa.free(whole);
+    try std.testing.expectEqual(text.len - 1, whole.len);
+    try tmp.dir.writeFile(io, .{ .sub_path = "zzzbench/config.toml", .data = text });
+    try std.testing.expectError(error.ConfigTooLarge, read(gpa, io, null, config_home));
+
+    const entry = "\"pi\",";
+    const values = try stringArray(gpa, "ssh_hosts = [" ++ entry ** max_array_values ++ "]\n", "ssh_hosts");
+    defer freeAll(values);
+    try std.testing.expectEqual(@as(usize, max_array_values), values.len);
+    try std.testing.expectError(error.ConfigListTooLong, stringArray(gpa, "ssh_hosts = [" ++ entry ** (max_array_values + 1) ++ "]\n", "ssh_hosts"));
+
+    try std.testing.expectEqualStrings("larger than 1024 KiB", describe(error.ConfigTooLarge));
+    try std.testing.expectEqualStrings("more than 256 entries", describe(error.ConfigListTooLong));
+    try std.testing.expectEqualStrings("not a list of plain strings", describe(error.InvalidConfig));
+    try std.testing.expectEqualStrings("IsDir", describe(error.IsDir));
 }
 
 fn readHosts(gpa: std.mem.Allocator, config_home: []const u8) !void {
