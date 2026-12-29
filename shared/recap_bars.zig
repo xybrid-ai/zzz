@@ -70,6 +70,8 @@ const Problem = struct {
     }
 };
 
+/// A program of its own, run by `zig run`: the bench's rules for its terminal
+/// (`tools/zzzbench/tty.zig`) end here, and stdout and stderr are its to write.
 pub fn main(init: std.process.Init) !void {
     var problem: Problem = .{};
     run(init, &problem) catch |err| {

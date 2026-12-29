@@ -1,11 +1,11 @@
 //! The comparison coordinator: what actually makes two engines'
 //! numbers comparable.
 //!
-//! Everything that decides fairness lives here, not in the adapters. An
-//! adapter declares what its tool *can* do; the run policy — how many
-//! repetitions, which statistic, what order — is applied identically to
-//! every engine in the comparison. A manifest cannot ask for three
-//! repetitions of itself and one of its rival.
+//! Everything that decides fairness lives here, in `plan.zig` and in
+//! `aggregate.zig`, not in the adapters. An adapter declares what its tool
+//! *can* do; the run policy — how many repetitions, which statistic, what
+//! order — is applied identically to every engine in the comparison. A
+//! manifest cannot ask for three repetitions of itself and one of its rival.
 //!
 //! Three rules the rest of the tool is built around:
 //!
@@ -20,176 +20,18 @@
 //!    published number becomes irreproducible.
 
 const std = @import("std");
-const engine = @import("engine.zig");
-pub const measurement_stats = @import("measurement_stats.zig");
-const tui = @import("tuiz");
-const manifest_mod = @import("engine_manifest.zig");
-const parser_mod = @import("engine_parser.zig");
-const exec_client = @import("exec_client.zig");
 const proto = @import("proto");
 
-pub const Stat = enum {
-    mean,
-    best,
+const engine_manifest = @import("../engine_manifest.zig");
+const engine_parser = @import("../engine_parser.zig");
+const exec_client = @import("../exec_client.zig");
+const aggregate = @import("aggregate.zig");
+const plan_mod = @import("plan.zig");
+const result_mod = @import("result.zig");
 
-    pub fn label(self: Stat) []const u8 {
-        return @tagName(self);
-    }
-
-    pub fn parse(text: []const u8) ?Stat {
-        return std.meta.stringToEnum(Stat, text);
-    }
-};
-
-pub const reps_max: u8 = 16;
-pub const arms_max: usize = 8;
 /// Enough for a summary adapter's whole output; the streaming parser
 /// only ever needs one frame of it.
-pub const parse_buffer_bytes: usize = 256 * 1024;
-
-pub const Policy = struct {
-    reps: u8 = 3,
-    warmup: bool = true,
-    stat: Stat = .mean,
-    threads: u32 = 4,
-    n_prompt: u32 = 128,
-    n_generate: u32 = 32,
-    /// Enforced on the device, per repetition.
-    timeout_ms: u32 = 300_000,
-};
-
-/// Only the built-in synthetic invocations have known phase boundaries
-/// and execution settings. Overrides can reuse an id or output format.
-pub const Profile = enum { unverified, zzz, llama_empty, llama_depth };
-
-pub const ArmPlan = struct {
-    profile: Profile = .unverified,
-    id: []const u8,
-    label: []const u8,
-    parser: manifest_mod.Parser,
-    fidelity: manifest_mod.Fidelity,
-    metrics: manifest_mod.Metrics = .{},
-    argv: []const []const u8,
-    /// `KEY=VALUE` entries, already in the shape the wire carries.
-    environment: []const []const u8 = &.{},
-    /// Digest of the executable `argv[0]` selected, when the host can
-    /// read it. Empty for a device-side binary this host cannot hash —
-    /// recorded as empty rather than as the digest of something else.
-    binary_sha256: []const u8 = "",
-};
-
-pub const Plan = struct {
-    run_id: u64,
-    device: []const u8,
-    model_path: []const u8,
-    model_sha256: []const u8 = "",
-    policy: Policy,
-    conditions: Conditions = .unjudged,
-    /// `arms[0]` is the baseline every ratio is taken against.
-    arms: []const ArmPlan,
-};
-
-/// Which device conditions void a repetition.
-pub const Conditions = enum {
-    /// None. Android keeps its long-standing behaviour: its probe reports
-    /// no throttle state, and swapping there is routine.
-    unjudged,
-    /// A Linux device, judged on what its probe sees: the firmware's
-    /// throttle bits where it can read them (a Raspberry Pi), and swap.
-    linux,
-
-    pub fn label(self: Conditions) []const u8 {
-        return @tagName(self);
-    }
-};
-
-/// Why a repetition is not a sample. The tag names are the `failure`
-/// values in `result.json`, so stored receipts depend on them.
-pub const Failure = enum {
-    none,
-    /// The operator stopped the run before this repetition happened. It
-    /// is a hole in the sample, which is why it is a failure and not an
-    /// absence: the arm publishes no aggregate either way.
-    not_run,
-    rejected,
-    /// The run finished, but the device was in no state to measure:
-    /// throttled, swapping, or with a throttle state it would not show.
-    /// `reason` names each condition; the numbers stay in the receipt.
-    conditions,
-    timeout,
-    cancelled,
-    nonzero_exit,
-    no_result,
-    malformed,
-    /// A chunk of the output went missing, came twice or came out of
-    /// order. What is left can still parse, into a number the engine
-    /// never printed, so none is recorded.
-    incomplete_output,
-    output_too_large,
-    transport,
-
-    pub fn label(self: Failure) []const u8 {
-        return @tagName(self);
-    }
-};
-
-pub const Repetition = struct {
-    metrics: ?proto.ExecMetrics = null,
-    /// 0 is the warm-up, which is run and recorded but never aggregated.
-    round: u8,
-    measured: bool,
-    sample: parser_mod.Sample = .{},
-    failure: Failure = .none,
-    /// Probe-side reason, kept verbatim so a receipt says `disabled`
-    /// rather than "it did not work".
-    reason: []const u8 = "none",
-    exit_code: i32 = 0,
-    elapsed_ns: u64 = 0,
-    stdout_bytes: u64 = 0,
-    stderr_bytes: u64 = 0,
-    /// Device conditions while this repetition ran. Two arms that
-    /// rotated across a thermal ramp are only comparable if the receipt
-    /// can show the ramp.
-    telemetry: exec_client.Telemetry = .{},
-
-    pub fn valid(self: Repetition) bool {
-        return self.failure == .none and self.sample.any();
-    }
-};
-
-pub const ArmResult = struct {
-    id: []const u8,
-    label: []const u8,
-    fidelity: manifest_mod.Fidelity,
-    repetitions: []Repetition,
-    prefill_tps: ?f64 = null,
-    decode_tps: ?f64 = null,
-    prefill_ratio: ?f64 = null,
-    decode_ratio: ?f64 = null,
-    prefill_ratio_reason: ?[]const u8 = null,
-    decode_ratio_reason: ?[]const u8 = null,
-    prefill_stats: ?measurement_stats.Summary = null,
-    decode_stats: ?measurement_stats.Summary = null,
-    /// Every measured repetition produced a sample. A metric is
-    /// aggregated only if every one of them also carried *that* metric,
-    /// which is why an arm can be complete with a decode number and no
-    /// prefill number.
-    complete: bool = false,
-};
-
-pub const Result = struct {
-    run_id: u64,
-    device: []const u8,
-    model_path: []const u8,
-    model_sha256: []const u8,
-    policy: Policy,
-    conditions: Conditions = .unjudged,
-    arms: []ArmResult,
-
-    pub fn baseline(self: *const Result) *const ArmResult {
-        return &self.arms[0];
-    }
-};
+const parse_buffer_bytes: usize = 256 * 1024;
 
 /// One process the coordinator wants run. The transport turns this into
 /// bytes on a probe socket (or, in tests, into canned output).
@@ -232,32 +74,23 @@ pub const Recorder = struct {
         stream: proto.RawOutput.Stream,
         bytes: []const u8,
     ) void = noopOutput,
-    finished: *const fn (context: *anyopaque, invocation: Invocation, repetition: Repetition) void = noopFinished,
+    finished: *const fn (context: *anyopaque, invocation: Invocation, repetition: result_mod.Repetition) void = noopFinished,
     /// Mid-run signal from a streaming adapter, so a UI can render a run
     /// that has not finished. Summary adapters never produce one.
-    progress: *const fn (context: *anyopaque, invocation: Invocation, update: parser_mod.Progress) void = noopProgress,
+    progress: *const fn (context: *anyopaque, invocation: Invocation, update: engine_parser.Progress) void = noopProgress,
     /// Asked before each repetition. Stopping leaves the repetitions
     /// that did not happen marked `not_run`, so the arm publishes no
     /// aggregate rather than a shorter one.
     stopRequested: *const fn (context: *anyopaque) bool = noopStop,
 
     fn noopStarted(_: *anyopaque, _: Invocation) void {}
-    fn noopProgress(_: *anyopaque, _: Invocation, _: parser_mod.Progress) void {}
+    fn noopProgress(_: *anyopaque, _: Invocation, _: engine_parser.Progress) void {}
     fn noopStop(_: *anyopaque) bool {
         return false;
     }
     fn noopOutput(_: *anyopaque, _: Invocation, _: proto.RawOutput.Stream, _: []const u8) void {}
-    fn noopFinished(_: *anyopaque, _: Invocation, _: Repetition) void {}
+    fn noopFinished(_: *anyopaque, _: Invocation, _: result_mod.Repetition) void {}
 };
-
-/// Which arm runs in `slot` of `round`. Round 0 (the warm-up) and every
-/// odd round keep the declared order; each later round rotates by one,
-/// so no engine is permanently first.
-pub fn armForSlot(arm_count: usize, round: u8, slot: usize) usize {
-    std.debug.assert(arm_count > 0);
-    const rotation: usize = if (round == 0) 0 else (round - 1) % arm_count;
-    return (slot + rotation) % arm_count;
-}
 
 /// Run every repetition of `plan`, in order, on the calling thread.
 ///
@@ -267,19 +100,19 @@ pub fn armForSlot(arm_count: usize, round: u8, slot: usize) usize {
 pub fn execute(
     gpa: std.mem.Allocator,
     arena: std.mem.Allocator,
-    plan: Plan,
+    plan: plan_mod.Plan,
     transport: Transport,
     recorder: ?Recorder,
-) !Result {
+) !result_mod.Result {
     if (plan.arms.len == 0) return error.NoArms;
-    if (plan.arms.len > arms_max) return error.TooManyArms;
-    if (plan.policy.reps == 0 or plan.policy.reps > reps_max) return error.BadRepetitionCount;
+    if (plan.arms.len > plan_mod.arms_max) return error.TooManyArms;
+    if (plan.policy.reps == 0 or plan.policy.reps > plan_mod.reps_max) return error.BadRepetitionCount;
 
     const first_round: u8 = if (plan.policy.warmup) 0 else 1;
-    var arms = try arena.alloc(ArmResult, plan.arms.len);
+    var arms = try arena.alloc(result_mod.ArmResult, plan.arms.len);
     for (plan.arms, 0..) |arm, index| {
         const count = plan.policy.reps + @as(usize, if (plan.policy.warmup) 1 else 0);
-        const repetitions = try arena.alloc(Repetition, count);
+        const repetitions = try arena.alloc(result_mod.Repetition, count);
         // Pre-filled rather than left undefined: a run stopped part way
         // still has to serialize, and every slot it never reached must
         // say so instead of reading as whatever was on the heap.
@@ -311,7 +144,7 @@ pub fn execute(
     var round: u8 = first_round;
     rounds: while (round <= plan.policy.reps) : (round += 1) {
         for (0..plan.arms.len) |slot| {
-            const index = armForSlot(plan.arms.len, round, slot);
+            const index = plan_mod.armForSlot(plan.arms.len, round, slot);
             const arm = plan.arms[index];
             const invocation: Invocation = .{
                 .arm = index,
@@ -331,8 +164,7 @@ pub fn execute(
         }
     }
 
-    for (arms, plan.arms) |*arm, adapter| aggregate(arm, plan.policy, adapter.profile);
-    applyRatios(arms);
+    aggregate.apply(arms, plan);
     return .{
         .run_id = plan.run_id,
         .device = plan.device,
@@ -348,13 +180,13 @@ fn runOnce(
     gpa: std.mem.Allocator,
     arena: std.mem.Allocator,
     parse_buffer: []u8,
-    plan: Plan,
-    arm: ArmPlan,
+    plan: plan_mod.Plan,
+    arm: plan_mod.ArmPlan,
     invocation: Invocation,
     transport: Transport,
     recorder: ?Recorder,
-) !Repetition {
-    var parser: parser_mod.Parser = .init(arm.parser, arm.metrics, .{
+) !result_mod.Repetition {
+    var parser: engine_parser.Parser = .init(arm.parser, arm.metrics, .{
         .n_prompt = plan.policy.n_prompt,
         .n_generate = plan.policy.n_generate,
         .depth = requestedDepth(arm, plan.policy),
@@ -381,7 +213,7 @@ fn runOnce(
         },
     };
 
-    var repetition: Repetition = .{
+    var repetition: result_mod.Repetition = .{
         .round = invocation.round,
         .measured = invocation.round > 0,
         .reason = @tagName(outcome.reason),
@@ -506,10 +338,10 @@ fn firmwareNames(out: *std.Io.Writer, bits: u8) !void {
 const ParserSink = struct {
     /// Null once the repetition is over. Whatever arrives then belongs to no
     /// repetition: the parse buffer is the next one's.
-    parser: ?*parser_mod.Parser,
+    parser: ?*engine_parser.Parser,
     recorder: ?Recorder,
     invocation: Invocation,
-    last_progress: ?parser_mod.Progress = null,
+    last_progress: ?engine_parser.Progress = null,
 
     fn sink(self: *ParserSink) exec_client.Sink {
         return .{ .context = self, .write = write };
@@ -534,7 +366,7 @@ const ParserSink = struct {
     }
 };
 
-fn requestedDepth(arm: ArmPlan, policy: Policy) ?u32 {
+fn requestedDepth(arm: plan_mod.ArmPlan, policy: plan_mod.Policy) ?u32 {
     switch (arm.profile) {
         .llama_empty => return 0,
         .llama_depth => return policy.n_prompt,
@@ -551,450 +383,8 @@ fn requestedDepth(arm: ArmPlan, policy: Policy) ?u32 {
     return depth;
 }
 
-fn aggregate(arm: *ArmResult, policy: Policy, profile: Profile) void {
-    var prefill: [reps_max]f64 = undefined;
-    var decode: [reps_max]f64 = undefined;
-    var prefill_count: usize = 0;
-    var decode_count: usize = 0;
-    var prefill_work: ?parser_mod.Work = null;
-    var decode_work: ?parser_mod.Work = null;
-    var valid: usize = 0;
-    var measured: usize = 0;
-    for (arm.repetitions) |repetition| {
-        if (!repetition.measured) continue;
-        measured += 1;
-        if (!repetition.valid()) continue;
-        valid += 1;
-        const sample = repetition.sample;
-        if (sample.prefill_work.ambiguous) arm.prefill_ratio_reason = "ambiguous rows";
-        if (sample.decode_work.ambiguous) arm.decode_ratio_reason = "ambiguous rows";
-        if (sample.prefill_tps) |value| {
-            if (prefill_work != null and !std.meta.eql(prefill_work.?, sample.prefill_work))
-                arm.prefill_ratio_reason = "work changed between repetitions";
-            prefill_work = sample.prefill_work;
-            prefill[prefill_count] = value;
-            prefill_count += 1;
-        }
-        if (sample.decode_tps) |value| {
-            if (decode_work != null and !std.meta.eql(decode_work.?, sample.decode_work))
-                arm.decode_ratio_reason = "work changed between repetitions";
-            decode_work = sample.decode_work;
-            decode[decode_count] = value;
-            decode_count += 1;
-        }
-    }
-    // Every measured repetition, or no aggregate at all.
-    arm.complete = measured == policy.reps and valid == measured and valid > 0;
-    if (!arm.complete) return;
-    // Per metric, for the same reason: a mean over the repetitions that
-    // happened to report prefill is a different measurement than the one
-    // the policy asked for.
-    if (prefill_count == valid and arm.prefill_ratio_reason == null) {
-        arm.prefill_tps = combine(prefill[0..valid], policy.stat);
-        arm.prefill_stats = measurement_stats.summarize(prefill[0..valid]);
-        arm.prefill_ratio_reason = unverified(profile, policy, prefill_work.?, .prefill);
-    }
-    if (decode_count == valid and arm.decode_ratio_reason == null) {
-        arm.decode_tps = combine(decode[0..valid], policy.stat);
-        arm.decode_stats = measurement_stats.summarize(decode[0..valid]);
-        arm.decode_ratio_reason = unverified(profile, policy, decode_work.?, .decode);
-    }
-}
-
-/// Every sample's rate passed `engine.validTokS`, so none is past the f32
-/// range and no sum of `reps_max` of them overflows.
-fn combine(values: []const f64, stat: Stat) f64 {
-    switch (stat) {
-        .mean => {
-            var total: f64 = 0;
-            for (values) |value| total += value;
-            return total / @as(f64, @floatFromInt(values.len));
-        },
-        .best => {
-            var best = values[0];
-            for (values[1..]) |value| best = @max(best, value);
-            return best;
-        },
-    }
-}
-
-/// Compare each phase to the same reference workload. Equal rates,
-/// matching adapter names or a shared output schema prove nothing about
-/// how much work was timed.
-fn unverified(profile: Profile, policy: Policy, work: parser_mod.Work, phase: enum { prefill, decode }) ?[]const u8 {
-    const depth = if (phase == .prefill) 0 else policy.n_prompt;
-    switch (profile) {
-        .unverified => return "unverified workload or timing",
-        .zzz => {
-            // The synthetic prompt length is fixed by the command.
-            if (phase == .decode and work.tokens != policy.n_generate) return "early stop";
-        },
-        .llama_empty, .llama_depth => {
-            const requested = if (profile == .llama_empty) 0 else policy.n_prompt;
-            if (work.depth == null) return "missing starting depth";
-            if (work.depth != requested or work.depth != depth) return "different starting depth";
-            if (work.threads != policy.threads) return "different or missing thread count";
-            if (work.gpu_layers) |layers| if (layers != 0) return "GPU offload requested";
-            if (work.samples) |count| if (count != 1) return "different internal repetition count";
-        },
-    }
-    return null;
-}
-
-fn applyRatios(arms: []ArmResult) void {
-    const base = arms[0];
-    for (arms) |*arm| {
-        arm.prefill_ratio = ratio(arm.prefill_tps, base.prefill_tps, &arm.prefill_ratio_reason, base.prefill_ratio_reason);
-        arm.decode_ratio = ratio(arm.decode_tps, base.decode_tps, &arm.decode_ratio_reason, base.decode_ratio_reason);
-    }
-}
-
-fn ratio(value: ?f64, base: ?f64, reason: *?[]const u8, baseline_reason: ?[]const u8) ?f64 {
-    const numerator = value orelse return null;
-    if (reason.* != null) return null;
-    if (baseline_reason != null or base == null) {
-        reason.* = baseline_reason orelse "missing baseline";
-        return null;
-    }
-    // Defensive: every recorded rate has passed this. Dividing by anything
-    // else can give infinity or NaN, and JSON has neither.
-    if (!engine.validTokS(base.?) or !engine.validTokS(numerator)) {
-        reason.* = "rate out of range";
-        return null;
-    }
-    return numerator / base.?;
-}
-
-/// The `result.json` schema, shared by the receipt on disk and by
-/// `zzzbench compare --json`. One schema, so a scripted consumer and a
-/// stored receipt never drift apart.
-pub fn writeJson(writer: *std.Io.Writer, result: Result) !void {
-    var json: std.json.Stringify = .{ .writer = writer, .options = .{ .whitespace = .indent_2 } };
-    try json.beginObject();
-    try json.objectField("run_id");
-    try json.write(result.run_id);
-    try json.objectField("device");
-    try json.write(result.device);
-    try json.objectField("model_path");
-    try json.write(result.model_path);
-    try json.objectField("model_sha256");
-    try json.write(result.model_sha256);
-
-    try json.objectField("policy");
-    try json.beginObject();
-    try json.objectField("reps");
-    try json.write(result.policy.reps);
-    try json.objectField("warmup");
-    try json.write(result.policy.warmup);
-    try json.objectField("stat");
-    try json.write(result.policy.stat.label());
-    try json.objectField("threads");
-    try json.write(result.policy.threads);
-    try json.objectField("n_prompt");
-    try json.write(result.policy.n_prompt);
-    try json.objectField("n_generate");
-    try json.write(result.policy.n_generate);
-    try json.objectField("timeout_ms");
-    try json.write(result.policy.timeout_ms);
-    try json.endObject();
-
-    try json.objectField("conditions");
-    try json.write(result.conditions.label());
-
-    try json.objectField("baseline");
-    try json.write(result.baseline().id);
-
-    try json.objectField("engines");
-    try json.beginArray();
-    for (result.arms) |arm| {
-        try json.beginObject();
-        try json.objectField("id");
-        try json.write(arm.id);
-        try json.objectField("label");
-        try json.write(arm.label);
-        try json.objectField("fidelity");
-        try json.write(@tagName(arm.fidelity));
-        try json.objectField("complete");
-        try json.write(arm.complete);
-        try json.objectField("prefill_tps");
-        try json.write(arm.prefill_tps);
-        try json.objectField("decode_tps");
-        try json.write(arm.decode_tps);
-        try json.objectField("prefill_ratio");
-        try json.write(arm.prefill_ratio);
-        try json.objectField("decode_ratio");
-        try json.write(arm.decode_ratio);
-        try json.objectField("prefill_ratio_reason");
-        try json.write(arm.prefill_ratio_reason);
-        try json.objectField("decode_ratio_reason");
-        try json.write(arm.decode_ratio_reason);
-        try json.objectField("prefill_stats");
-        try json.write(arm.prefill_stats);
-        try json.objectField("decode_stats");
-        try json.write(arm.decode_stats);
-        try json.objectField("repetitions");
-        try json.beginArray();
-        for (arm.repetitions) |repetition| {
-            try json.beginObject();
-            try json.objectField("round");
-            try json.write(repetition.round);
-            try json.objectField("measured");
-            try json.write(repetition.measured);
-            try json.objectField("prefill_tps");
-            try json.write(repetition.sample.prefill_tps);
-            try json.objectField("decode_tps");
-            try json.write(repetition.sample.decode_tps);
-            try json.objectField("prefill_work");
-            try json.write(repetition.sample.prefill_work);
-            try json.objectField("decode_work");
-            try json.write(repetition.sample.decode_work);
-            try json.objectField("failure");
-            try json.write(repetition.failure.label());
-            try json.objectField("reason");
-            try json.write(repetition.reason);
-            try json.objectField("exit_code");
-            try json.write(repetition.exit_code);
-            try json.objectField("elapsed_ns");
-            try json.write(repetition.elapsed_ns);
-            try json.objectField("stdout_bytes");
-            try json.write(repetition.stdout_bytes);
-            try json.objectField("stderr_bytes");
-            try json.write(repetition.stderr_bytes);
-            try json.objectField("telemetry");
-            try json.beginObject();
-            try json.objectField("samples");
-            try json.write(repetition.telemetry.samples);
-            try json.objectField("soc_temp_mc");
-            if (repetition.telemetry.sawSocTemp()) {
-                try json.write([2]i32{
-                    repetition.telemetry.soc_temp_mc_min,
-                    repetition.telemetry.soc_temp_mc_max,
-                });
-            } else {
-                // Not sampled is not zero — a probe with no readable
-                // thermal zone must not read as a cold device.
-                try json.write(null);
-            }
-            try json.objectField("power_mw");
-            if (repetition.telemetry.sawPower()) {
-                try json.write([2]u32{
-                    repetition.telemetry.power_mw_min,
-                    repetition.telemetry.power_mw_max,
-                });
-            } else {
-                try json.write(null);
-            }
-            try json.objectField("throttled");
-            try json.write(repetition.telemetry.throttled);
-            try writeFirmware(&json, repetition.telemetry);
-            try json.objectField("swap");
-            if (repetition.telemetry.swap_samples > 0) {
-                try json.write(.{
-                    .samples = repetition.telemetry.swap_samples,
-                    .swapped_out = repetition.telemetry.swapped_out,
-                    .swapped_in = repetition.telemetry.swapped_in,
-                });
-            } else try json.write(null);
-            try json.endObject();
-            try json.objectField("process_metrics");
-            try writeProcessMetrics(&json, repetition.metrics);
-            try json.endObject();
-        }
-        try json.endArray();
-        try json.endObject();
-    }
-    try json.endArray();
-    try json.endObject();
-    try writer.writeByte('\n');
-}
-
-/// A Raspberry Pi firmware's view of the run, or null where no frame
-/// carried one. Bits are `proto.firmware_*`, written as hex.
-fn writeFirmware(json: *std.json.Stringify, seen: exec_client.Telemetry) !void {
-    try json.objectField("firmware");
-    if (seen.firmware_samples == 0 and !seen.firmware_unreadable and !seen.firmware_read_failed) return json.write(null);
-    try json.beginObject();
-    try json.objectField("samples");
-    try json.write(seen.firmware_samples);
-    try json.objectField("unreadable");
-    try json.write(seen.firmware_unreadable);
-    try json.objectField("read_failed");
-    try json.write(seen.firmware_read_failed);
-    var buf: [3][8]u8 = undefined;
-    try json.objectField("throttle_now");
-    try json.write(try std.fmt.bufPrint(&buf[0], "0x{x}", .{seen.firmware_now}));
-    try json.objectField("since_boot");
-    if (seen.firmware_since_boot_before) |before| {
-        try json.write([2][]const u8{
-            try std.fmt.bufPrint(&buf[1], "0x{x}", .{before}),
-            try std.fmt.bufPrint(&buf[2], "0x{x}", .{seen.firmware_since_boot_after}),
-        });
-    } else try json.write(null);
-    try json.objectField("arm_clock_mhz");
-    if (seen.sawArmClock()) {
-        try json.write([2]u16{ seen.arm_clock_mhz_min, seen.arm_clock_mhz_max });
-    } else try json.write(null);
-    try json.endObject();
-}
-
-fn writeProcessMetrics(json: *std.json.Stringify, metrics: ?proto.ExecMetrics) !void {
-    const m = metrics orelse return json.write(null);
-    try json.beginObject();
-    try json.objectField("scope");
-    try json.write("whole child process, including load and warm-up; CPU times sum across threads");
-    try json.objectField("usage");
-    if (m.flags & proto.ExecMetrics.flag_usage != 0) {
-        try json.write(.{
-            .user_ns = m.user_ns,
-            .system_ns = m.system_ns,
-            .minor_faults = m.minor_faults,
-            .major_faults = m.major_faults,
-            .max_rss_bytes = m.max_rss_bytes,
-        });
-    } else try json.write(null);
-    try json.objectField("frequency_residency");
-    if (m.flags & proto.ExecMetrics.flag_frequency != 0) {
-        try json.beginObject();
-        try json.objectField("scope");
-        try json.write("whole CPU policy, including other processes; raw kernel ticks");
-        try json.objectField("window_ns");
-        try json.write(m.frequency_window_ns);
-        try json.objectField("policies");
-        try json.beginArray();
-        for (m.policies[0..m.policy_count]) |policy| {
-            try json.beginObject();
-            try json.objectField("id");
-            try json.write(policy.id);
-            try json.objectField("bins");
-            try json.beginArray();
-            for (policy.bins[0..policy.count]) |bin| try json.write(.{ .khz = bin.khz, .ticks = bin.ticks });
-            try json.endArray();
-            try json.endObject();
-        }
-        try json.endArray();
-        try json.endObject();
-    } else try json.write(null);
-    try json.endObject();
-}
-
-/// Human-readable form of the same result. Ratios are printed only
-/// where both arms are complete, so a table can never show a number the
-/// JSON refuses to.
-pub fn writeTable(writer: *std.Io.Writer, result: Result) !void {
-    // Device name, model path and engine labels all come from somewhere
-    // else — the wire, the command line, a manifest — and this table is
-    // written to a terminal. Same rule the screens follow: text we did
-    // not write ourselves is filtered, never printed raw.
-    try writer.writeAll("device   ");
-    try tui.sanitize.write(writer, result.device);
-    try writer.writeAll("\nmodel    ");
-    try tui.sanitize.write(writer, result.model_path);
-    try writer.writeByte('\n');
-    if (result.model_sha256.len > 0) {
-        try writer.print("sha256   {s}\n", .{result.model_sha256});
-    }
-    try writer.print(
-        "policy   {d} reps ({s}), warm-up {s}, {d} threads, pp{d}/tg{d}\n\n",
-        .{
-            result.policy.reps,
-            result.policy.stat.label(),
-            if (result.policy.warmup) "excluded" else "off",
-            result.policy.threads,
-            result.policy.n_prompt,
-            result.policy.n_generate,
-        },
-    );
-    try writer.writeAll("engine           prefill tok/s   decode tok/s   vs baseline\n");
-    for (result.arms) |arm| {
-        const label = tui.cell.truncate(arm.label, 16);
-        try tui.sanitize.write(writer, label);
-        var pad = tui.cell.width(label);
-        while (pad < 17) : (pad += 1) try writer.writeByte(' ');
-        try writeMetric(writer, arm.prefill_tps);
-        try writer.writeAll("   ");
-        try writeMetric(writer, arm.decode_tps);
-        try writer.writeAll("   ");
-        if (arm.prefill_ratio) |prefill| {
-            try writer.print("{d:.2}x pf / ", .{prefill});
-        } else {
-            try writer.writeAll("—      / ");
-        }
-        if (arm.decode_ratio) |decode| {
-            try writer.print("{d:.2}x dec", .{decode});
-        } else {
-            try writer.writeAll("—      dec");
-        }
-        try writer.writeByte('\n');
-        if (arm.prefill_ratio_reason) |why| try writer.print("  prefill ratio withheld ({s})\n", .{why});
-        if (arm.decode_ratio_reason) |why| try writer.print("  decode ratio withheld ({s})\n", .{why});
-        if (arm.prefill_stats) |stats| try writeSpread(writer, "prefill", stats);
-        if (arm.decode_stats) |stats| try writeSpread(writer, "decode", stats);
-    }
-
-    var reported_header = false;
-    for (result.arms) |arm| {
-        for (arm.repetitions) |repetition| {
-            if (repetition.failure == .none) continue;
-            if (!reported_header) {
-                try writer.writeAll("\nfailures\n");
-                reported_header = true;
-            }
-            const round = if (repetition.round == 0) "warm-up" else "round";
-            try writer.writeAll("  ");
-            const id = tui.cell.truncate(arm.id, 10);
-            try tui.sanitize.write(writer, id);
-            var id_pad = tui.cell.width(id);
-            while (id_pad < 11) : (id_pad += 1) try writer.writeByte(' ');
-            try writer.print("{s} {d}: {s} ({s}, exit {d})\n", .{
-                round,
-                repetition.round,
-                repetition.failure.label(),
-                repetition.reason,
-                repetition.exit_code,
-            });
-        }
-    }
-}
-
-pub fn writeSpread(writer: *std.Io.Writer, metric: []const u8, stats: measurement_stats.Summary) !void {
-    try writer.print("  {s}: {d} measured, range {d:.2}–{d:.2} tok/s; spread ", .{
-        metric, stats.count, stats.min, stats.max,
-    });
-    if (stats.spread_pct) |spread| {
-        try writer.print("{d:.2}% of mean\n", .{spread});
-    } else {
-        try writer.writeAll("unknown (one repetition)\n");
-    }
-}
-
-fn writeMetric(writer: *std.Io.Writer, value: ?f64) !void {
-    if (value) |number| {
-        try writer.print("{d: >13.2}", .{number});
-    } else {
-        // An arm that lost a repetition prints nothing here rather than
-        // a number derived from the repetitions that survived.
-        try writer.writeAll("            —");
-    }
-}
-
 const testing = std.testing;
-
-test "variability excludes warm-up and disappears with an incomplete metric" {
-    var reps = [_]Repetition{
-        .{ .round = 0, .measured = false, .sample = .{ .decode_tps = 10000 } },
-        .{ .round = 1, .measured = true, .sample = .{ .decode_tps = 90 } },
-        .{ .round = 2, .measured = true, .sample = .{ .decode_tps = 110 } },
-    };
-    var arm: ArmResult = .{ .id = "zzz", .label = "zzz", .fidelity = .streaming, .repetitions = &reps };
-    aggregate(&arm, .{ .reps = 2, .stat = .best }, .unverified);
-    try testing.expectEqual(@as(?f64, 110), arm.decode_tps);
-    try testing.expectEqual(@as(?f64, 20), arm.decode_stats.?.spread_pct);
-    try testing.expect(arm.prefill_stats == null);
-    reps[2].failure = .timeout;
-    arm = .{ .id = "zzz", .label = "zzz", .fidelity = .streaming, .repetitions = &reps };
-    aggregate(&arm, .{ .reps = 2 }, .unverified);
-    try testing.expect(arm.decode_stats == null);
-}
+const json_mod = @import("json.zig");
 
 /// A transport that answers with canned output instead of a device, so
 /// the ordering and aggregation rules can be tested exactly.
@@ -1095,7 +485,7 @@ const FakeTransport = struct {
     }
 };
 
-fn testPlan(policy: Policy) Plan {
+fn testPlan(policy: plan_mod.Policy) plan_mod.Plan {
     return .{
         .run_id = 1,
         .device = "test-device",
@@ -1121,21 +511,6 @@ fn testPlan(policy: Policy) Plan {
             },
         },
     };
-}
-
-test "engines alternate round-major so neither is permanently first" {
-    // The order in the PRD: warm-up and round 1 in declared order, then
-    // one rotation per round.
-    try testing.expectEqual(@as(usize, 0), armForSlot(2, 0, 0));
-    try testing.expectEqual(@as(usize, 1), armForSlot(2, 0, 1));
-    try testing.expectEqual(@as(usize, 0), armForSlot(2, 1, 0));
-    try testing.expectEqual(@as(usize, 1), armForSlot(2, 2, 0));
-    try testing.expectEqual(@as(usize, 0), armForSlot(2, 2, 1));
-    try testing.expectEqual(@as(usize, 0), armForSlot(2, 3, 0));
-
-    // Three arms rotate rather than swap.
-    try testing.expectEqual(@as(usize, 2), armForSlot(3, 3, 0));
-    try testing.expectEqual(@as(usize, 0), armForSlot(3, 3, 1));
 }
 
 test "the warm-up runs, is recorded, and is never aggregated" {
@@ -1165,15 +540,15 @@ test "the warm-up runs, is recorded, and is never aggregated" {
     try testing.expectEqualStrings("2:0", fake.order.items[5]);
 
     try testing.expect(result.arms[0].complete);
-    try testing.expectEqual(@as(?f64, 100), result.arms[0].prefill_tps);
-    try testing.expectEqual(@as(?f64, 10), result.arms[0].decode_tps);
-    try testing.expectEqual(@as(?f64, 50), result.arms[1].prefill_tps);
-    try testing.expectEqual(@as(?f64, 5), result.arms[1].decode_tps);
+    try testing.expectEqual(@as(?f64, 100), result.arms[0].metrics.get(.prefill).tps);
+    try testing.expectEqual(@as(?f64, 10), result.arms[0].metrics.get(.decode).tps);
+    try testing.expectEqual(@as(?f64, 50), result.arms[1].metrics.get(.prefill).tps);
+    try testing.expectEqual(@as(?f64, 5), result.arms[1].metrics.get(.decode).tps);
 
     // Generic mapped fields carry no evidence of comparable work.
-    try testing.expectEqual(@as(?f64, null), result.arms[0].decode_ratio);
-    try testing.expectEqual(@as(?f64, null), result.arms[1].decode_ratio);
-    try testing.expectEqual(@as(?f64, null), result.arms[1].prefill_ratio);
+    try testing.expectEqual(@as(?f64, null), result.arms[0].metrics.get(.decode).ratio);
+    try testing.expectEqual(@as(?f64, null), result.arms[1].metrics.get(.decode).ratio);
+    try testing.expectEqual(@as(?f64, null), result.arms[1].metrics.get(.prefill).ratio);
 
     // The warm-up is in the receipt, marked as not measured.
     try testing.expectEqual(@as(u8, 0), result.arms[0].repetitions[0].round);
@@ -1206,9 +581,9 @@ test "one failed repetition costs that arm its aggregate, not the run" {
     try testing.expect(result.arms[0].complete);
     try testing.expect(!result.arms[1].complete);
     // Two good repetitions out of three is not a two-repetition result.
-    try testing.expectEqual(@as(?f64, null), result.arms[1].decode_tps);
-    try testing.expectEqual(@as(?f64, null), result.arms[1].decode_ratio);
-    try testing.expectEqual(Failure.nonzero_exit, result.arms[1].repetitions[2].failure);
+    try testing.expectEqual(@as(?f64, null), result.arms[1].metrics.get(.decode).tps);
+    try testing.expectEqual(@as(?f64, null), result.arms[1].metrics.get(.decode).ratio);
+    try testing.expectEqual(result_mod.Failure.nonzero_exit, result.arms[1].repetitions[2].failure);
 }
 
 test "on a Linux device a throttled repetition is void; its numbers stay in the receipt" {
@@ -1229,16 +604,16 @@ test "on a Linux device a throttled repetition is void; its numbers stay in the 
 
     try testing.expect(result.arms[0].complete);
     try testing.expect(!result.arms[1].complete);
-    try testing.expectEqual(@as(?f64, null), result.arms[1].decode_tps);
+    try testing.expectEqual(@as(?f64, null), result.arms[1].metrics.get(.decode).tps);
     const throttled = result.arms[1].repetitions[2];
-    try testing.expectEqual(Failure.conditions, throttled.failure);
+    try testing.expectEqual(result_mod.Failure.conditions, throttled.failure);
     try testing.expectEqualStrings("firmware reported soft temperature limit", throttled.reason);
     // What the engine measured is kept, so the receipt shows the cost.
     try testing.expectEqual(@as(?f64, 5), throttled.sample.decode_tps);
 
     var output: std.Io.Writer.Allocating = .init(testing.allocator);
     defer output.deinit();
-    try writeJson(&output.writer, result);
+    try json_mod.writeResult(&output.writer, result);
     const text = output.written();
     try testing.expect(std.mem.indexOf(u8, text, "\"conditions\": \"linux\"") != null);
     try testing.expect(std.mem.indexOf(u8, text, "\"failure\": \"conditions\"") != null);
@@ -1261,14 +636,14 @@ test "a voided repetition does not upset the next one's streaming parse" {
     defer fake.deinit();
 
     var plan = testPlan(.{ .n_generate = 2, .reps = 3, .warmup = true, .stat = .mean });
-    var arms = [_]ArmPlan{ plan.arms[0], plan.arms[1] };
+    var arms = [_]plan_mod.ArmPlan{ plan.arms[0], plan.arms[1] };
     arms[0].parser = .zzz_binary;
     plan.arms = &arms;
     plan.conditions = .linux;
     const result = try execute(testing.allocator, arena.allocator(), plan, fake.transport(), null);
     try testing.expectEqualStrings("pages swapped out", result.arms[1].repetitions[1].reason);
     try testing.expect(result.arms[0].complete);
-    try testing.expectEqual(@as(?f64, 10), result.arms[0].decode_tps);
+    try testing.expectEqual(@as(?f64, 10), result.arms[0].metrics.get(.decode).tps);
 }
 
 test "an Android device's repetitions are not judged on the same conditions" {
@@ -1285,7 +660,7 @@ test "an Android device's repetitions are not judged on the same conditions" {
 
     const result = try execute(testing.allocator, arena.allocator(), testPlan(.{ .reps = 3 }), fake.transport(), null);
     try testing.expect(result.arms[1].complete);
-    try testing.expectEqual(Failure.none, result.arms[1].repetitions[2].failure);
+    try testing.expectEqual(result_mod.Failure.none, result.arms[1].repetitions[2].failure);
 }
 
 test "each condition that voids a run is named, and a clean run has none" {
@@ -1343,8 +718,8 @@ test "stat best takes the fastest repetition, mean takes all of them" {
         fake.transport(),
         null,
     );
-    try testing.expectEqual(@as(?f64, 110), result.arms[0].prefill_tps);
-    try testing.expectEqual(@as(?f64, 11), result.arms[0].decode_tps);
+    try testing.expectEqual(@as(?f64, 110), result.arms[0].metrics.get(.prefill).tps);
+    try testing.expectEqual(@as(?f64, 11), result.arms[0].metrics.get(.decode).tps);
 }
 
 test "result json names the statistic and keeps every repetition" {
@@ -1366,7 +741,7 @@ test "result json names the statistic and keeps every repetition" {
 
     var output: std.Io.Writer.Allocating = .init(testing.allocator);
     defer output.deinit();
-    try writeJson(&output.writer, result);
+    try json_mod.writeResult(&output.writer, result);
     const text = output.written();
 
     try testing.expect(std.mem.indexOf(u8, text, "\"stat\": \"mean\"") != null);
@@ -1396,12 +771,12 @@ test "a decode-only JSON measurement survives without a verified workload" {
     );
 
     try testing.expect(result.arms[0].complete);
-    try testing.expectEqual(@as(?f64, null), result.arms[0].prefill_tps);
-    try testing.expectEqual(@as(?f64, 10), result.arms[0].decode_tps);
+    try testing.expectEqual(@as(?f64, null), result.arms[0].metrics.get(.prefill).tps);
+    try testing.expectEqual(@as(?f64, 10), result.arms[0].metrics.get(.decode).tps);
     // Both raw metrics remain available.
-    try testing.expectEqual(@as(?f64, 50), result.arms[1].prefill_tps);
-    try testing.expectEqual(@as(?f64, null), result.arms[1].prefill_ratio);
-    try testing.expectEqual(@as(?f64, null), result.arms[1].decode_ratio);
+    try testing.expectEqual(@as(?f64, 50), result.arms[1].metrics.get(.prefill).tps);
+    try testing.expectEqual(@as(?f64, null), result.arms[1].metrics.get(.prefill).ratio);
+    try testing.expectEqual(@as(?f64, null), result.arms[1].metrics.get(.decode).ratio);
 }
 
 test "a stopped run leaves holes, not a shorter sample" {
@@ -1428,8 +803,8 @@ test "a stopped run leaves holes, not a shorter sample" {
         try testing.expect(!arm.complete);
         // Two repetitions did happen; publishing their mean would be a
         // different measurement than the one the policy asked for.
-        try testing.expectEqual(@as(?f64, null), arm.decode_tps);
-        try testing.expectEqual(Failure.not_run, arm.repetitions[2].failure);
+        try testing.expectEqual(@as(?f64, null), arm.metrics.get(.decode).tps);
+        try testing.expectEqual(result_mod.Failure.not_run, arm.repetitions[2].failure);
         try testing.expectEqualStrings("not run", arm.repetitions[2].reason);
         try testing.expectEqual(@as(u8, 3), arm.repetitions[3].round);
     }
@@ -1469,7 +844,7 @@ test "a streaming adapter's progress reaches the recorder" {
     // Arm 0 is the streaming adapter here, so its parser has to be the
     // one that reads frames.
     var plan = testPlan(.{ .n_generate = 2, .reps = 1, .warmup = false, .stat = .mean });
-    var arms = [_]ArmPlan{ plan.arms[0], plan.arms[1] };
+    var arms = [_]plan_mod.ArmPlan{ plan.arms[0], plan.arms[1] };
     arms[0].parser = .zzz_binary;
     plan.arms = &arms;
 
@@ -1484,13 +859,13 @@ test "a streaming adapter's progress reaches the recorder" {
 
 const ProgressWatcher = struct {
     updates: usize = 0,
-    last: parser_mod.Progress = .{ .phase = 255 },
+    last: engine_parser.Progress = .{ .phase = 255 },
 
     fn recorder(self: *ProgressWatcher) Recorder {
         return .{ .context = self, .progress = progress };
     }
 
-    fn progress(context: *anyopaque, _: Invocation, update: parser_mod.Progress) void {
+    fn progress(context: *anyopaque, _: Invocation, update: engine_parser.Progress) void {
         const self: *ProgressWatcher = @ptrCast(@alignCast(context));
         self.updates += 1;
         self.last = update;
@@ -1513,9 +888,9 @@ const BinaryFixture = struct {
         return .{ .kind = .exited, .reason = .none, .exit_code = self.code };
     }
 
-    fn run(self: *BinaryFixture, a: std.mem.Allocator) !Result {
+    fn run(self: *BinaryFixture, a: std.mem.Allocator) !result_mod.Result {
         var plan = testPlan(.{ .n_prompt = 128, .n_generate = 32, .reps = 1, .warmup = false });
-        var arms = [_]ArmPlan{ plan.arms[0], plan.arms[1] };
+        var arms = [_]plan_mod.ArmPlan{ plan.arms[0], plan.arms[1] };
         arms[0].parser = .zzz_binary;
         plan.arms = arms[0..1];
         return execute(testing.allocator, a, plan, .{ .context = self, .execute = send }, null);
@@ -1532,17 +907,17 @@ test "binary comparison rejects EOF with an incomplete report after phase 2" {
     const bytes = std.mem.asBytes(&report);
     var fixture: BinaryFixture = .{ .binary = bytes[0..13] };
     const partial = (try fixture.run(a)).arms[0];
-    try testing.expectEqual(Failure.no_result, partial.repetitions[0].failure);
+    try testing.expectEqual(result_mod.Failure.no_result, partial.repetitions[0].failure);
     fixture.binary = bytes;
     fixture.extra = bytes[0..13];
     const run = try fixture.run(a);
     const result = run.arms[0];
     try testing.expect(!result.repetitions[0].valid());
     var json: std.Io.Writer.Allocating = .init(a);
-    try writeJson(&json.writer, run);
+    try json_mod.writeResult(&json.writer, run);
     try testing.expect(std.mem.indexOf(u8, json.written(), "\"complete\": false") != null);
     try testing.expect(std.mem.indexOf(u8, json.written(), "\"failure\": \"no_result\"") != null);
-    try testing.expect(!result.complete and result.decode_tps == null and result.prefill_tps == null and result.decode_ratio == null);
+    try testing.expect(!result.complete and result.metrics.get(.decode).tps == null and result.metrics.get(.prefill).tps == null and result.metrics.get(.decode).ratio == null);
 }
 
 test "binary comparison rejects zero of 32 generated tokens" {
@@ -1551,7 +926,7 @@ test "binary comparison rejects zero of 32 generated tokens" {
     const report: proto.EngineReport = .{ .phase = 2, .ts_ns = 1, .token_index = 0, .tokens_total = 32, .decode_tok_s = 42, .prefill_tok_s = 128 };
     var fixture: BinaryFixture = .{ .binary = std.mem.asBytes(&report) };
     const result = (try fixture.run(arena.allocator())).arms[0];
-    try testing.expect(!result.complete and result.decode_tps == null and result.prefill_tps == null and result.decode_ratio == null);
+    try testing.expect(!result.complete and result.metrics.get(.decode).tps == null and result.metrics.get(.prefill).tps == null and result.metrics.get(.decode).ratio == null);
 }
 
 test "binary comparison rejects terminal then exit 7 (control)" {
@@ -1559,15 +934,15 @@ test "binary comparison rejects terminal then exit 7 (control)" {
     defer arena.deinit();
     var fixture: BinaryFixture = .{ .binary = std.mem.asBytes(&BinaryFixture.done), .code = 7 };
     const result = (try fixture.run(arena.allocator())).arms[0];
-    try testing.expectEqual(Failure.nonzero_exit, result.repetitions[0].failure);
-    try testing.expect(!result.complete and result.decode_tps == null and result.prefill_tps == null and result.decode_ratio == null);
+    try testing.expectEqual(result_mod.Failure.nonzero_exit, result.repetitions[0].failure);
+    try testing.expect(!result.complete and result.metrics.get(.decode).tps == null and result.metrics.get(.prefill).tps == null and result.metrics.get(.decode).ratio == null);
 }
 
 test "comparison retains unverified raw phases without a ratio" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     var plan = testPlan(.{ .reps = 1, .warmup = false, .n_prompt = 128, .n_generate = 32, .threads = 6 });
-    var arms = [_]ArmPlan{ plan.arms[0], plan.arms[1] };
+    var arms = [_]plan_mod.ArmPlan{ plan.arms[0], plan.arms[1] };
     arms[0].parser = .zzz_binary;
     arms[0].profile = .zzz;
     arms[1].parser = .llama_bench_json;
@@ -1590,16 +965,16 @@ test "comparison retains unverified raw phases without a ratio" {
     }) |rows| {
         fixture.rows = rows;
         const arm = (try execute(testing.allocator, arena.allocator(), plan, transport, null)).arms[1];
-        try testing.expectEqual(40, arm.decode_tps.?);
-        try testing.expect(arm.decode_ratio == null and arm.decode_ratio_reason != null);
+        try testing.expectEqual(40, arm.metrics.get(.decode).tps.?);
+        try testing.expect(arm.metrics.get(.decode).ratio == null and arm.metrics.get(.decode).ratio_reason != null);
     }
 
     fixture.rows = matched;
     report.token_index = 7;
     const early = try execute(testing.allocator, arena.allocator(), plan, transport, null);
-    try testing.expectEqual(32, early.arms[0].decode_tps.?);
-    try testing.expect(early.arms[1].decode_ratio == null);
-    try testing.expectEqualStrings("early stop", early.arms[1].decode_ratio_reason.?);
+    try testing.expectEqual(32, early.arms[0].metrics.get(.decode).tps.?);
+    try testing.expect(early.arms[1].metrics.get(.decode).ratio == null);
+    try testing.expectEqualStrings("early stop", early.arms[1].metrics.get(.decode).ratio_reason.?);
 
     report.token_index = 32;
     arms[1].profile = .unverified;
@@ -1609,19 +984,8 @@ test "comparison retains unverified raw phases without a ratio" {
         \\ {"n_gen":32,"n_prompt":0,"n_depth":128,"n_threads":6,"avg_ts":40}]
     ;
     const custom = (try execute(testing.allocator, arena.allocator(), plan, transport, null)).arms[1];
-    try testing.expectEqual(50, custom.decode_tps.?);
-    try testing.expect(custom.decode_ratio == null);
-}
-
-test "comparison excludes a changing workload from the affected phase only" {
-    var reps = [_]Repetition{
-        .{ .round = 1, .measured = true, .sample = .{ .prefill_tps = 100, .decode_tps = 32, .decode_work = .{ .depth = 64 } } },
-        .{ .round = 2, .measured = true, .sample = .{ .prefill_tps = 120, .decode_tps = 40, .decode_work = .{ .depth = 0 } } },
-    };
-    var arm: ArmResult = .{ .id = "test", .label = "test", .fidelity = .summary, .repetitions = &reps };
-    aggregate(&arm, .{ .reps = 2 }, .unverified);
-    try testing.expectEqual(110, arm.prefill_tps.?);
-    try testing.expect(arm.decode_tps == null and arm.decode_stats == null and arm.decode_ratio_reason != null);
+    try testing.expectEqual(50, custom.metrics.get(.decode).tps.?);
+    try testing.expect(custom.metrics.get(.decode).ratio == null);
 }
 
 test "a repetition whose output did not arrive whole is void and says so in the receipt" {
@@ -1638,65 +1002,16 @@ test "a repetition whose output did not arrive whole is void and says so in the 
     const result = try execute(testing.allocator, arena.allocator(), testPlan(.{ .reps = 3 }), fake.transport(), null);
     try testing.expect(result.arms[0].complete);
     try testing.expect(!result.arms[1].complete);
-    try testing.expectEqual(@as(?f64, null), result.arms[1].decode_tps);
+    try testing.expectEqual(@as(?f64, null), result.arms[1].metrics.get(.decode).tps);
     // Unlike a run voided by its conditions, no number survives: it was
     // read from bytes the engine did not write in that order.
     try testing.expect(!result.arms[1].repetitions[2].sample.any());
 
     var output: std.Io.Writer.Allocating = .init(testing.allocator);
     defer output.deinit();
-    try writeJson(&output.writer, result);
+    try json_mod.writeResult(&output.writer, result);
     try testing.expect(std.mem.indexOf(u8, output.written(), "\"failure\": \"incomplete_output\"") != null);
     try testing.expect(std.mem.indexOf(u8, output.written(), "\"reason\": \"output chunks missing, repeated or out of order\"") != null);
-}
-
-test "failure labels are the ones stored receipts use" {
-    const labels = [_][]const u8{
-        "none",         "not_run",   "rejected",  "conditions",        "timeout",          "cancelled",
-        "nonzero_exit", "no_result", "malformed", "incomplete_output", "output_too_large", "transport",
-    };
-    const failures = std.enums.values(Failure);
-    try testing.expectEqual(labels.len, failures.len);
-    for (labels, failures) |label, failure| try testing.expectEqualStrings(label, failure.label());
-}
-
-test "the most repetitions at the largest rate still have a mean and a ratio" {
-    const largest: f64 = std.math.floatMax(f32);
-    const smallest: f64 = std.math.floatTrueMin(f32);
-    var fast: [reps_max]Repetition = undefined;
-    var slow: [reps_max]Repetition = undefined;
-    for (&fast, &slow, 1..) |*f, *s, round| {
-        f.* = .{ .round = @intCast(round), .measured = true, .sample = .{ .decode_tps = largest, .decode_work = .{ .tokens = 32 } } };
-        s.* = .{ .round = @intCast(round), .measured = true, .sample = .{ .decode_tps = smallest, .decode_work = .{ .tokens = 32 } } };
-    }
-    var arms = [_]ArmResult{
-        .{ .id = "zzz", .label = "zzz", .fidelity = .streaming, .repetitions = &slow },
-        .{ .id = "other", .label = "other", .fidelity = .streaming, .repetitions = &fast },
-    };
-    for (&arms) |*arm| aggregate(arm, .{ .reps = reps_max, .n_generate = 32 }, .zzz);
-    applyRatios(&arms);
-    try testing.expectEqual(largest, arms[1].decode_tps.?);
-    try testing.expectEqual(largest / smallest, arms[1].decode_ratio.?);
-    try testing.expect(std.math.isFinite(arms[1].decode_ratio.?));
-}
-
-test "a ratio needs a baseline it can divide by" {
-    const Case = struct { value: f64, base: f64, ratio: ?f64 };
-    for ([_]Case{
-        .{ .value = 30, .base = 20, .ratio = 1.5 },
-        .{ .value = 30, .base = 0, .ratio = null },
-        .{ .value = 30, .base = std.math.nan(f64), .ratio = null },
-        .{ .value = 30, .base = std.math.inf(f64), .ratio = null },
-        .{ .value = 1e308, .base = 1e-45, .ratio = null },
-    }) |case| {
-        var arms = [_]ArmResult{
-            .{ .id = "zzz", .label = "zzz", .fidelity = .streaming, .repetitions = &.{}, .decode_tps = case.base },
-            .{ .id = "other", .label = "other", .fidelity = .summary, .repetitions = &.{}, .decode_tps = case.value },
-        };
-        applyRatios(&arms);
-        try testing.expectEqual(case.ratio, arms[1].decode_ratio);
-        try testing.expectEqual(case.ratio == null, arms[1].decode_ratio_reason != null);
-    }
 }
 
 test "running out of memory ends the comparison; a lost probe only fails its repetition" {
@@ -1714,7 +1029,7 @@ test "running out of memory ends the comparison; a lost probe only fails its rep
     try testing.expectError(error.OutOfMemory, execute(testing.allocator, arena.allocator(), plan, transport, null));
     err = error.ProbeGone;
     const lost = try execute(testing.allocator, arena.allocator(), plan, transport, null);
-    try testing.expectEqual(Failure.transport, lost.arms[0].repetitions[0].failure);
+    try testing.expectEqual(result_mod.Failure.transport, lost.arms[0].repetitions[0].failure);
 }
 
 /// Both arms of one round, the second on a device that throttled.
@@ -1730,8 +1045,8 @@ fn compareOnce(gpa: std.mem.Allocator, arena: std.mem.Allocator) !void {
     var plan = testPlan(.{ .reps = 1, .warmup = false });
     plan.conditions = .linux;
     const result = try execute(gpa, arena, plan, fake.transport(), null);
-    try testing.expectEqual(Failure.none, result.arms[0].repetitions[0].failure);
-    try testing.expectEqual(Failure.conditions, result.arms[1].repetitions[0].failure);
+    try testing.expectEqual(result_mod.Failure.none, result.arms[0].repetitions[0].failure);
+    try testing.expectEqual(result_mod.Failure.conditions, result.arms[1].repetitions[0].failure);
 }
 
 fn compareOnceInArena(arena: std.mem.Allocator) !void {
@@ -1739,7 +1054,7 @@ fn compareOnceInArena(arena: std.mem.Allocator) !void {
 }
 
 test "running out of memory is never recorded as an engine's failure" {
-    const failing_allocator = @import("failing_allocator.zig");
+    const failing_allocator = @import("../failing_allocator.zig");
     try failing_allocator.checkEachInArena(compareOnceInArena, .{});
     // What came from `gpa` is given back wherever the comparison ends.
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
@@ -1768,7 +1083,7 @@ fn longSummary(out: []u8, prefill_tps: f32, decode_tps: f32) !void {
 }
 
 /// An arm whose output `parser` reads, for tests that run one engine.
-fn testArm(parser: manifest_mod.Parser) ArmPlan {
+fn testArm(parser: engine_manifest.Parser) plan_mod.ArmPlan {
     return .{
         .id = "fixture",
         .label = "fixture",
@@ -1782,7 +1097,7 @@ fn testArm(parser: manifest_mod.Parser) ArmPlan {
 /// Every repetition of the largest comparison, at rates that follow from its
 /// arm and round.
 const LargestRun = struct {
-    parser: manifest_mod.Parser,
+    parser: engine_manifest.Parser,
     /// Counts what both of the comparison's allocators hold.
     memory: *const testing.FailingAllocator,
     summary: []u8,
@@ -1818,13 +1133,13 @@ const LargestRun = struct {
 test "the largest comparison holds its results, not its output" {
     const summary = try testing.allocator.alloc(u8, parse_buffer_bytes);
     defer testing.allocator.free(summary);
-    for ([_]manifest_mod.Parser{ .zzz_binary, .json_object }) |parser| {
+    for ([_]engine_manifest.Parser{ .zzz_binary, .json_object }) |parser| {
         var memory: testing.FailingAllocator = .init(testing.allocator, .{});
         var arena: std.heap.ArenaAllocator = .init(memory.allocator());
         defer arena.deinit();
         var fixture: LargestRun = .{ .parser = parser, .memory = &memory, .summary = summary };
-        var plan = testPlan(.{ .reps = reps_max, .warmup = true });
-        plan.arms = &@as([arms_max]ArmPlan, @splat(testArm(parser)));
+        var plan = testPlan(.{ .reps = plan_mod.reps_max, .warmup = true });
+        plan.arms = &@as([plan_mod.arms_max]plan_mod.ArmPlan, @splat(testArm(parser)));
 
         const result = try execute(memory.allocator(), arena.allocator(), plan, .{ .context = &fixture, .execute = LargestRun.send }, null);
 
@@ -1837,11 +1152,11 @@ test "the largest comparison holds its results, not its output" {
         for (result.arms, 1..) |arm, position| {
             // Rounds 1 to 16 average 8.5; the warm-up is left out.
             const base: f64 = @floatFromInt(position);
-            try testing.expectEqual(100 * base + 8.5, arm.prefill_tps.?);
-            try testing.expectEqual(10 * base + 8.5, arm.decode_tps.?);
+            try testing.expectEqual(100 * base + 8.5, arm.metrics.get(.prefill).tps.?);
+            try testing.expectEqual(10 * base + 8.5, arm.metrics.get(.decode).tps.?);
             try testing.expectEqual(17, arm.repetitions.len);
             for (arm.repetitions, 0..) |repetition, round| {
-                try testing.expectEqual(Failure.none, repetition.failure);
+                try testing.expectEqual(result_mod.Failure.none, repetition.failure);
                 try testing.expectEqual(round, repetition.round);
                 try testing.expectEqual(LargestRun.prefill(position - 1, repetition.round), repetition.sample.prefill_tps.?);
                 try testing.expectEqual(LargestRun.decode(position - 1, repetition.round), repetition.sample.decode_tps.?);
@@ -1862,7 +1177,7 @@ const Replay = struct {
         stdout: []const u8,
         telemetry: exec_client.Telemetry = .{},
         /// What the repetition must come to.
-        failure: Failure = .none,
+        failure: result_mod.Failure = .none,
         prefill_tps: ?f64 = null,
         decode_tps: ?f64 = null,
     };
@@ -1883,7 +1198,7 @@ const Replay = struct {
     }
 
     /// Runs one arm once per entry of `runs` and checks what each came to.
-    fn check(self: *Replay, arena: std.mem.Allocator, parser: manifest_mod.Parser, recorder: ?Recorder) !void {
+    fn check(self: *Replay, arena: std.mem.Allocator, parser: engine_manifest.Parser, recorder: ?Recorder) !void {
         var plan = testPlan(.{ .reps = @intCast(self.runs.len), .warmup = false });
         plan.arms = &.{testArm(parser)};
         const result = try execute(testing.allocator, arena, plan, .{ .context = self, .execute = send }, recorder);
@@ -1948,7 +1263,7 @@ test "output that arrives after its repetition is over is dropped" {
     defer arena.deinit();
     const report = std.mem.asBytes(&finalReport(100, 50));
     const summary = "{\"prefill_tps\": 100, \"decode_tps\": 50}";
-    for ([_]manifest_mod.Parser{ .zzz_binary, .json_object }, [_][]const u8{ report, summary }) |parser, output| {
+    for ([_]engine_manifest.Parser{ .zzz_binary, .json_object }, [_][]const u8{ report, summary }) |parser, output| {
         var tally: Tally = .{};
         const recorder: Recorder = .{ .context = &tally, .output = Tally.output };
         const run: Replay.Run = .{ .stdout = output, .prefill_tps = 100, .decode_tps = 50 };
@@ -1971,7 +1286,7 @@ test "a result holds no memory that running used, and its JSON is exact" {
         },
     } };
     var plan = testPlan(.{ .reps = 1, .warmup = false });
-    var arms = [_]ArmPlan{ plan.arms[0], plan.arms[1] };
+    var arms = [_]plan_mod.ArmPlan{ plan.arms[0], plan.arms[1] };
     arms[0].parser = .zzz_binary;
     arms[0].profile = .zzz;
     plan.arms = &arms;
@@ -1986,6 +1301,6 @@ test "a result holds no memory that running used, and its JSON is exact" {
 
     var output: std.Io.Writer.Allocating = .init(testing.allocator);
     defer output.deinit();
-    try writeJson(&output.writer, result);
-    try testing.expectEqualStrings(@embedFile("testdata/comparison-result.json"), output.written());
+    try json_mod.writeResult(&output.writer, result);
+    try testing.expectEqualStrings(@embedFile("../testdata/comparison-result.json"), output.written());
 }

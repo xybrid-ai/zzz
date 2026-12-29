@@ -24,6 +24,7 @@ const Peer = @import("../peer.zig").Peer;
 const run_policy = @import("../run_policy.zig");
 const stats = @import("stats.zig");
 const theme = @import("theme.zig");
+const tty = @import("../tty.zig");
 const wire = @import("../wire.zig");
 
 /// Rows one band occupies: two of content and the gap that separates
@@ -55,8 +56,6 @@ const name_w_min: usize = 8;
 
 /// Cells the rate and its unit take: `999.99 avg`.
 const rate_w: usize = 10;
-/// Cells the widest status chip takes: `● decoding`.
-const status_w: usize = 10;
 /// Narrowest sparkline worth drawing in a band.
 const spark_min: usize = 8;
 /// Blank cells between the segments of the row.
@@ -119,7 +118,8 @@ fn writeTopRow(canvas: *tui.Canvas, p: *const Peer, index: usize, content_w: usi
     try writeBar(&lw, p);
     try lw.print(" {s}[{d}]{s}  ", .{ theme.faint, index, theme.reset });
     try lw.writeAll(theme.text);
-    try tui.sanitize.write(&lw, tui.cell.truncate(displayName(p), name_room -| 1));
+    var name_buf: [4 * name_w]u8 = undefined;
+    try lw.writeAll(tty.fitted(&name_buf, displayName(p), name_room -| 1));
     try lw.writeAll(theme.reset);
 
     // Disconnected wins over have_frame: once the probe drops, the band
@@ -208,7 +208,8 @@ fn writeSubRow(canvas: *tui.Canvas, p: *const Peer, policy: ?run_policy.Shown, c
         }
     }
     // No Hello yet, so the endpoint is all we know it by.
-    if (!wrote) try tui.sanitize.write(&lw, p.endpoint);
+    var endpoint_buf: [512]u8 = undefined;
+    if (!wrote) try lw.writeAll(tty.fitted(&endpoint_buf, p.endpoint, content_w));
     try lw.writeAll(theme.reset);
 
     // Appended only when it fits whole. A clipped `t8 · 12` would
@@ -491,6 +492,30 @@ test "a peer label and its Hello cannot inject terminal commands" {
 
     try testing.expect(std.mem.indexOf(u8, text, "\x1b[2J") == null);
     try testing.expect(std.mem.indexOf(u8, text, "\x1b]") == null);
+}
+
+test "an escape in a peer's name does not move its numbers" {
+    var columns: [2]usize = undefined;
+    for ([_][]const u8{ "pixel", "\x1b[31m\x1b[1m\x1b[4m\x1b[1;31mpixel" }, &columns) |label, *column| {
+        var p = liveEnginePeer(label);
+        p.engine_progress = .{ .have_report = true, .phase = 1, .decode_tok_s = 24.76 };
+        var buf: [8192]u8 = undefined;
+        var out: std.Io.Writer = .fixed(&buf);
+        var canvas = testCanvas(&out);
+        try render(&canvas, &p, 2, .{ .policy = .{} }, 96);
+        column.* = tui.cell.width(out.buffered()[0..std.mem.indexOf(u8, out.buffered(), "24.76").?]);
+    }
+    try testing.expectEqual(columns[0], columns[1]);
+}
+
+test "an endpoint of any length is cut to its row, not lost with the frame" {
+    const p = Peer{ .label = "", .endpoint = "ssh:example-pi:/\x1b[31m" ++ "x" ** 3000 };
+    var buf: [8192]u8 = undefined;
+    var out: std.Io.Writer = .fixed(&buf);
+    var canvas = testCanvas(&out);
+    try render(&canvas, &p, 2, .{ .policy = .{} }, 96);
+    try testing.expect(widestRow(out.buffered()) <= theme.margin + 96);
+    try testing.expect(std.mem.indexOf(u8, out.buffered(), "ssh:example-pi:/?[31mxxx") != null);
 }
 
 test "the section costs nothing when there are no peers" {

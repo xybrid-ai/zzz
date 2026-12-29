@@ -2,6 +2,7 @@
 
 const std = @import("std");
 const manifest_mod = @import("engine_manifest.zig");
+const tty = @import("tty.zig");
 
 const Manifest = manifest_mod.Manifest;
 
@@ -17,6 +18,9 @@ pub const LoadOptions = struct {
     engine_dirs: []const []const u8 = &.{},
 };
 
+/// The built-in manifests, the user's, then those in `engine_dirs`, sorted by id;
+/// of two with the same id the later one counts. The list, its strings and the
+/// text of a `diagnostic` are `arena`'s.
 pub fn load(
     gpa: std.mem.Allocator,
     arena: std.mem.Allocator,
@@ -39,6 +43,25 @@ pub fn load(
     return manifests.toOwnedSlice(arena);
 }
 
+/// Say on stderr why `load` failed, with the `diagnostic` it filled in.
+pub fn reportError(err: anyerror, diagnostic: manifest_mod.Diagnostic) void {
+    if (err != error.InvalidManifest) {
+        tty.diag("zzzbench: engine discovery failed: {s}\n", .{@errorName(err)});
+        return;
+    }
+    const problem: std.fmt.Alt(manifest_mod.Diagnostic, writeManifestProblem) = .{ .data = diagnostic };
+    tty.diag("zzzbench: invalid engine manifest {f}\n", .{problem});
+}
+
+/// `FILE:LINE: message (field)`, as far as each is known.
+fn writeManifestProblem(diagnostic: manifest_mod.Diagnostic, writer: *std.Io.Writer) std.Io.Writer.Error!void {
+    try writer.print("{f}", .{tty.safe(diagnostic.source)});
+    if (diagnostic.line > 0) try writer.print(":{d}", .{diagnostic.line});
+    try writer.print(": {s}", .{diagnostic.message()});
+    if (diagnostic.field.len > 0) try writer.print(" ({f})", .{tty.safe(diagnostic.field)});
+}
+
+/// The manifests compiled in, `arena`'s as `load` returns them.
 pub fn loadBuiltins(
     arena: std.mem.Allocator,
     diagnostic: *manifest_mod.Diagnostic,
@@ -50,21 +73,6 @@ pub fn loadBuiltins(
             try manifest_mod.parse(arena, file.source, file.text, diagnostic),
         );
     }
-    sort(manifests.items);
-    return manifests.toOwnedSlice(arena);
-}
-
-pub fn merge(
-    arena: std.mem.Allocator,
-    earlier: []const Manifest,
-    later: []const Manifest,
-) ![]const Manifest {
-    var manifests = try std.ArrayListUnmanaged(Manifest).initCapacity(
-        arena,
-        earlier.len + later.len,
-    );
-    try manifests.appendSlice(arena, earlier);
-    for (later) |manifest| try put(arena, &manifests, manifest);
     sort(manifests.items);
     return manifests.toOwnedSlice(arena);
 }
@@ -174,15 +182,15 @@ pub fn writeTable(writer: *std.Io.Writer, manifests: []const Manifest) !void {
         "ID              LABEL             PARSER              MODE       HOST  ANDROID  LINUX  SOURCE\n",
     );
     for (manifests) |manifest| {
-        try writer.print("{s: <15} {s: <17} {s: <19} {s: <10} {s: <5} {s: <8} {s: <6} {s}\n", .{
+        try writer.print("{s: <15} {f} {s: <19} {s: <10} {s: <5} {s: <8} {s: <6} {f}\n", .{
             manifest.id,
-            manifest.label,
+            tty.column(manifest.label, 17),
             manifest.parser.label(),
             @tagName(manifest.fidelity),
             yesNo(manifest.available(.host)),
             yesNo(manifest.available(.android)),
             yesNo(manifest.available(.linux)),
-            manifest.source,
+            tty.safe(manifest.source),
         });
     }
 }
@@ -241,7 +249,6 @@ test "a later manifest replaces an earlier id without changing sort order" {
     const arena = arena_state.allocator();
     var diagnostic: manifest_mod.Diagnostic = .{};
 
-    const builtins = try loadBuiltins(arena, &diagnostic);
     const override = try manifest_mod.parse(arena, "/override/zzz.toml",
         \\schema = 1
         \\id = "zzz"
@@ -251,15 +258,39 @@ test "a later manifest replaces an earlier id without changing sort order" {
         \\bin.host = "/tmp/zzz"
         \\argv = ["{bin}", "bench-run", "{model}", "--protocol", "1", "--report-binary"]
     , &diagnostic);
-    const merged = try merge(arena, builtins, &.{override});
+    var manifests: std.ArrayListUnmanaged(Manifest) = .empty;
+    try manifests.appendSlice(arena, try loadBuiltins(arena, &diagnostic));
+    try put(arena, &manifests, override);
+    sort(manifests.items);
 
     // An override replaces its id in place; it never adds a row.
-    try std.testing.expectEqual(builtin_files.len, merged.len);
-    try std.testing.expectEqualStrings("llamacpp", merged[0].id);
+    try std.testing.expectEqual(builtin_files.len, manifests.items.len);
+    try std.testing.expectEqualStrings("llamacpp", manifests.items[0].id);
     // `zzz` sorts last among the builtins, and an override keeps that
     // position rather than jumping the list.
-    try std.testing.expectEqualStrings("zzz local", merged[merged.len - 1].label);
-    try std.testing.expectEqualStrings("/override/zzz.toml", merged[merged.len - 1].source);
+    try std.testing.expectEqualStrings("zzz local", manifests.items[manifests.items.len - 1].label);
+    try std.testing.expectEqualStrings("/override/zzz.toml", manifests.items[manifests.items.len - 1].source);
+}
+
+test "a manifest's label and path cannot drive the terminal from the table, nor bend it" {
+    const text = "schema = 1\nid = \"extra\"\nlabel = \"\u{9b}2JExtra\\nzzz\"\n" ++
+        \\parser = "zzz-binary"
+        \\fidelity = "streaming"
+        \\bin.host = "/tmp/extra"
+        \\argv = ["{bin}", "{model}"]
+    ;
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    var diagnostic: manifest_mod.Diagnostic = .{};
+    const manifest = try manifest_mod.parse(arena_state.allocator(), "/engines/\x1b[31mextra.toml", text, &diagnostic);
+    var buffer: [512]u8 = undefined;
+    var writer: std.Io.Writer = .fixed(&buffer);
+    try writeTable(&writer, &.{manifest});
+    try std.testing.expectEqualStrings(
+        \\ID              LABEL             PARSER              MODE       HOST  ANDROID  LINUX  SOURCE
+        \\extra           ?2JExtra?zzz      zzz-binary          streaming  yes   no       no     /engines/?[31mextra.toml
+        \\
+    , writer.buffered());
 }
 
 test "JSON listing exposes parser platform availability and source" {

@@ -10,6 +10,7 @@ const time = @import("time_compat");
 const tui = @import("tuiz");
 
 const StandIn = @import("stand_in.zig").StandIn;
+const tty = @import("tty.zig");
 
 /// How long a question to a device or a local tool may take. adb, devicectl,
 /// lsof and ps answer in moments; one that has not by then is wedged.
@@ -121,10 +122,12 @@ pub fn end(child: *std.process.Child, io: std.Io, grace_ms: u32) !void {
 pub fn cleanup(child: *std.process.Child, io: std.Io) void {
     end(child, io, 200) catch |err| {
         cleanup_unverified.store(true, .release);
-        std.debug.print("zzzbench: a child process could not be ended: {s}\n", .{@errorName(err)});
+        tty.diag("zzzbench: a child process could not be ended: {s}\n", .{@errorName(err)});
     };
 }
 
+/// What a child wrote and how it ended. `deinit` frees the streams, with the
+/// allocator they were collected with.
 pub const Output = struct {
     term: std.process.Child.Term,
     stdout: []u8,
@@ -257,7 +260,7 @@ pub fn reportTimeout(argv: []const []const u8, timeout_ms: u32) void {
     var buf: [512]u8 = undefined;
     var line: std.Io.Writer = .fixed(&buf);
     writeTimeout(&line, argv, timeout_ms) catch {};
-    std.debug.print("{s}", .{line.buffered()});
+    tty.diag("{s}", .{line.buffered()});
 }
 
 /// The line `reportTimeout` prints. A device chose part of `argv`, so it is
@@ -267,14 +270,19 @@ pub fn writeTimeout(writer: *std.Io.Writer, argv: []const []const u8, timeout_ms
     try writer.print("zzzbench: `{s}` did not answer within {d} s\n", .{ commandLine(&buf, argv), timeout_ms / std.time.ms_per_s });
 }
 
-/// `argv` joined by spaces, sanitized, as much of it as fits.
+/// `argv` joined by spaces, sanitized, in `buf`, which the result borrows. One
+/// too long for it ends in " ...".
 fn commandLine(buf: []u8, argv: []const []const u8) []const u8 {
-    var line_buf: [256]u8 = undefined;
-    var line: std.Io.Writer = .fixed(&line_buf);
+    const cut = " ...";
+    var line: std.Io.Writer = .fixed(buf[0 .. buf.len - cut.len]);
     for (argv, 0..) |arg, i| {
-        line.print("{s}{s}", .{ if (i > 0) " " else "", arg }) catch break;
+        line.print("{s}{f}", .{ if (i > 0) " " else "", tty.safe(arg) }) catch {
+            const shown = tui.cell.trimPartialCodepoint(line.buffered()).len;
+            @memcpy(buf[shown..][0..cut.len], cut);
+            return buf[0 .. shown + cut.len];
+        };
     }
-    return tui.sanitize.into(buf, line.buffered());
+    return line.buffered();
 }
 
 /// Both of `child`'s output streams to their end or its exit, whichever is
@@ -837,9 +845,12 @@ test "a command that ran out of time is named without what a device put in it" {
     var buf: [256]u8 = undefined;
     try std.testing.expectEqualStrings("adb -s bad?[2Jserial shell uname -m", commandLine(&buf, &.{ "adb", "-s", "bad\x1b[2Jserial", "shell", "uname", "-m" }));
     try std.testing.expectEqualStrings("tool", commandLine(&buf, &.{"tool"}));
-    // As much as fits, and no more.
+    // As much as fits, and no more, which shows.
     const long: [300]u8 = @splat('x');
     try std.testing.expectEqual(@as(usize, 256), commandLine(&buf, &.{ "tool", &long }).len);
+    try std.testing.expectEqualStrings("tool xxx", commandLine(buf[0..12], &.{ "tool", "xxx" }));
+    try std.testing.expectEqualStrings("tool xxx ...", commandLine(buf[0..12], &.{ "tool", "xxxx" }));
+    try std.testing.expectEqualStrings("tool xx ...", commandLine(buf[0..12], &.{ "tool", "xx°C" }));
     var line_buf: [512]u8 = undefined;
     var line: std.Io.Writer = .fixed(&line_buf);
     try writeTimeout(&line, &.{ "adb", "devices", "-l" }, query_timeout_ms);

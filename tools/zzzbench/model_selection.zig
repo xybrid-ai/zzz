@@ -39,8 +39,9 @@ pub const Selection = struct {
     requested: ?SelectedModel = null,
     /// What the session runs, on every device it was chosen for. It stays until
     /// `apply` puts another in its place, because these may point into it: the
-    /// session's `model_paths`, `engine_model`, `fallback_model_name` and
-    /// `engine.model`, and the paths of a device set about to replace its own.
+    /// session's `devices.model_paths`, `host_run.engine_model`,
+    /// `fallback_model_name` and `engine.model`, and the paths of a device set
+    /// about to replace its own.
     applied: ?SelectedModel = null,
 
     /// The latest choice, whether or not every device has it. Its strings are

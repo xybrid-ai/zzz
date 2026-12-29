@@ -210,51 +210,6 @@ pub fn close(fd: fd_t) void {
     _ = std.c.close(fd);
 }
 
-/// Remove a filesystem path. Used to clear a stale Unix-domain socket
-/// node before re-binding (the listener path must not already exist).
-/// `std.fs.deleteFileAbsolute` was removed in 0.16; this is the raw
-/// `unlink(2)` equivalent. Errors are intentionally swallowed by the
-/// single caller (a missing path is the common, fine case).
-pub fn unlink(path: []const u8) void {
-    var buf: [std.fs.max_path_bytes]u8 = undefined;
-    if (path.len >= buf.len) return;
-    @memcpy(buf[0..path.len], path);
-    buf[path.len] = 0;
-    const z: [*:0]const u8 = @ptrCast(&buf);
-    if (is_linux) {
-        _ = linux.unlink(z);
-        return;
-    }
-    _ = std.c.unlink(z);
-}
-
-/// Read an absolute-path file into `buf`, returning the filled slice or
-/// `null` on any error. Loops `readStreaming` to fill the buffer (a
-/// single read can be short). Used by the Linux sysfs sampler for small
-/// `/proc` and `/sys` files. `std.fs.openFileAbsolute` + `readAll` were
-/// removed/reworked in 0.16; this wrapper provides a bounded read.
-pub fn readFileAbsolute(io: std.Io, path: []const u8, buf: []u8) ?[]u8 {
-    const file = std.Io.Dir.openFileAbsolute(io, path, .{}) catch return null;
-    defer file.close(io);
-    var total: usize = 0;
-    while (total < buf.len) {
-        // readStreaming signals EOF by *throwing* `error.EndOfStream`
-        // (not by returning 0) — see std.Io.File.ReadStreamingError. EOF
-        // is the normal terminator here, so break and return what we
-        // read; any OTHER error is a genuine failure, so return null and
-        // let the caller skip the sample. (An earlier `catch return null`
-        // mistook EOF for failure and discarded every fully-read /proc
-        // and /sys file, blanking all on-device telemetry.)
-        const n = file.readStreaming(io, &.{buf[total..]}) catch |e| switch (e) {
-            error.EndOfStream => break,
-            else => return null,
-        };
-        if (n == 0) break;
-        total += n;
-    }
-    return buf[0..total];
-}
-
 /// Set `O_NONBLOCK` on `fd` via `fcntl`. Used by the engine-stdout pipe
 /// in zzzprobe and the Darwin `accept` path above.
 pub fn setNonBlocking(fd: fd_t) Error!void {

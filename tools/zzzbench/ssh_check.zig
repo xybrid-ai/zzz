@@ -1,7 +1,6 @@
 //! The SSH lifecycle diagnostic. Remote mutations are confined to a randomly
 //! named, owner-marked directory; every signal checks a recorded process birth.
 const std = @import("std");
-const tui = @import("tuiz");
 const net = @import("net_compat");
 const contract = @import("engine_contract");
 const transport = @import("ssh_transport.zig");
@@ -13,6 +12,7 @@ const worker = @import("ssh_check_worker.zig");
 const stop = @import("ssh_check_stop.zig");
 const bundle = @import("bundle.zig");
 const store = @import("ssh_store.zig");
+const tty = @import("tty.zig");
 
 /// On top of each production limit: observing the host over a fresh SSH
 /// connection, and ordinary scheduling on the test LAN.
@@ -104,10 +104,9 @@ const Context = struct {
         if (result.sshFailure()) |failure| {
             // Keep OpenSSH's explanation (for example an unsupported option)
             // on stderr while stdout remains the structured report.
-            var line_buf: [160]u8 = undefined;
             const stderr = std.mem.trim(u8, result.stderr, " \t\r\n");
             const last = if (std.mem.lastIndexOfScalar(u8, stderr, '\n')) |at| stderr[at + 1 ..] else stderr;
-            std.debug.print("zzzbench ssh check: {s}: {s}\n", .{ self.host, tui.sanitize.into(&line_buf, last) });
+            tty.diag("zzzbench ssh check: {f}: {f}\n", .{ tty.safe(self.host), tty.quoted(last, 160) });
             return switch (failure) {
                 .auth, .password => error.SshAuthenticationFailed,
                 .new_host_key, .host_key_changed => error.SshHostKeyFailed,
@@ -170,14 +169,16 @@ pub fn run(init: std.process.Init, host: []const u8, json: bool) !u8 {
     } else true;
     report.cleanup_verified = remote_clean and cases_clean and !process.cleanup_unverified.load(.acquire);
     report.interrupted = stop.interrupted.load(.acquire);
-    var output: std.Io.Writer.Allocating = .init(init.gpa);
-    defer output.deinit();
-    report.write(&output.writer, json) catch |err| switch (err) {
-        // The only way growing memory fails to take a write.
-        error.WriteFailed => return error.OutOfMemory,
-    };
-    try std.Io.File.stdout().writeStreamingAll(init.io, output.written());
+    try print(init.io, report, json);
     return report.exitCode();
+}
+
+/// Fails with what kept stdout from taking the report, such as a full disk.
+fn print(io: std.Io, report: reports.Report, json: bool) std.Io.File.Writer.Error!void {
+    var buffer: [4096]u8 = undefined;
+    var stdout = tty.output(io, &buffer);
+    report.write(&stdout.interface, json) catch return stdout.err.?;
+    stdout.interface.flush() catch return stdout.err.?;
 }
 
 fn perform(ctx: Context, env: *const std.process.Environ.Map, report: *reports.Report, rows: *std.ArrayList(reports.Case)) !void {
@@ -225,7 +226,7 @@ fn perform(ctx: Context, env: *const std.process.Environ.Map, report: *reports.R
             row.detail = if (row.local_cleanup_verified) "remote cleanup could not be verified" else "local worker or SSH cleanup could not be verified";
         }
         try rows.append(ctx.arena, row);
-        std.debug.print("zzzbench ssh check: {s}: {s} {s}\n", .{ spec.id, @tagName(row.status), row.detail });
+        tty.diag("zzzbench ssh check: {s}: {s} {f}\n", .{ spec.id, @tagName(row.status), tty.safe(row.detail) });
         if (prerequisite) |err| return err;
     }
 }
@@ -604,6 +605,15 @@ test "repeated connections fail for remote survivors despite successful local cl
     try std.testing.expect(std.mem.startsWith(u8, row.detail, "repeat 1:"));
     try std.testing.expect(std.mem.indexOf(u8, row.processes_before, "child 42 42 101 S") != null);
     try std.testing.expect(std.mem.indexOf(u8, row.processes_at_assertion, "child 42 42 101 S") != null);
+}
+
+test "a report that cannot be written fails with the disk's reason, not a connection's" {
+    const io = @import("failing_io.zig").write(error.NoSpaceLeft);
+    // Within the writer's buffer, and past it.
+    inline for (.{ "x", "x" ** 8192 }) |detail| {
+        const report: reports.Report = .{ .host = "pi", .cases = &.{.{ .id = "close", .status = .pass, .detail = detail }} };
+        for ([_]bool{ false, true }) |json| try std.testing.expectError(error.NoSpaceLeft, print(io, report, json));
+    }
 }
 
 test "a control command that cannot be built for want of memory says so" {

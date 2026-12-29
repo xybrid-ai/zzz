@@ -21,7 +21,8 @@ pub const ResolveOptions = struct {
 /// text, none of it shared with the manifest or the options.
 pub const Command = struct {
     argv: []const []const u8,
-    environment: []const manifest_mod.EnvironmentEntry,
+    /// `KEY=VALUE`, as the request carries them.
+    environment: []const []const u8,
 };
 
 /// Bytes the request puts before each argument and environment entry.
@@ -77,10 +78,9 @@ pub fn resolve(
     if (use_prompt) try expansion.appendArguments(&arguments, manifest.argv_prompt);
     if (use_kernel) try expansion.appendArguments(&arguments, manifest.argv_kernel);
 
-    const environment = try arena.alloc(manifest_mod.EnvironmentEntry, source_environment.len);
+    const environment = try arena.alloc([]const u8, source_environment.len);
     for (source_environment, environment) |source, *entry| {
-        const item = try expansion.item(source.key, source.value);
-        entry.* = .{ .key = item[0..source.key.len], .value = item[source.key.len + 1 ..] };
+        entry.* = try expansion.item(source.key, source.value);
     }
     return .{ .argv = arguments.items, .environment = environment };
 }
@@ -262,23 +262,19 @@ fn parseFixture(arena: std.mem.Allocator, comptime fields: []const u8) !manifest
 
 /// The request that carries `command`, as the probe reads it.
 fn encodeRequest(arena: std.mem.Allocator, command: Command) ![]const u8 {
-    const environment = try arena.alloc([]const u8, command.environment.len);
-    for (command.environment, environment) |entry, *item| {
-        item.* = try std.fmt.allocPrint(arena, "{s}={s}", .{ entry.key, entry.value });
-    }
     const frame = try arena.alloc(u8, proto.max_frame_bytes);
     return proto.ExecRequest.encode(frame, .{
         .run_id = 1,
         .timeout_ms = 1,
         .argv = command.argv,
-        .env = environment,
+        .env = command.environment,
     });
 }
 
 fn expectCommand(
     command: Command,
     argv: []const []const u8,
-    environment: []const manifest_mod.EnvironmentEntry,
+    environment: []const []const u8,
 ) !void {
     try std.testing.expectEqualDeep(argv, command.argv);
     try std.testing.expectEqualDeep(environment, command.environment);
@@ -350,14 +346,14 @@ test "built-in manifests resolve to their documented commands" {
         "128",                                      "-t",  "6",
         "-r",                                       "1",   "-o",
         "json",
-    }, &.{.{ .key = "LD_LIBRARY_PATH", .value = "/data/local/tmp/llamacpp/lib" }});
+    }, &.{"LD_LIBRARY_PATH=/data/local/tmp/llamacpp/lib"});
     try expectCommand(try resolve(arena, llamacpp, linux), &.{
         "/srv/bench/llamacpp/bin/llama-bench", "-m",  "/srv/bench/example.gguf",
         "-p",                                  "512", "-n",
         "128",                                 "-t",  "6",
         "-r",                                  "1",   "-o",
         "json",
-    }, &.{.{ .key = "LD_LIBRARY_PATH", .value = "/srv/bench/llamacpp/bin" }});
+    }, &.{"LD_LIBRARY_PATH=/srv/bench/llamacpp/bin"});
 
     const depth = try manifest_mod.parse(arena, "llamacpp-depth.toml", @embedFile("engines/llamacpp-depth.toml"), &diagnostic);
     try expectCommand(try resolve(arena, depth, host), &.{
@@ -373,14 +369,14 @@ test "built-in manifests resolve to their documented commands" {
         "128",                                      "-t",  "6",
         "-d",                                       "512", "-r",
         "1",                                        "-o",  "json",
-    }, &.{.{ .key = "LD_LIBRARY_PATH", .value = "/data/local/tmp/llamacpp/lib" }});
+    }, &.{"LD_LIBRARY_PATH=/data/local/tmp/llamacpp/lib"});
     try expectCommand(try resolve(arena, depth, linux), &.{
         "/srv/bench/llamacpp/bin/llama-bench", "-m",  "/srv/bench/example.gguf",
         "-p",                                  "512", "-n",
         "128",                                 "-t",  "6",
         "-d",                                  "512", "-r",
         "1",                                   "-o",  "json",
-    }, &.{.{ .key = "LD_LIBRARY_PATH", .value = "/srv/bench/llamacpp/bin" }});
+    }, &.{"LD_LIBRARY_PATH=/srv/bench/llamacpp/bin"});
 }
 
 test "every placeholder expands wherever it stands in a template" {
@@ -400,8 +396,8 @@ test "every placeholder expands wherever it stands in a template" {
         .n_generate = std.math.maxInt(u32),
         .workspace = "/w",
     }), &.{ "/w/fixture", "mm", "a1b0c4294967295d", "", "=auto", "/w/x" }, &.{
-        .{ .key = "FIXTURE_ALL", .value = "/w/fixture:1:auto" },
-        .{ .key = "FIXTURE_EMPTY", .value = "" },
+        "FIXTURE_ALL=/w/fixture:1:auto",
+        "FIXTURE_EMPTY=",
     });
 }
 
@@ -429,7 +425,7 @@ test "a command that outgrows the request is refused before it is allocated" {
         errdefer std.debug.print("in case {d}\n", .{index});
         var counting: std.testing.FailingAllocator = .init(arena, .{});
         try std.testing.expectError(error.CommandTooLarge, resolve(counting.allocator(), manifest, options));
-        const item_slices = 3 * @sizeOf([]const u8) + @sizeOf(manifest_mod.EnvironmentEntry);
+        const item_slices = 4 * @sizeOf([]const u8);
         try std.testing.expect(counting.allocated_bytes <= item_slices + proto.ExecRequest.max_payload);
     }
 }
@@ -566,13 +562,14 @@ test "a command resolves up to the argument and environment counts a request can
     try std.testing.expectError(error.CommandTooLarge, resolve(arena, manifest, options));
 
     const arguments: [33][]const u8 = @splat("x");
+    const entries: [17][]const u8 = @splat("A=1");
     try std.testing.expectError(error.InvalidExecRequest, encodeRequest(arena, .{
         .argv = &arguments,
         .environment = &.{},
     }));
     try std.testing.expectError(error.InvalidExecRequest, encodeRequest(arena, .{
         .argv = command.argv,
-        .environment = &environment,
+        .environment = &entries,
     }));
 }
 
@@ -586,7 +583,7 @@ fn resolveEveryPart(arena: std.mem.Allocator, manifest: manifest_mod.Manifest) !
         .kernel = "sdot",
     });
     try expectCommand(command, &.{ "/h/w/fixture", "4", "p", "sdot" }, &.{
-        .{ .key = "FIXTURE_DIR", .value = "w" },
+        "FIXTURE_DIR=w",
     });
 }
 

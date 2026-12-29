@@ -19,7 +19,8 @@ const cli = @import("../cli.zig");
 const credit_mod = @import("credit.zig");
 const engine_mod = @import("../engine.zig");
 const test_marks = @import("test_marks.zig");
-const Peer = @import("../peer.zig").Peer;
+const peer_mod = @import("../peer.zig");
+const Peer = peer_mod.Peer;
 const Series = @import("../series.zig").Series;
 const tty = @import("../tty.zig");
 const wire = @import("../wire.zig");
@@ -701,7 +702,7 @@ pub fn goldenFrames(out: *std.Io.Writer) !void {
     fillName(&hello.model_name, "Sample-8B-Q4_0");
     hello.has_engine = 1;
 
-    var tok = Series{ .floor = tok_floor_for_golden };
+    var tok = Series{ .floor = peer_mod.tok_floor };
     for (0..47) |i| tok.push(6.0 + @as(f32, @floatFromInt(i % 13)) * 0.9);
     // The two lanes on one clock: load throughout, decode only for
     // the second half, so the golden pins both a filled lane and one
@@ -891,12 +892,6 @@ const golden_peers = blk: {
     break :blk [_]Peer{ engine_peer, telemetry_peer };
 };
 
-/// Matches the event loop's tok/s normaliser floor. Duplicated rather
-/// than imported to keep the fixture independent of main.zig; the
-/// fill mode is duplicated for the same reason, and matters more —
-/// both histories draw into the same slot, so they must agree.
-const tok_floor_for_golden: f32 = 20;
-
 fn fillName(dst: []u8, s: []const u8) void {
     @memset(dst, 0);
     @memcpy(dst[0..s.len], s);
@@ -1012,7 +1007,7 @@ test "tall viewport stays within the fixed frame buffer" {
     fillName(&hello.device_name, "Pixel");
 
     const frame = proto.sentinelFrame(1);
-    var tok = Series{ .floor = tok_floor_for_golden };
+    var tok = Series{ .floor = peer_mod.tok_floor };
     var tok_lane = Series{};
     var prime_lane = Series{};
     for (0..120) |i| {
@@ -1242,7 +1237,7 @@ fn sweepViewport(viewport: usize, exhaustive: bool) !usize {
     fillName(&hello.soc_name, "SOC001");
 
     const frame = proto.sentinelFrame(12 * std.time.ns_per_s);
-    var tok = Series{ .floor = tok_floor_for_golden };
+    var tok = Series{ .floor = peer_mod.tok_floor };
     var tok_lane = Series{};
     var prime_lane = Series{};
     for (0..120) |i| {

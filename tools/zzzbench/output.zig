@@ -42,12 +42,9 @@ pub const Output = struct {
         self.complete = false;
     }
 
+    /// Borrows `self`; the next `push` or `reset` changes it.
     pub fn slice(self: *const Output) []const u8 {
         return self.buf[0..self.len];
-    }
-
-    pub fn isEmpty(self: *const Output) bool {
-        return self.len == 0;
     }
 
     /// Fold one wire chunk in. Returns true when something a reader
@@ -152,7 +149,7 @@ test "reset clears the run, not just the bytes" {
     _ = out.push(chunkOf(0, "old run", true));
     out.reset();
 
-    try std.testing.expect(out.isEmpty());
+    try std.testing.expectEqualStrings("", out.slice());
     try std.testing.expect(!out.complete);
     try std.testing.expectEqual(@as(u32, 0), out.next_seq);
 

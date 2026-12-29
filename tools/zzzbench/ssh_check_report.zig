@@ -1,6 +1,7 @@
 //! Stable diagnostic output. A repaired failure stays a failure.
 const std = @import("std");
 const transport = @import("ssh_transport.zig");
+const tty = @import("tty.zig");
 
 pub const Status = enum { pass, fail, skipped, inconclusive };
 pub const Case = struct {
@@ -27,6 +28,7 @@ pub const limits = [_][]const u8{
     "Remote PID/start-time checks and signals are not atomic; PID reuse between them remains possible.",
 };
 
+/// One `ssh-check`. Its strings and `cases` are borrowed from that run.
 pub const Report = struct {
     schema_version: u32 = 1,
     host: []const u8,
@@ -68,11 +70,11 @@ pub const Report = struct {
             try stringify.write(self);
             return writer.writeByte('\n');
         }
-        try writer.print("SSH lifecycle check: {s}\n", .{self.host});
-        if (self.prerequisite_error.len > 0) try writer.print("ERROR {s}\n", .{self.prerequisite_error});
-        for (self.cases) |case| try writer.print("{s}: {s} ({d} ms) {s}\n", .{ @tagName(case.status), case.id, case.elapsed_ms, case.detail });
+        try writer.print("SSH lifecycle check: {f}\n", .{tty.safe(self.host)});
+        if (self.prerequisite_error.len > 0) try writer.print("ERROR {f}\n", .{tty.safe(self.prerequisite_error)});
+        for (self.cases) |case| try writer.print("{s}: {s} ({d} ms) {f}\n", .{ @tagName(case.status), case.id, case.elapsed_ms, tty.safe(case.detail) });
         try writer.print("Cleanup: {s}\n", .{if (self.cleanup_verified) "verified" else "unverified"});
-        if (!self.cleanup_verified and self.directory.len > 0) try writer.print("Retained check directory: {s}\n", .{self.directory});
+        if (!self.cleanup_verified and self.directory.len > 0) try writer.print("Retained check directory: {f}\n", .{tty.safe(self.directory)});
         if (!self.cleanup_verified) try writer.print("Recovery ownership token: {s}\n", .{self.run_token});
         for (self.limitations) |limit| try writer.print("Limit: {s}\n", .{limit});
     }
@@ -100,4 +102,27 @@ test "JSON reports round trip hostile host and diagnostic strings" {
     defer parsed.deinit();
     try std.testing.expectEqualStrings(report.host, parsed.value.host);
     try std.testing.expectEqualStrings(report.prerequisite_error, parsed.value.prerequisite_error);
+}
+
+test "a host's words cannot drive the terminal from the report, nor add a line to it" {
+    var buf: [2048]u8 = undefined;
+    var writer: std.Io.Writer = .fixed(&buf);
+    const report: Report = .{
+        .host = "pi\u{9b}2J",
+        .prerequisite_error = "bad\nreply",
+        .directory = "/tmp/\u{9b}31m",
+        .run_token = "token",
+        .cases = &.{.{ .id = "close", .status = .fail, .detail = "ps: \x1b[2J\npass: close" }},
+        .limitations = &.{},
+    };
+    try report.write(&writer, false);
+    try std.testing.expectEqualStrings(
+        \\SSH lifecycle check: pi?2J
+        \\ERROR bad?reply
+        \\fail: close (0 ms) ps: ?[2J?pass: close
+        \\Cleanup: unverified
+        \\Retained check directory: /tmp/?31m
+        \\Recovery ownership token: token
+        \\
+    , writer.buffered());
 }

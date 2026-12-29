@@ -42,10 +42,6 @@ pub const Sample = struct {
     pub fn any(self: Sample) bool {
         return self.prefill_tps != null or self.decode_tps != null;
     }
-
-    pub fn both(self: Sample) bool {
-        return self.prefill_tps != null and self.decode_tps != null;
-    }
 };
 
 comptime {

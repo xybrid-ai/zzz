@@ -66,6 +66,7 @@ pub const Progress = struct {
         self.* = .{ .requested = true, .tokens_total = tokens_total };
     }
 
+    /// What the run is doing, for the screen. Static.
     pub fn activityLabel(self: Progress) []const u8 {
         if (!self.have_report) return "starting";
         return if (self.phase == phase_prefill) "prefill" else "decoding";
@@ -159,12 +160,7 @@ pub const Progress = struct {
         return @as(f64, @floatFromInt(self.elapsed_ns)) / std.time.ns_per_s;
     }
 
-    /// The run's target token count, for a progress bar's denominator.
-    pub fn tokenCount(self: Progress) u32 {
-        return if (self.tokens_total > 0) self.tokens_total else self.token_index;
-    }
-
-    /// Tokens actually produced. Distinct from `tokenCount`, which is
+    /// Tokens actually produced. Distinct from `tokens_total`, which is
     /// the target: mid-run they differ by everything still to come,
     /// and even at the end they differ if the engine stopped on EOS.
     /// This is the numerator behind `decode_tok_s`, so it is the one
@@ -329,7 +325,8 @@ pub const Runner = struct {
 
     /// Everything captured from the engine's stderr so far. Under
     /// `--report-binary` the engine's whole human banner lands here,
-    /// which is what makes its build mode readable.
+    /// which is what makes its build mode readable. Borrows `self`, as
+    /// the two below do, until the next `start`.
     pub fn stderrText(self: *const Runner) []const u8 {
         return self.stderr_buf[0..self.stderr_len];
     }
@@ -389,6 +386,7 @@ pub const TierMismatch = struct {
     built: bundle.Tier,
     host: bundle.Tier,
 
+    /// Why that engine cannot be used here. Static.
     pub fn reason(self: TierMismatch) []const u8 {
         return if (@intFromEnum(self.built) < @intFromEnum(self.host))
             "its feature guard would refuse every run"
@@ -434,7 +432,8 @@ pub const setup_hint = "no zzz engine found — pass --engine-bin PATH or set ZZ
 /// Prefer the runner supplied by the build launcher, then an installed
 /// sibling, then this workspace's installed runner. Zig launches build
 /// artifacts out of separate cache directories, so argv[0] alone is not
-/// enough. Explicit --engine-bin is handled by the caller first.
+/// enough. Explicit --engine-bin is handled by the caller first. The path is
+/// written to `buf`, and borrows it.
 pub fn defaultBin(io: std.Io, argv0: []const u8, workspace: []const u8, bundled: ?[]const u8, buf: []u8) ?[]const u8 {
     if (bundled) |path| {
         return runnerAt(io, buf, "{s}", .{path});

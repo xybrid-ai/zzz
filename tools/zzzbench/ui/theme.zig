@@ -8,6 +8,8 @@
 
 const tui = @import("tuiz");
 
+const viewport = @import("../viewport.zig");
+
 pub const bold = tui.color.bold;
 pub const reset = tui.color.reset;
 
@@ -96,17 +98,11 @@ pub const heat_ramp = tui.Ramp{ .stops = &.{
 pub const memory_fill = tui.Rgb.hex("#38bdf8");
 pub const memory_fill_idle = tui.Rgb.hex("#1f5561");
 
-/// Ink for synthetic monochrome renderer fixtures.
-pub const logo_ink = tui.Rgb.hex("#a855f7");
-
 /// Unfilled meter remainder: faint dots, so a near-zero reading still
 /// shows the slot it could fill.
 pub const meter_track = tui.meter.Track{ .glyph = "·", .sgr = faint };
 
-/// Outer gutter approximating the mock's card padding. Every row
-/// starts this far in, and rules plus right-aligned content stop the
-/// same distance before the terminal edge.
-pub const margin: usize = 2;
+pub const margin = viewport.margin;
 pub const margin_pad = "  ";
 
 comptime {
@@ -116,13 +112,5 @@ comptime {
 /// Chrome colours handed to the canvas.
 pub const canvas_style = tui.Style{ .rule = rule, .label = label };
 
-/// Size limits for the open layout. The stacked header + hero + stats
-/// needs both a minimum width and a minimum height: below 20 rows the
-/// hero number and its chart can't coexist, so the bench bails to the
-/// too-small message rather than drawing a broken frame.
-pub const limits = tui.Limits{
-    .min_cols = 56,
-    .min_rows = 20,
-    .max_cols = 200,
-    .margin = margin,
-};
+pub const limits = viewport.limits;
+pub const rowWidth = viewport.rowWidth;

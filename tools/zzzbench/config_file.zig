@@ -13,7 +13,7 @@ const max_file_bytes = 1024 * 1024;
 const max_array_values = 256;
 
 /// What an error from this file says about config.toml, for a diagnostic that
-/// has already named the file or the key.
+/// has already named the file or the key. Static.
 pub fn describe(err: anyerror) []const u8 {
     return switch (err) {
         error.ConfigTooLarge => std.fmt.comptimePrint("larger than {d} KiB", .{max_file_bytes / 1024}),
@@ -45,11 +45,11 @@ pub fn read(
     };
 }
 
-/// The values of `key = ["a", "b"]`, each copied into `allocator`; empty
-/// when the key is absent, `error.ConfigListTooLong` past
-/// `max_array_values`. Comments between entries are legal TOML. A
-/// backslash is refused: escapes are not decoded, and a path read with its
-/// escape left in would name a different file.
+/// The values of `key = ["a", "b"]`. Caller owns the list and each value,
+/// none of which borrows `text`. Empty when the key is absent,
+/// `error.ConfigListTooLong` past `max_array_values`. Comments between
+/// entries are legal TOML. A backslash is refused: escapes are not decoded,
+/// and a path read with its escape left in would name a different file.
 pub fn stringArray(allocator: std.mem.Allocator, text: []const u8, key: []const u8) ![][]const u8 {
     const key_at = findKey(text, key) orelse return &.{};
     const after_key = std.mem.trimStart(u8, text[key_at + key.len ..], " \t");

@@ -165,6 +165,8 @@ fn serve(io: std.Io, session: Session, mode: Mode) !void {
     }
 }
 
+/// One line of what the worker tells the check that started it. Its stdout is
+/// that protocol, not a terminal, so nothing here goes through `tty`.
 fn line(io: std.Io, comptime fmt: []const u8, values: anytype) !void {
     var buf: [200]u8 = undefined;
     try std.Io.File.stdout().writeStreamingAll(io, try std.fmt.bufPrint(&buf, fmt, values));

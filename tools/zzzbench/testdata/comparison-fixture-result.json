@@ -1,0 +1,449 @@
+{
+  "run_id": 42,
+  "device": "test-device",
+  "model_path": "/tmp/test_model.gguf",
+  "model_sha256": "deadbeef",
+  "policy": {
+    "reps": 2,
+    "warmup": true,
+    "stat": "mean",
+    "threads": 4,
+    "n_prompt": 128,
+    "n_generate": 32,
+    "timeout_ms": 300000
+  },
+  "conditions": "linux",
+  "baseline": "zzz",
+  "engines": [
+    {
+      "id": "zzz",
+      "label": "zzz",
+      "fidelity": "streaming",
+      "complete": true,
+      "prefill_tps": 100,
+      "decode_tps": 20,
+      "prefill_ratio": 1,
+      "decode_ratio": 1,
+      "prefill_ratio_reason": null,
+      "decode_ratio_reason": null,
+      "prefill_stats": {
+        "count": 2,
+        "min": 90,
+        "max": 110,
+        "mean": 100,
+        "spread_pct": 20
+      },
+      "decode_stats": {
+        "count": 2,
+        "min": 20,
+        "max": 20,
+        "mean": 20,
+        "spread_pct": 0
+      },
+      "repetitions": [
+        {
+          "round": 0,
+          "measured": false,
+          "prefill_tps": 80,
+          "decode_tps": 18,
+          "prefill_work": {
+            "tokens": null,
+            "depth": null,
+            "threads": null,
+            "gpu_layers": null,
+            "samples": null,
+            "ambiguous": false
+          },
+          "decode_work": {
+            "tokens": null,
+            "depth": null,
+            "threads": null,
+            "gpu_layers": null,
+            "samples": null,
+            "ambiguous": false
+          },
+          "failure": "none",
+          "reason": "none",
+          "exit_code": 0,
+          "elapsed_ns": 0,
+          "stdout_bytes": 0,
+          "stderr_bytes": 0,
+          "telemetry": {
+            "samples": 0,
+            "soc_temp_mc": null,
+            "power_mw": null,
+            "throttled": false,
+            "firmware": null,
+            "swap": null
+          },
+          "process_metrics": null
+        },
+        {
+          "round": 1,
+          "measured": true,
+          "prefill_tps": 90,
+          "decode_tps": 20,
+          "prefill_work": {
+            "tokens": null,
+            "depth": null,
+            "threads": null,
+            "gpu_layers": null,
+            "samples": null,
+            "ambiguous": false
+          },
+          "decode_work": {
+            "tokens": null,
+            "depth": null,
+            "threads": null,
+            "gpu_layers": null,
+            "samples": null,
+            "ambiguous": false
+          },
+          "failure": "none",
+          "reason": "none",
+          "exit_code": 0,
+          "elapsed_ns": 0,
+          "stdout_bytes": 0,
+          "stderr_bytes": 0,
+          "telemetry": {
+            "samples": 0,
+            "soc_temp_mc": null,
+            "power_mw": null,
+            "throttled": false,
+            "firmware": {
+              "samples": 4,
+              "unreadable": false,
+              "read_failed": false,
+              "throttle_now": "0x0",
+              "since_boot": null,
+              "arm_clock_mhz": null
+            },
+            "swap": {
+              "samples": 4,
+              "swapped_out": false,
+              "swapped_in": false
+            }
+          },
+          "process_metrics": {
+            "scope": "whole child process, including load and warm-up; CPU times sum across threads",
+            "usage": {
+              "user_ns": 1500000,
+              "system_ns": 250000,
+              "minor_faults": 12,
+              "major_faults": 3,
+              "max_rss_bytes": 4096
+            },
+            "frequency_residency": null
+          }
+        },
+        {
+          "round": 2,
+          "measured": true,
+          "prefill_tps": 110,
+          "decode_tps": 20,
+          "prefill_work": {
+            "tokens": null,
+            "depth": null,
+            "threads": null,
+            "gpu_layers": null,
+            "samples": null,
+            "ambiguous": false
+          },
+          "decode_work": {
+            "tokens": null,
+            "depth": null,
+            "threads": null,
+            "gpu_layers": null,
+            "samples": null,
+            "ambiguous": false
+          },
+          "failure": "none",
+          "reason": "none",
+          "exit_code": 0,
+          "elapsed_ns": 0,
+          "stdout_bytes": 0,
+          "stderr_bytes": 0,
+          "telemetry": {
+            "samples": 0,
+            "soc_temp_mc": null,
+            "power_mw": null,
+            "throttled": false,
+            "firmware": null,
+            "swap": null
+          },
+          "process_metrics": null
+        }
+      ]
+    },
+    {
+      "id": "llamacpp",
+      "label": "llama.cpp",
+      "fidelity": "summary",
+      "complete": true,
+      "prefill_tps": 50,
+      "decode_tps": 25,
+      "prefill_ratio": 0.5,
+      "decode_ratio": null,
+      "prefill_ratio_reason": null,
+      "decode_ratio_reason": "different starting depth",
+      "prefill_stats": {
+        "count": 2,
+        "min": 49,
+        "max": 51,
+        "mean": 50,
+        "spread_pct": 4
+      },
+      "decode_stats": {
+        "count": 2,
+        "min": 24,
+        "max": 26,
+        "mean": 25,
+        "spread_pct": 8
+      },
+      "repetitions": [
+        {
+          "round": 0,
+          "measured": false,
+          "prefill_tps": null,
+          "decode_tps": null,
+          "prefill_work": {
+            "tokens": null,
+            "depth": null,
+            "threads": null,
+            "gpu_layers": null,
+            "samples": null,
+            "ambiguous": false
+          },
+          "decode_work": {
+            "tokens": null,
+            "depth": null,
+            "threads": null,
+            "gpu_layers": null,
+            "samples": null,
+            "ambiguous": false
+          },
+          "failure": "timeout",
+          "reason": "timeout",
+          "exit_code": 137,
+          "elapsed_ns": 0,
+          "stdout_bytes": 0,
+          "stderr_bytes": 0,
+          "telemetry": {
+            "samples": 0,
+            "soc_temp_mc": null,
+            "power_mw": null,
+            "throttled": false,
+            "firmware": null,
+            "swap": null
+          },
+          "process_metrics": null
+        },
+        {
+          "round": 1,
+          "measured": true,
+          "prefill_tps": 49,
+          "decode_tps": 24,
+          "prefill_work": {
+            "tokens": null,
+            "depth": null,
+            "threads": null,
+            "gpu_layers": null,
+            "samples": null,
+            "ambiguous": false
+          },
+          "decode_work": {
+            "tokens": null,
+            "depth": null,
+            "threads": null,
+            "gpu_layers": null,
+            "samples": null,
+            "ambiguous": false
+          },
+          "failure": "none",
+          "reason": "none",
+          "exit_code": 0,
+          "elapsed_ns": 0,
+          "stdout_bytes": 0,
+          "stderr_bytes": 0,
+          "telemetry": {
+            "samples": 0,
+            "soc_temp_mc": null,
+            "power_mw": null,
+            "throttled": false,
+            "firmware": null,
+            "swap": null
+          },
+          "process_metrics": null
+        },
+        {
+          "round": 2,
+          "measured": true,
+          "prefill_tps": 51,
+          "decode_tps": 26,
+          "prefill_work": {
+            "tokens": null,
+            "depth": null,
+            "threads": null,
+            "gpu_layers": null,
+            "samples": null,
+            "ambiguous": false
+          },
+          "decode_work": {
+            "tokens": null,
+            "depth": null,
+            "threads": null,
+            "gpu_layers": null,
+            "samples": null,
+            "ambiguous": false
+          },
+          "failure": "none",
+          "reason": "none",
+          "exit_code": 0,
+          "elapsed_ns": 0,
+          "stdout_bytes": 0,
+          "stderr_bytes": 0,
+          "telemetry": {
+            "samples": 0,
+            "soc_temp_mc": null,
+            "power_mw": null,
+            "throttled": false,
+            "firmware": null,
+            "swap": null
+          },
+          "process_metrics": null
+        }
+      ]
+    },
+    {
+      "id": "other",
+      "label": "Other | engine",
+      "fidelity": "summary",
+      "complete": false,
+      "prefill_tps": null,
+      "decode_tps": null,
+      "prefill_ratio": null,
+      "decode_ratio": null,
+      "prefill_ratio_reason": null,
+      "decode_ratio_reason": null,
+      "prefill_stats": null,
+      "decode_stats": null,
+      "repetitions": [
+        {
+          "round": 0,
+          "measured": false,
+          "prefill_tps": null,
+          "decode_tps": null,
+          "prefill_work": {
+            "tokens": null,
+            "depth": null,
+            "threads": null,
+            "gpu_layers": null,
+            "samples": null,
+            "ambiguous": false
+          },
+          "decode_work": {
+            "tokens": null,
+            "depth": null,
+            "threads": null,
+            "gpu_layers": null,
+            "samples": null,
+            "ambiguous": false
+          },
+          "failure": "none",
+          "reason": "none",
+          "exit_code": 0,
+          "elapsed_ns": 0,
+          "stdout_bytes": 0,
+          "stderr_bytes": 0,
+          "telemetry": {
+            "samples": 0,
+            "soc_temp_mc": null,
+            "power_mw": null,
+            "throttled": false,
+            "firmware": null,
+            "swap": null
+          },
+          "process_metrics": null
+        },
+        {
+          "round": 1,
+          "measured": true,
+          "prefill_tps": 70,
+          "decode_tps": null,
+          "prefill_work": {
+            "tokens": null,
+            "depth": null,
+            "threads": null,
+            "gpu_layers": null,
+            "samples": null,
+            "ambiguous": false
+          },
+          "decode_work": {
+            "tokens": null,
+            "depth": null,
+            "threads": null,
+            "gpu_layers": null,
+            "samples": null,
+            "ambiguous": false
+          },
+          "failure": "conditions",
+          "reason": "pages swapped out",
+          "exit_code": 0,
+          "elapsed_ns": 0,
+          "stdout_bytes": 0,
+          "stderr_bytes": 0,
+          "telemetry": {
+            "samples": 0,
+            "soc_temp_mc": null,
+            "power_mw": null,
+            "throttled": false,
+            "firmware": null,
+            "swap": {
+              "samples": 4,
+              "swapped_out": true,
+              "swapped_in": false
+            }
+          },
+          "process_metrics": null
+        },
+        {
+          "round": 2,
+          "measured": true,
+          "prefill_tps": null,
+          "decode_tps": null,
+          "prefill_work": {
+            "tokens": null,
+            "depth": null,
+            "threads": null,
+            "gpu_layers": null,
+            "samples": null,
+            "ambiguous": false
+          },
+          "decode_work": {
+            "tokens": null,
+            "depth": null,
+            "threads": null,
+            "gpu_layers": null,
+            "samples": null,
+            "ambiguous": false
+          },
+          "failure": "nonzero_exit",
+          "reason": "none",
+          "exit_code": 7,
+          "elapsed_ns": 0,
+          "stdout_bytes": 0,
+          "stderr_bytes": 0,
+          "telemetry": {
+            "samples": 0,
+            "soc_temp_mc": null,
+            "power_mw": null,
+            "throttled": false,
+            "firmware": null,
+            "swap": null
+          },
+          "process_metrics": null
+        }
+      ]
+    }
+  ]
+}

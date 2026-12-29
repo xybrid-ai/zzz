@@ -80,6 +80,8 @@ pub fn run(environ: *const std.process.Environ.Map, args: []const []const u8) no
         if (std.mem.eql(u8, hint, "none")) std.process.exit(0);
     }
     const asked = classify(if (args.len > 1) args[1] else "");
+    // Not `tty.diag`: the ssh that asked passes this on, and the bench reads it
+    // there (`reported`).
     std.debug.print(marker ++ "{s}\n", .{@tagName(asked)});
     // OpenSSH starts its askpass program itself, so the parent is the ssh
     // that asked. Ended now, it sends nothing: an ssh whose askpass only

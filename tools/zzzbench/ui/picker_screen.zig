@@ -82,7 +82,7 @@ pub fn drawPicker(
 ) !void {
     var canvas = tui.Canvas.init(out, theme.margin, theme.canvas_style);
     try canvas.home();
-    try header(&canvas, "select model", v.content_w);
+    try header(&canvas, "select model");
 
     // The two leading spaces are the cursor marker's column, so the
     // header sits over the fields rather than two cells left of them.
@@ -205,7 +205,7 @@ pub fn renderCompareSearching() !void {
     var canvas = tui.Canvas.init(&out, theme.margin, theme.canvas_style);
     const v = view();
     try canvas.home();
-    if (!v.too_small) try header(&canvas, "compare devices", v.content_w);
+    if (!v.too_small) try header(&canvas, "compare devices");
     try canvas.writeRaw(theme.sub);
     const text = if (v.too_small) "Compare devices · Searching…" else theme.margin_pad ++ "Searching for connected devices…";
     try canvas.writeRaw(tui.cell.truncate(text, @as(usize, v.cols) -| 1));
@@ -224,7 +224,7 @@ pub fn renderComparePreparing(name: []const u8) !void {
 fn drawComparePreparing(name: []const u8, v: tui.Viewport, out: *std.Io.Writer) !void {
     var canvas = tui.Canvas.init(out, theme.margin, theme.canvas_style);
     try canvas.home();
-    if (!v.too_small) try header(&canvas, "compare devices", v.content_w);
+    if (!v.too_small) try header(&canvas, "compare devices");
     const width = if (v.too_small) @as(usize, v.cols) -| 1 else v.content_w;
     var safe: [512]u8 = undefined;
     var message: std.Io.Writer = .fixed(&canvas.scratch);
@@ -260,26 +260,6 @@ pub fn renderCompareDevices(list: DeviceList) !bool {
 }
 
 /// A device list with no group: every candidate on its own line.
-pub fn drawDevices(
-    candidates: []const device.Candidate,
-    selected: anytype,
-    cursor: usize,
-    v: tui.Viewport,
-    out: *std.Io.Writer,
-) !void {
-    try drawFlat(candidates, selected, cursor, v, out, false);
-}
-
-pub fn drawCompareDevices(
-    candidates: []const device.Candidate,
-    selected: anytype,
-    cursor: usize,
-    v: tui.Viewport,
-    out: *std.Io.Writer,
-) !void {
-    try drawFlat(candidates, selected, cursor, v, out, true);
-}
-
 fn drawFlat(
     candidates: []const device.Candidate,
     selected: anytype,
@@ -320,7 +300,7 @@ pub fn drawDeviceList(
         try canvas.writeRaw(theme.reset);
         return canvas.finish();
     }
-    try header(&canvas, if (comparison_mode) "compare devices" else "select devices", v.content_w);
+    try header(&canvas, if (comparison_mode) "compare devices" else "select devices");
     if (comparison_mode) try compareIntro(&canvas, list.candidates, v.content_w);
     const columns = DeviceColumns.fit(v.content_w);
     try deviceHead(&canvas, columns);
@@ -418,7 +398,8 @@ fn explain(list: DeviceList, buf: []u8) ?[]const u8 {
 }
 
 /// Why a device row reads as it does, when its state needs words: a login
-/// to come, a check in flight, a host the bundle cannot serve.
+/// to come, a check in flight, a host the bundle cannot serve. In `buf`, or
+/// part of the row itself.
 pub fn explainDevice(candidate: device.Candidate, buf: []u8) ?[]const u8 {
     const state = candidate.transport_state;
     const name = candidate.name;
@@ -648,7 +629,7 @@ pub fn drawParams(
 ) !void {
     var canvas = tui.Canvas.init(out, theme.margin, theme.canvas_style);
     try canvas.home();
-    try header(&canvas, "run params", v.content_w);
+    try header(&canvas, "run params");
 
     const columns = paramColumns(policies.len, v.content_w);
     const shown_devices = columns - 1;
@@ -798,18 +779,20 @@ const spinner = [_][]const u8{ "⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", 
 pub fn drawSync(status: model_sync.Status, v: tui.Viewport, out: *std.Io.Writer) !void {
     var canvas = tui.Canvas.init(out, theme.margin, theme.canvas_style);
     try canvas.home();
-    try header(&canvas, "syncing model", v.content_w);
+    try header(&canvas, "syncing model");
 
     var name: std.Io.Writer = .fixed(&canvas.scratch);
     try name.print("{s}{s}{s}", .{ theme.margin_pad, theme.text, theme.bold });
-    try tui.sanitize.write(&name, status.model);
+    const content_w = theme.rowWidth(v);
+    var text_buf: [512]u8 = undefined;
+    try name.writeAll(tty.fitted(&text_buf, status.model, content_w));
     try name.writeAll(theme.reset);
     if (status.device.len > 0) {
         try name.print(" {s}→ {s}", .{ theme.sep, theme.sub });
-        try tui.sanitize.write(&name, status.device);
+        try name.writeAll(tty.fitted(&text_buf, status.device, content_w));
         try name.writeAll(theme.reset);
     }
-    try canvas.row(name.buffered());
+    try canvas.row(tui.cell.truncate(name.buffered(), theme.margin + content_w));
     try canvas.blank();
 
     var phase: std.Io.Writer = .fixed(&canvas.scratch);
@@ -858,14 +841,13 @@ pub fn drawSync(status: model_sync.Status, v: tui.Viewport, out: *std.Io.Writer)
     try canvas.finish();
 }
 
-fn header(canvas: *tui.Canvas, title: []const u8, content_w: usize) !void {
+fn header(canvas: *tui.Canvas, title: []const u8) !void {
     var lw: std.Io.Writer = .fixed(&canvas.scratch);
     try lw.print("{s}{s}", .{ theme.margin_pad, theme.bold });
     try title_bar.writeWordmark(&lw);
     try lw.print("{s} {s}·{s} {s}", .{ theme.reset, theme.sep, theme.sub, title });
     try lw.writeAll(theme.reset);
     try canvas.row(lw.buffered());
-    _ = content_w;
     try canvas.blank();
 }
 
@@ -991,7 +973,7 @@ test "a device frame keeps an unusable device visible with its reason" {
             return false;
         }
     }{};
-    try drawDevices(&candidates, nothing_selected, 1, v, &out);
+    try drawFlat(&candidates, nothing_selected, 1, v, &out, false);
 
     const frame = out.buffered();
     try std.testing.expect(std.mem.indexOf(u8, frame, "Pixel_8") != null);
@@ -1053,7 +1035,7 @@ test "comparison picker frame explains device selection and split view" {
     var buf: [frame_buf_size]u8 = undefined;
     var out: std.Io.Writer = .fixed(&buf);
     const v = tui.Viewport.fromWinsize(.{ .col = 86, .row = 24, .xpixel = 0, .ypixel = 0 }, theme.limits);
-    try drawCompareDevices(&candidates, TestDeviceSelection{ .indices = &.{ 0, 1 }, .len = 2 }, 1, v, &out);
+    try drawFlat(&candidates, TestDeviceSelection{ .indices = &.{ 0, 1 }, .len = 2 }, 1, v, &out, true);
     const frame = out.buffered();
     for ([_][]const u8{ "compare devices", "Choose 2–5 devices", "side-by-side view", "2/5 selected", "space", "toggle", "open split view", "q/esc" }) |text| {
         try std.testing.expect(std.mem.indexOf(u8, frame, text) != null);
@@ -1069,16 +1051,16 @@ test "comparison picker frame explains one-device and unavailable states" {
     var buf: [frame_buf_size]u8 = undefined;
     var out: std.Io.Writer = .fixed(&buf);
     const v = tui.Viewport.fromWinsize(.{ .col = 56, .row = 20, .xpixel = 0, .ypixel = 0 }, theme.limits);
-    try drawCompareDevices(&candidates, TestDeviceSelection{ .indices = &.{1}, .len = 1 }, 0, v, &out);
+    try drawFlat(&candidates, TestDeviceSelection{ .indices = &.{1}, .len = 1 }, 0, v, &out, true);
     for ([_][]const u8{ "Connect another device", "Pixel", "unauthorized", "1/5 selected", "choose at least 2", "needs 2 devices" }) |text| {
         try std.testing.expect(std.mem.indexOf(u8, out.buffered(), text) != null);
     }
     try std.testing.expect(std.mem.indexOf(u8, out.buffered(), theme.accent ++ "enter") == null);
     out = .fixed(&buf);
-    try drawCompareDevices(candidates[1..], TestDeviceSelection{ .indices = &.{0}, .len = 1 }, 0, v, &out);
+    try drawFlat(candidates[1..], TestDeviceSelection{ .indices = &.{0}, .len = 1 }, 0, v, &out, true);
     try std.testing.expect(std.mem.indexOf(u8, out.buffered(), "Connect another device") != null);
     out = .fixed(&buf);
-    try drawCompareDevices(&.{}, TestDeviceSelection{ .indices = &.{}, .len = 0 }, 0, v, &out);
+    try drawFlat(&.{}, TestDeviceSelection{ .indices = &.{}, .len = 0 }, 0, v, &out, true);
     try std.testing.expect(std.mem.indexOf(u8, out.buffered(), "No devices found.") != null);
 }
 
@@ -1096,7 +1078,7 @@ test "comparison picker frame scrolls without wrapping narrow or short terminals
         var buf: [frame_buf_size]u8 = undefined;
         var out: std.Io.Writer = .fixed(&buf);
         const v = tui.Viewport.fromWinsize(.{ .col = size[0], .row = size[1], .xpixel = 0, .ypixel = 0 }, theme.limits);
-        try drawCompareDevices(&candidates, TestDeviceSelection{ .indices = &.{}, .len = 0 }, 29, v, &out);
+        try drawFlat(&candidates, TestDeviceSelection{ .indices = &.{}, .len = 0 }, 29, v, &out, true);
         var rows = std.mem.splitScalar(u8, out.buffered(), '\n');
         var count: usize = 0;
         while (rows.next()) |row| {
@@ -1188,4 +1170,25 @@ test "a sync frame names the phase, the model, and the device" {
     try std.testing.expect(std.mem.indexOf(u8, frame, "Example-0.8B") != null);
     try std.testing.expect(std.mem.indexOf(u8, frame, "PHONE01") != null);
     try std.testing.expect(std.mem.indexOf(u8, frame, "50%") != null);
+}
+
+test "a sync frame's names are cut to its row, and shown on a terminal of any size" {
+    for ([_][2]u16{ .{ 86, 24 }, .{ 56, 20 }, .{ 400, 19 }, .{ 40, 24 }, .{ 0, 0 } }) |size| {
+        var buf: [frame_buf_size]u8 = undefined;
+        var out: std.Io.Writer = .fixed(&buf);
+        const v = tui.Viewport.fromWinsize(.{ .col = size[0], .row = size[1], .xpixel = 0, .ypixel = 0 }, theme.limits);
+        try drawSync(.{ .phase = .uploading, .model = "example-model", .device = "h\x1b[31m" }, v, &out);
+        try std.testing.expect(std.mem.indexOf(u8, out.buffered(), "example-model") != null);
+        try std.testing.expect(std.mem.indexOf(u8, out.buffered(), "h?[31m") != null);
+
+        out = .fixed(&buf);
+        try drawSync(.{ .phase = .uploading, .model = "m" ** 255, .device = "h" ** 1000 }, v, &out);
+        try std.testing.expect(std.mem.indexOf(u8, out.buffered(), "mmmm") != null);
+        const cols = if (size[0] == 0) theme.limits.min_cols else size[0];
+        var lines = std.mem.splitScalar(u8, out.buffered(), '\n');
+        while (lines.next()) |line| {
+            if (std.mem.indexOf(u8, line, "mmmm") == null) continue;
+            try std.testing.expect(tui.cell.width(line) < cols);
+        }
+    }
 }

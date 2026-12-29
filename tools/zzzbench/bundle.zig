@@ -10,6 +10,8 @@
 //! M1 and M2, and `macos_dir` holds one with i8mm for M3 and later.
 const std = @import("std");
 const builtin = @import("builtin");
+
+const tty = @import("tty.zig");
 pub const android_dir = "share/zzzbench/v1/aarch64-linux-android";
 pub const macos_dir = "share/zzzbench/v1/aarch64-macos";
 pub const Artifact = enum { probe, engine };
@@ -76,6 +78,8 @@ pub fn engineTier(allocator: std.mem.Allocator, info: []const u8) !?Tier {
     return if (i8mm.bool) .i8mm else if (dotprod.bool) .dotprod else .baseline;
 }
 
+/// The absolute path of `override`, else of the artifact in the bundle that
+/// `executable` is part of. Caller owns it.
 pub fn resolve(
     allocator: std.mem.Allocator,
     io: std.Io,
@@ -120,7 +124,7 @@ fn darwinFeature(name: [*:0]const u8) bool {
 /// The bundle's engine for a Mac with i8mm (M3 and later): beside
 /// `executable`, else in `workspace`'s `zig-out`, as the runner itself is
 /// looked for. Null for any other tier, which `bin/zzz` serves, and when the
-/// bundle has none.
+/// bundle has none. Caller owns the path.
 pub fn hostEngine(
     allocator: std.mem.Allocator,
     io: std.Io,
@@ -174,7 +178,8 @@ pub const linux_overrides: Overrides = .{
 
 /// The probe or engine to stage on an aarch64 device: the operator's
 /// override when set, else the bundle's. A host Mach-O or a
-/// wrong-architecture ELF is refused before anything is uploaded.
+/// wrong-architecture ELF is refused before anything is uploaded. Caller owns
+/// the path.
 pub fn supplied(
     gpa: std.mem.Allocator,
     io: std.Io,
@@ -191,7 +196,7 @@ pub fn supplied(
     const path = resolve(gpa, io, executable, artifact, override, tier) catch |err| switch (err) {
         error.OutOfMemory, error.Canceled => |e| return e,
         else => |e| {
-            std.debug.print(
+            tty.diag(
                 "zzzbench: {s} {s} unavailable ({s}); install the full zzzbench bundle or set {s}\n",
                 .{ overrides.label, @tagName(artifact), @errorName(e), name },
             );

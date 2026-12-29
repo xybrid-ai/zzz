@@ -1,14 +1,14 @@
 //! Synthetic renderer fixtures, generated without brand or project artwork.
 //! Used only by tests; the application catalogue remains empty.
 const tui = @import("tuiz");
-const splash = @import("splash.zig");
+const Mark = @import("mark.zig").Mark;
 
 pub const bitmap = makeBitmap(24, 14);
 pub const wide_bitmap = makeBitmap(56, 22);
 pub const mask = makeMask(21, 14);
 pub const small_mask = makeMask(15, 10);
 
-fn makeBitmap(comptime width: usize, comptime height: usize) splash.Mark {
+fn makeBitmap(comptime width: usize, comptime height: usize) Mark {
     const pixels = comptime blk: {
         @setEvalBranchQuota(4 * width * height);
         var out: [width * height]?tui.Rgb = undefined;
@@ -21,7 +21,7 @@ fn makeBitmap(comptime width: usize, comptime height: usize) splash.Mark {
     return .{ .bitmap = .{ .w = width, .h = height, .px = &pixels } };
 }
 
-fn makeMask(comptime width: usize, comptime height: usize) splash.Mark {
+fn makeMask(comptime width: usize, comptime height: usize) Mark {
     const bits = [_]u8{0x55} ** (((width + 7) / 8) * height);
     return .{ .mask = .{
         .art = .{ .w = width, .h = height, .bits = &bits },

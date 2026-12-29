@@ -1,0 +1,19 @@
+device   test-device
+model    /tmp/test_model.gguf
+sha256   deadbeef
+policy   2 reps (mean), warm-up excluded, 4 threads, pp128/tg32
+
+engine           prefill tok/s   decode tok/s   vs baseline
+zzz                     100.00           20.00   1.00x pf / 1.00x dec
+  prefill: 2 measured, range 90.00–110.00 tok/s; spread 20.00% of mean
+  decode: 2 measured, range 20.00–20.00 tok/s; spread 0.00% of mean
+llama.cpp                50.00           25.00   0.50x pf / —      dec
+  decode ratio withheld (different starting depth)
+  prefill: 2 measured, range 49.00–51.00 tok/s; spread 4.00% of mean
+  decode: 2 measured, range 24.00–26.00 tok/s; spread 8.00% of mean
+Other | engine               —               —   —      / —      dec
+
+failures
+  llamacpp   warm-up 0: timeout (timeout, exit 137)
+  other      round 1: conditions (pages swapped out, exit 0)
+  other      round 2: nonzero_exit (none, exit 7)

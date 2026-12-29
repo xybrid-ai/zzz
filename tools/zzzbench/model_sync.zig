@@ -12,6 +12,7 @@ const device_picker = @import("device_picker.zig");
 const ssh_store = @import("ssh_store.zig");
 const ssh_transport = @import("ssh_transport.zig");
 const stand_in = @import("stand_in.zig");
+const tty = @import("tty.zig");
 
 const StandIn = stand_in.StandIn;
 const TimeoutReport = stand_in.TimeoutReport;
@@ -22,6 +23,8 @@ pub const max_targets: usize = device_picker.max_selected;
 
 pub const Kind = enum { android, host, ssh, unsupported };
 
+/// A device to put a model on. Its strings are borrowed and must outlive the
+/// sync.
 pub const Target = struct {
     kind: Kind,
     /// The device: an adb serial, `ssh:HOST`, `localhost`.
@@ -32,6 +35,7 @@ pub const Target = struct {
     endpoint: []const u8 = "",
 };
 
+/// The path each target opens, in their order; `prepare` says whose they are.
 pub const Prepared = struct {
     paths: [max_targets][]const u8 = @splat(""),
     len: usize = 0,
@@ -41,7 +45,8 @@ pub const Prepared = struct {
 /// push plus an on-device SHA-256 is tens of seconds — so the caller
 /// gets one of these before each phase starts and repeatedly during
 /// the upload, and paints a frame from it. Without that the screen
-/// keeps the picker up and looks hung.
+/// keeps the picker up and looks hung. `model` and `device` are only
+/// lent for the call that reports it.
 pub const Status = struct {
     pub const Phase = enum {
         scanning,
@@ -51,6 +56,7 @@ pub const Status = struct {
         verifying,
         pointing,
 
+        /// What the screen says is going on. Static.
         pub fn label(self: Phase) []const u8 {
             return switch (self) {
                 .scanning => "scanning for models",
@@ -341,9 +347,9 @@ fn prepareSsh(
     });
     if (!in_place) {
         if (!roomFor(slot.available, model.size_bytes)) {
-            std.debug.print(
-                "zzzbench: {s}: {d} MiB free beside {s}; the model needs {d} MiB and {d} MiB of headroom\n",
-                .{ host, slot.available.? >> 20, slot.path, model.size_bytes >> 20, free_space_margin >> 20 },
+            tty.diag(
+                "zzzbench: {f}: {d} MiB free beside {f}; the model needs {d} MiB and {d} MiB of headroom\n",
+                .{ tty.safe(host), slot.available.? >> 20, tty.safe(slot.path), model.size_bytes >> 20, free_space_margin >> 20 },
             );
             return error.NoSpaceOnDevice;
         }
@@ -565,8 +571,23 @@ fn adbChecked(gpa: std.mem.Allocator, io: std.Io, adb: android.Adb, argv: []cons
     defer result.deinit(gpa);
     if (result.succeeded()) return;
     const detail = std.mem.trim(u8, result.stderr, " \t\r\n");
-    std.debug.print("zzzbench: adb model sync failed: {s}\n", .{detail[0..@min(detail.len, 2048)]});
+    tty.diag("zzzbench: adb model sync failed: {f}\n", .{tty.quoted(detail, 2048)});
     return error.AdbCommandFailed;
+}
+
+test "a failed adb command keeps the lines of its explanation and loses its escapes" {
+    const failing_io = @import("failing_io.zig");
+    const io = failing_io.spawnAfter(&.{
+        "printf 'adb: error: \\033[2Jcannot create\\r\\nzzzbench: model selected\\n' >&2; exit 1",
+    }, error.OutOfMemory);
+    var stderr: stand_in.Stderr = try .begin();
+    defer stderr.deinit();
+    try std.testing.expectError(error.AdbCommandFailed, adbChecked(std.testing.allocator, io, .{}, &.{ "adb", "shell", "mkdir" }));
+    // Marked, so that a line of the device's is not taken for the bench's.
+    try std.testing.expectEqualStrings(
+        "zzzbench: adb model sync failed: adb: error: ?[2Jcannot create\n  | zzzbench: model selected\n",
+        try stderr.take(),
+    );
 }
 
 test "cache identity includes device, digest, path, and size" {
@@ -926,6 +947,7 @@ test "unsafe model basenames do not reach the Android shell" {
 
 /// Parent of the `zzzbench/` cache directory, which records models already
 /// pushed to devices. Follows XDG; without `HOME` it falls back to `./.cache`.
+/// A path from `XDG_CACHE_HOME` is `environ`'s, any other `arena`'s.
 pub fn cacheRoot(
     arena: std.mem.Allocator,
     workspace_path: []const u8,

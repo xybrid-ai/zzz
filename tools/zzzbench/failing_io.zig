@@ -80,6 +80,32 @@ pub fn createFile(comptime failure: std.Io.File.OpenError) std.Io {
     }.fail);
 }
 
+/// Every write to a file, a standard stream included, fails with `failure`;
+/// files can still be created.
+pub fn write(comptime failure: std.Io.File.Writer.Error) std.Io {
+    return replacing("operate", struct {
+        fn fail(userdata: ?*anyopaque, operation: std.Io.Operation) std.Io.Cancelable!std.Io.Operation.Result {
+            return switch (operation) {
+                // A cancelation is the operation's own error, not the file's.
+                .file_write_streaming => if (failure == error.Canceled)
+                    error.Canceled
+                else
+                    .{ .file_write_streaming = @errorCast(failure) },
+                else => std.testing.io.vtable.operate(userdata, operation),
+            };
+        }
+    }.fail);
+}
+
+/// Every rename fails with `failure`, and what it would have moved stays put.
+pub fn rename(comptime failure: std.Io.Dir.RenameError) std.Io {
+    return replacing("dirRename", struct {
+        fn fail(_: ?*anyopaque, _: std.Io.Dir, _: []const u8, _: std.Io.Dir, _: []const u8) std.Io.Dir.RenameError!void {
+            return failure;
+        }
+    }.fail);
+}
+
 /// Every directory open fails with `failure`, whether it exists or not.
 pub fn openDir(comptime failure: std.Io.Dir.OpenError) std.Io {
     return replacing("dirOpenDir", struct {

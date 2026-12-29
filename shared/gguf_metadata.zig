@@ -2,6 +2,8 @@
 const std = @import("std");
 pub const MmapReader = @import("mmap_reader.zig").MmapReader;
 
+/// What a GGUF's header says. `architecture` is part of the `data` that was
+/// parsed; `quant` is static.
 pub const Summary = struct {
     architecture: []const u8 = "unknown",
     parameters: u64 = 0,
@@ -52,6 +54,7 @@ const Cursor = struct {
     }
 };
 
+/// `data` is a whole file, and must outlive the result.
 pub fn parse(data: []const u8) !Summary {
     var cursor: Cursor = .{ .data = data };
     if (try cursor.int(u32) != 0x46554747) return error.InvalidMagic;

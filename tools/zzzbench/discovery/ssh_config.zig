@@ -16,12 +16,12 @@ const std = @import("std");
 
 const config_file = @import("../config_file.zig");
 const device = @import("device.zig");
-const ssh_client = @import("../ssh_client.zig");
 const process = @import("../process.zig");
 const ssh_transport = @import("../ssh_transport.zig");
+const tty = @import("../tty.zig");
 const workers = @import("workers.zig");
 
-/// One alias, as `ssh -G` resolves it.
+/// One alias, as `ssh -G` resolves it, with the strings of the listing's arena.
 pub const Host = struct {
     alias: []const u8,
     /// `user@hostname:port`; empty when `ssh -G` could not say.
@@ -73,7 +73,8 @@ const code_forges = [_][]const u8{
 
 /// The SSH config hosts to list: not already among `configured` (the
 /// `ssh_hosts` of config.toml, listed and checked as before), not matching
-/// `ssh_config_exclude` in config.toml, and not a code forge.
+/// `ssh_config_exclude` in config.toml, and not a code forge. The list and its
+/// strings are `arena`'s.
 pub fn hosts(
     gpa: std.mem.Allocator,
     arena: std.mem.Allocator,
@@ -98,7 +99,7 @@ pub fn hosts(
     });
     if (aliases.exceeded) |limit| {
         var notice_buf: [256]u8 = undefined;
-        if (incompleteNotice(&notice_buf, limit)) |notice| std.debug.print("{s}", .{notice});
+        if (incompleteNotice(&notice_buf, limit)) |notice| tty.diag("{s}", .{notice});
     }
     const found = try arena.alloc(Host, aliases.names.len);
     for (aliases.names, found) |alias, *host| host.* = .{ .alias = alias };
@@ -155,7 +156,7 @@ fn excludePatterns(
     return config_file.stringArray(arena, text, "ssh_config_exclude") catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => |e| {
-            std.debug.print("zzzbench: config.toml: ssh_config_exclude ignored: {s}\n", .{config_file.describe(e)});
+            tty.diag("zzzbench: config.toml: ssh_config_exclude ignored: {s}\n", .{config_file.describe(e)});
             return &.{};
         },
     };
@@ -182,6 +183,7 @@ fn isForge(name: []const u8) bool {
     return false;
 }
 
+/// What to read. Its strings are lent until `readAliases` returns.
 pub const Sources = struct {
     home: ?[]const u8,
     /// `~/.ssh/config`; null reads only the system file.
@@ -194,6 +196,7 @@ pub const Sources = struct {
     limits: Limits = .{},
 };
 
+/// The concrete aliases found; `readAliases` says whose they are.
 pub const Aliases = struct {
     names: []const []const u8,
     /// The first limit something was left out for; null when nothing was.

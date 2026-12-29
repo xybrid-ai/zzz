@@ -22,12 +22,12 @@
 //! back afterwards.
 
 const std = @import("std");
-const tui = @import("tuiz");
 
 const process = @import("process.zig");
 const ssh_client = @import("ssh_client.zig");
 const ssh_store = @import("ssh_store.zig");
 const ssh_transport = @import("ssh_transport.zig");
+const tty = @import("tty.zig");
 
 /// `zzzbench --internal-login-terminal -- SSH ARGV...`: a master's first
 /// step, which makes its own process group the terminal's foreground group
@@ -85,7 +85,8 @@ pub const State = enum {
     gone,
 };
 
-/// The `ControlPath=` option of `host`'s live master, if it has one.
+/// The `ControlPath=` option of `host`'s live master, if it has one. The text
+/// is never freed; the socket it names is gone once the master has left.
 pub fn controlPath(host: []const u8) ?[]const u8 {
     const master = find(host) orelse return null;
     if (master.gone.load(.acquire)) return null;
@@ -123,22 +124,20 @@ fn askpassForced() bool {
 
 /// Log in to `host`, unless a live master already serves it. `label` and
 /// `address` name it for the person typing.
-pub fn ensure(gpa: std.mem.Allocator, io: std.Io, host: []const u8, label: []const u8, address: []const u8) !void {
+pub fn ensure(io: std.Io, host: []const u8, label: []const u8, address: []const u8) !void {
     if (controlPath(host) != null) return;
-    var label_buf: [128]u8 = undefined;
-    const name = tui.sanitize.into(&label_buf, label);
     if (!canPrompt()) {
-        std.debug.print(
-            "zzzbench: {s} needs a login (a password, or a new host key to confirm), and ssh can ask only in an " ++
-                "interactive terminal; run zzzbench there, or authorize this machine's key: ssh-copy-id {s}\n",
-            .{ name, host },
+        tty.diag(
+            "zzzbench: {f} needs a login (a password, or a new host key to confirm), and ssh can ask only in an " ++
+                "interactive terminal; run zzzbench there, or authorize this machine's key: ssh-copy-id {f}\n",
+            .{ tty.safe(label), tty.safe(host) },
         );
         return error.SshLoginNeeded;
     }
-    try login(gpa, io, host, name, address);
+    try login(io, host, label, address);
 }
 
-fn login(gpa: std.mem.Allocator, io: std.Io, host: []const u8, name: []const u8, address: []const u8) !void {
+fn login(io: std.Io, host: []const u8, label: []const u8, address: []const u8) !void {
     const page = std.heap.page_allocator;
     const socket = try socketPath(io, host);
     // A socket left by a killed bench that had this pid would make the new
@@ -155,13 +154,11 @@ fn login(gpa: std.mem.Allocator, io: std.Io, host: []const u8, name: []const u8,
 
     if (terminal_owner) |owner| owner.leave(owner.context);
     defer if (terminal_owner) |owner| owner.enter(owner.context);
-    var address_buf: [160]u8 = undefined;
-    const where = tui.sanitize.into(&address_buf, address);
-    std.debug.print("zzzbench: logging in to {s}{s}{s}{s} — ssh asks below; Ctrl-C skips this host\n", .{
-        name,
-        if (where.len > 0) " (" else "",
-        where,
-        if (where.len > 0) ")" else "",
+    tty.diag("zzzbench: logging in to {f}{s}{f}{s} — ssh asks below; Ctrl-C skips this host\n", .{
+        tty.safe(label),
+        if (address.len > 0) " (" else "",
+        tty.safe(address),
+        if (address.len > 0) ")" else "",
     });
 
     // The master's group takes the terminal; writing to it or taking it back
@@ -184,7 +181,7 @@ fn login(gpa: std.mem.Allocator, io: std.Io, host: []const u8, name: []const u8,
         .stderr = .pipe,
         .pgid = 0,
     });
-    const outcome = awaitLogin(gpa, io, &child) catch |err| {
+    const outcome = awaitLogin(io, &child) catch |err| {
         reclaimTerminal();
         process.cleanup(&child, io);
         return err;
@@ -194,22 +191,22 @@ fn login(gpa: std.mem.Allocator, io: std.Io, host: []const u8, name: []const u8,
         .ready => {},
         .cancelled => {
             process.cleanup(&child, io);
-            std.debug.print("zzzbench: {s}: login cancelled\n", .{name});
+            tty.diag("zzzbench: {f}: login cancelled\n", .{tty.safe(label)});
             return error.SshLoginCancelled;
         },
         .shell_output => {
             process.cleanup(&child, io);
-            std.debug.print("zzzbench: {s}: its shell prints text before running a command; the probe's stream needs a quiet one, as scp's does\n", .{name});
+            tty.diag("zzzbench: {f}: its shell prints text before running a command; the probe's stream needs a quiet one, as scp's does\n", .{tty.safe(label)});
             return error.SshShellOutput;
         },
         .timeout => {
             process.cleanup(&child, io);
-            std.debug.print("zzzbench: {s}: the login did not finish within 10 minutes\n", .{name});
+            tty.diag("zzzbench: {f}: the login did not finish within 10 minutes\n", .{tty.safe(label)});
             return error.SshLoginFailed;
         },
         .failed => |failure| {
             process.cleanup(&child, io);
-            std.debug.print("zzzbench: {s}: login failed: {s} — {s}\n", .{ name, failure.state(), failure.hint() });
+            tty.diag("zzzbench: {f}: login failed: {s} — {s}\n", .{ tty.safe(label), failure.state(), failure.hint() });
             return error.SshLoginFailed;
         },
     }
@@ -230,8 +227,7 @@ const Outcome = union(enum) {
 /// Until the master's first line arrives or ssh leaves. ssh's own messages
 /// ("Permission denied, please try again.") are passed on to the terminal
 /// as they come; its prompts go to the terminal directly.
-fn awaitLogin(gpa: std.mem.Allocator, io: std.Io, child: *std.process.Child) !Outcome {
-    _ = gpa;
+fn awaitLogin(io: std.Io, child: *std.process.Child) !Outcome {
     var out_buf: [512]u8 = undefined;
     var out_len: usize = 0;
     var relay: Relay = .{};
@@ -293,6 +289,8 @@ fn awaitLogin(gpa: std.mem.Allocator, io: std.Io, child: *std.process.Child) !Ou
 const Relay = struct {
     line: [512]u8 = undefined,
     line_len: usize = 0,
+    /// Bytes of the current line that `line` had no room for.
+    line_cut: usize = 0,
     kept: [4096]u8 = undefined,
     kept_len: usize = 0,
 
@@ -307,7 +305,7 @@ const Relay = struct {
             if (self.line_len < self.line.len) {
                 self.line[self.line_len] = c;
                 self.line_len += 1;
-            }
+            } else self.line_cut += 1;
         }
     }
 
@@ -322,9 +320,10 @@ const Relay = struct {
 
     fn flush(self: *Relay) void {
         if (self.line_len == 0) return;
-        var safe: [512]u8 = undefined;
-        std.debug.print("{s}\n", .{tui.sanitize.into(&safe, self.line[0..self.line_len])});
+        const line = tty.safe(self.line[0..self.line_len]);
+        if (self.line_cut == 0) tty.diag("{f}\n", .{line}) else tty.diag("{f} [{d} B more]\n", .{ line, self.line_cut });
         self.line_len = 0;
+        self.line_cut = 0;
     }
 
     fn tail(self: *const Relay) []const u8 {
@@ -502,6 +501,9 @@ fn reclaimTerminal() void {
 /// and a Ctrl-C reaches only it. Job-control stops are ignored: ssh's
 /// prompt redraws after one, and a stopped login would hang where the bench
 /// cannot see it.
+///
+/// It says what goes wrong on its own stderr, which `Relay` reads and
+/// filters.
 pub fn terminalTrampoline(args: []const [*:0]const u8, envp: [*:null]const ?[*:0]const u8) void {
     if (args.len < 2 or !std.mem.eql(u8, std.mem.span(args[1]), trampoline_flag)) return;
     if (args.len < 4 or !std.mem.eql(u8, std.mem.span(args[2]), "--")) {
@@ -557,6 +559,20 @@ test "ssh's messages during a login are passed on whole and their tail kept" {
     relay.add("word).\r\n");
     try std.testing.expectEqual(ssh_transport.Failure.password, ssh_transport.classify(relay.tail()));
     try std.testing.expectEqual(@as(usize, 0), relay.line_len);
+}
+
+test "a host's banner cannot reach the terminal as a command, and a line of any length shows its cut" {
+    const Stderr = @import("stand_in.zig").Stderr;
+    var stderr: Stderr = try .begin();
+    defer stderr.deinit();
+    var relay: Relay = .{};
+    relay.add("\x1b]0;Welcome\x07\r\n");
+    relay.add("x" ** 512 ++ "\n" ++ "x" ** 513 ++ "\r\nlast");
+    relay.flush();
+    try std.testing.expectEqualStrings(
+        "?]0;Welcome?\n" ++ "x" ** 512 ++ "\n" ++ "x" ** 512 ++ " [1 B more]\nlast\n",
+        try stderr.take(),
+    );
 }
 
 test "with no login nothing changes: no control path" {

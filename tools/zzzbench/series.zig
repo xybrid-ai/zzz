@@ -2,20 +2,31 @@
 //!
 //! Capacity bounds how far back `peak`/`avg` can see, and — because
 //! the hero chart draws one cell per sample — how much of a wide chart
-//! a filled history can cover. It must therefore exceed the widest
-//! chart the layout can ask for, which is bounded by
-//! `theme.limits.max_cols`; short of that, a full history would still
-//! leave blank columns on the left of a 200-column terminal forever.
+//! a filled history can cover. It is therefore never less than the
+//! widest screen the layout draws: short of that, a full history would
+//! still leave blank columns on the left of the chart forever.
 
 const tui = @import("tuiz");
 
-pub const capacity: usize = 256;
+const viewport = @import("viewport.zig");
 
-comptime {
-    // Not an import of `theme` — that would make the wire-facing half
-    // of the bench depend on its palette. The bound is restated here
-    // and asserted against the same number.
-    @import("std").debug.assert(capacity > 200);
-}
+pub const capacity: usize = @max(256, viewport.limits.max_cols);
 
 pub const Series = tui.Series(capacity);
+
+test "a full history fills the widest chart the layout draws" {
+    const std = @import("std");
+    const widest = tui.Viewport.fromWinsize(.{
+        .col = std.math.maxInt(u16),
+        .row = 50,
+        .xpixel = 0,
+        .ypixel = 0,
+    }, viewport.limits).content_w;
+    var series: Series = .{};
+    for (0..capacity) |_| series.push(1);
+    var buf: [16 * 1024]u8 = undefined;
+    var writer: std.Io.Writer = .fixed(&buf);
+    try series.sparkline(&writer, widest);
+    try std.testing.expectEqual(widest, tui.cell.width(writer.buffered()));
+    try std.testing.expectEqual(null, std.mem.indexOfScalar(u8, writer.buffered(), ' '));
+}

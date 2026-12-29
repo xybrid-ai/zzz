@@ -32,6 +32,7 @@ const Series = @import("../series.zig").Series;
 const stats = @import("stats.zig");
 const theme = @import("theme.zig");
 const UiState = @import("state.zig").UiState;
+const tty = @import("../tty.zig");
 
 /// Left column bounds. A third of the width matches the mock's
 /// 361/1280 split, so the number scales with the terminal instead of
@@ -45,9 +46,6 @@ const left_w_max: usize = 72;
 const big_font_left_w: usize = 64;
 const big_font_chart_rows: usize = 12;
 const big_font_term_rows: usize = 30;
-
-/// Minimum chart width worth spending a row on the caption.
-const chart_caption_min_w: usize = 34;
 
 /// Narrowest chart still worth drawing. Below this the left column
 /// takes the width instead — a six-cell chart reads as noise.
@@ -810,8 +808,8 @@ fn writeIdleHint(lw: anytype, frame: *const proto.TelemetryFrame, needs_model: b
 /// `vs NAME N tok/s · R×` — the compare engine as a quiet line under
 /// the hero block. The layout has no second sparkline.
 fn writeCompare(lw: anytype, engine: engine_mod.Engine, c: engine_mod.Engine) !void {
-    try lw.print(" {s}vs ", .{theme.faint});
-    try tui.sanitize.write(lw, c.name);
+    var name_buf: [4 * theme.limits.max_cols]u8 = undefined;
+    try lw.print(" {s}vs {s}", .{ theme.faint, tty.fitted(&name_buf, c.name, theme.limits.max_cols) });
     try lw.print(" {d:.2} tok/s", .{c.tok_s});
     if (engine_mod.validTokS(c.tok_s) and engine_mod.validTokS(engine.tok_s)) {
         // Two rates can still be too far apart for their ratio to be finite.
@@ -1031,6 +1029,14 @@ test "the compare line shows a ratio only when two rates give a finite one" {
             try std.testing.expect(std.mem.indexOf(u8, line, "×") == null);
         }
     }
+}
+
+test "a compare engine's name of any length leaves its row to be drawn" {
+    var buf: [row_buf_len]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buf);
+    try writeCompare(&w, .{ .name = "zzz", .tok_s = 30 }, .{ .name = "\x1b[31m" ++ "x" ** row_buf_len, .tok_s = 20 });
+    try std.testing.expect(std.mem.indexOf(u8, w.buffered(), "vs ?[31mxxx") != null);
+    try std.testing.expect(std.mem.indexOf(u8, w.buffered(), "x 20.00 tok/s") != null);
 }
 
 test "the tokens and seconds on screen divide back into the headline" {

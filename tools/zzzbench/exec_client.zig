@@ -30,6 +30,8 @@ pub const Error = error{
     RequestTooLarge,
 };
 
+/// One run to ask for. Its strings are lent until the call that takes it
+/// returns.
 pub const Options = struct {
     run_id: u64,
     /// Enforced on the device. The probe kills the child at this point.
@@ -44,7 +46,8 @@ pub const Options = struct {
 
 /// Where a run's bytes go. One callback rather than two writers because
 /// every caller so far wants to do two things with stdout (parse it and
-/// record it) and exactly one thing with stderr.
+/// record it) and exactly one thing with stderr. `bytes` are valid only until
+/// `write` returns.
 pub const Sink = struct {
     context: *anyopaque,
     write: *const fn (context: *anyopaque, stream: proto.RawOutput.Stream, bytes: []const u8) void,
@@ -426,14 +429,6 @@ fn sleepMs(ms: u32) void {
     _ = std.posix.poll(&none, @intCast(@min(ms, std.math.maxInt(i32)))) catch {};
 }
 
-/// Ask the probe to end a run early. Harmless for a run that is already
-/// over, which is what makes it safe to send on any abort path.
-pub fn cancel(fd: net.fd_t, run_id: u64) Error!void {
-    const frame = proto.ExecCancel{ .run_id = run_id };
-    const bytes: *const [@sizeOf(proto.ExecCancel)]u8 = @ptrCast(&frame);
-    try writeAll(fd, bytes);
-}
-
 const sock_err_mask: i16 = std.posix.POLL.ERR | std.posix.POLL.HUP | std.posix.POLL.NVAL;
 
 /// Unlike the bench's telemetry writes, an exec request can be several
@@ -464,7 +459,7 @@ const testing = std.testing;
 
 /// The test plays the probe: it decodes what the client sent and writes
 /// back the frames a probe would.
-const FakeProbe = struct {
+pub const FakeProbe = struct {
     fd: net.fd_t,
     client: Connection,
     buf: [proto.max_frame_bytes]u8 align(8) = undefined,
@@ -490,7 +485,7 @@ const FakeProbe = struct {
         net.close(self.client.fd);
     }
 
-    fn readRequest(self: *FakeProbe, decoded: *proto.ExecRequest.Decoded) !void {
+    pub fn readRequest(self: *FakeProbe, decoded: *proto.ExecRequest.Decoded) !void {
         if (self.decoded_len > 0) {
             std.mem.copyForwards(u8, self.buf[0 .. self.pos - self.decoded_len], self.buf[self.decoded_len..self.pos]);
             self.pos -= self.decoded_len;
@@ -512,12 +507,12 @@ const FakeProbe = struct {
         }
     }
 
-    fn sendEvent(self: *FakeProbe, event: proto.ExecEvent) !void {
+    pub fn sendEvent(self: *FakeProbe, event: proto.ExecEvent) !void {
         const bytes: *const [@sizeOf(proto.ExecEvent)]u8 = @ptrCast(&event);
         try self.sendBytes(bytes);
     }
 
-    fn sendOutput(
+    pub fn sendOutput(
         self: *FakeProbe,
         run_id: u64,
         seq: u32,
@@ -572,7 +567,7 @@ const FakeProbe = struct {
         try self.sendBytes(bytes);
     }
 
-    fn sendBytes(self: *FakeProbe, bytes: []const u8) !void {
+    pub fn sendBytes(self: *FakeProbe, bytes: []const u8) !void {
         var written: usize = 0;
         while (written < bytes.len) written += try net.write(self.fd, bytes[written..]);
     }
@@ -722,10 +717,11 @@ test "exec handoff after acceptance keeps same-ID connections isolated" {
     }
 }
 
-const comparison = @import("comparison.zig");
+const comparison = @import("comparison/run.zig");
+const comparison_result = @import("comparison/result.zig");
 
 /// One measured repetition as run 7 on `conn`, scored from a JSON summary.
-fn compareOnce(arena: std.mem.Allocator, conn: *Connection, recorder: ?comparison.Recorder) !comparison.Result {
+fn compareOnce(arena: std.mem.Allocator, conn: *Connection, recorder: ?comparison.Recorder) !comparison_result.Result {
     const Transport = struct {
         fn execute(context: *anyopaque, invocation: comparison.Invocation, sink: Sink) !Outcome {
             return runWhenFree(@ptrCast(@alignCast(context)), .{
@@ -753,7 +749,7 @@ fn compareOnce(arena: std.mem.Allocator, conn: *Connection, recorder: ?compariso
 }
 
 fn checkRetryOutput(populated: bool) !void {
-    const Receipt = @import("comparison_receipt.zig").Receipt;
+    const Receipt = @import("comparison/receipt.zig").Receipt;
 
     var probe = try FakeProbe.init();
     defer probe.deinit();
@@ -788,9 +784,9 @@ fn checkRetryOutput(populated: bool) !void {
     try testing.expectEqual(stderr.len, rep.stderr_bytes);
     try testing.expectEqual(if (populated) @as(?f64, 123) else null, rep.sample.decode_tps);
     try testing.expectEqual(populated, rep.sample.any());
-    try testing.expectEqual(if (populated) comparison.Failure.none else .malformed, rep.failure);
+    try testing.expectEqual(if (populated) comparison_result.Failure.none else .malformed, rep.failure);
     try testing.expectEqual(populated, result.baseline().complete);
-    try testing.expect(!receipt.failed);
+    try testing.expect(receipt.complete());
     inline for (.{ "stdout", "stderr" }, .{ stdout, stderr }) |stream, expected| {
         const path = try std.fmt.allocPrint(alloc, "{s}/fixture/round1." ++ stream, .{receipt.root});
         try testing.expectEqualStrings(expected, try std.Io.Dir.cwd().readFileAlloc(testing.io, path, alloc, .limited(1024)));
@@ -1351,13 +1347,6 @@ test "an exec run is spoken in known bytes" {
     try testing.expectEqual(-1, outcome.exit_code);
     try testing.expectEqual(9, outcome.signal);
     try testing.expectEqual(0, outcome.out_of_order);
-
-    try cancel(probe.client.fd, 42);
-    try testing.expectEqualSlices(
-        u8,
-        "Czzz" ++ "\x01\x00" ++ "\x00\x00" ++ run_id ++ "\x00" ** 8,
-        sent[0..try std.posix.read(probe.fd, &sent)],
-    );
 }
 
 fn expectDesync(frame: []const u8) !void {
@@ -1403,7 +1392,7 @@ test "an exec client skips no frame of a version it does not know" {
 
 test "a run whose output skipped, repeated or swapped a chunk is not a measurement" {
     const Chunk = struct { seq: u32, text: []const u8 };
-    const Case = struct { chunks: []const Chunk, failure: comparison.Failure };
+    const Case = struct { chunks: []const Chunk, failure: comparison_result.Failure };
     for ([_]Case{
         // All of these parse. Only the first is what the engine wrote.
         .{ .chunks = &.{ .{ .seq = 0, .text = "{\"decode\":1" }, .{ .seq = 1, .text = "23}" } }, .failure = .none },
@@ -1424,7 +1413,7 @@ test "a run whose output skipped, repeated or swapped a chunk is not a measureme
         const repetition = result.baseline().repetitions[0];
         try testing.expectEqual(case.failure, repetition.failure);
         try testing.expectEqual(case.failure == .none, repetition.valid());
-        try testing.expectEqual(if (case.failure == .none) @as(?f64, 123) else null, result.baseline().decode_tps);
+        try testing.expectEqual(if (case.failure == .none) @as(?f64, 123) else null, result.baseline().metrics.get(.decode).tps);
     }
 }
 

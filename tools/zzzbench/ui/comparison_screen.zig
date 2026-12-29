@@ -19,15 +19,57 @@
 const std = @import("std");
 const tui = @import("tuiz");
 
-const comparison = @import("../comparison.zig");
+const plan_mod = @import("../comparison/plan.zig");
+const result_mod = @import("../comparison/result.zig");
+const table = @import("../comparison/table.zig");
 const theme = @import("theme.zig");
 const title_bar = @import("title_bar.zig");
 const tty = @import("../tty.zig");
 
 const frame_buf_size: usize = 64 * 1024;
 
-/// Width of the engine-name column, in cells.
-const label_cells: usize = 18;
+/// How wide the parts of an engine's row are, in cells: one set for the header
+/// and every row under it, so that the columns line up.
+const Columns = struct {
+    label: usize = label_max,
+    /// The rounds, or the two spreads that take their place.
+    rounds: usize,
+    /// One round: its glyph, and a space after it while there is room.
+    round: usize = 2,
+    /// A rate, its ratio, and what keeps the next rate off them.
+    metric: usize = 15,
+
+    const label_max = 18;
+    const label_min = 4;
+    const rounds_min = 14;
+    /// `1234.56 1.06x`.
+    const metric_shown = 13;
+
+    /// Each row draws `rounds` rounds, none if it draws spreads, and has
+    /// `note` cells left after its last rate.
+    fn fit(rounds: usize, note: usize, content_w: usize) Columns {
+        const open: Columns = .{ .rounds = @max(rounds_min, 2 * rounds) };
+        if (open.label + open.rounds + open.metric + metric_shown + note <= content_w) return open;
+        // Closed up, the label takes what is left: the figures are what the
+        // screen is for.
+        var closed: Columns = .{ .rounds = rounds_min, .metric = metric_shown + 1 };
+        if (2 * rounds > rounds_min) {
+            closed.round = 1;
+            closed.rounds = @max(rounds_min, rounds + 1);
+        }
+        closed.label = std.math.clamp(content_w -| (closed.rounds + closed.metric + metric_shown + note), label_min, label_max);
+        return closed;
+    }
+
+    /// The cells of `label` that text may fill. Closed up, one keeps it off
+    /// the rounds.
+    fn labelText(self: Columns) usize {
+        return if (self.label < label_max) self.label - 1 else self.label;
+    }
+};
+
+/// ` 17✗`: `writeFailures` at its shortest, after a run in which all failed.
+const failures_cells = 4;
 
 /// Repetition cells, in the order a reader scans them.
 pub const Cell = enum {
@@ -55,8 +97,8 @@ pub const Cell = enum {
     }
 };
 
-pub const max_arms: usize = comparison.arms_max;
-pub const max_cells: usize = comparison.reps_max + 1;
+pub const max_arms: usize = plan_mod.arms_max;
+pub const max_cells: usize = plan_mod.reps_max + 1;
 
 pub const Arm = struct {
     id: []const u8 = "",
@@ -65,12 +107,7 @@ pub const Arm = struct {
     cells: [max_cells]Cell = @splat(.pending),
     cell_count: usize = 0,
     /// Aggregates, once the run is over and the arm earned them.
-    prefill_tps: ?f64 = null,
-    decode_tps: ?f64 = null,
-    prefill_ratio: ?f64 = null,
-    decode_ratio: ?f64 = null,
-    prefill_stats: ?comparison.measurement_stats.Summary = null,
-    decode_stats: ?comparison.measurement_stats.Summary = null,
+    metrics: result_mod.Metrics = .initFill(.{}),
     failures: usize = 0,
 };
 
@@ -102,7 +139,12 @@ pub const View = struct {
     /// repetition in flight rather than mid-measurement.
     stopping: bool = false,
     done: bool = false,
+    /// The receipt's path, empty if there is none.
     receipt: []const u8 = "",
+    /// Some or all of the receipt could not be saved, which is worth stopping
+    /// a long run for. Which part and why is said on stderr, once this screen
+    /// is gone.
+    receipt_incomplete: bool = false,
 };
 
 pub fn render(v: View) !void {
@@ -117,46 +159,52 @@ pub fn draw(v: View, port: tui.Viewport, out: *std.Io.Writer) !void {
     try canvas.home();
     const details_fit = detailsFit(v, port);
     const compact_spread = v.done and !details_fit;
+    const content_w = theme.rowWidth(port);
+    var rounds: usize = 0;
+    var any_failed = false;
+    for (v.arms[0..v.arm_count]) |arm| {
+        rounds = @max(rounds, arm.cell_count);
+        any_failed = any_failed or arm.failures > 0;
+    }
+    // The rounds show which of them failed; the spreads in their place do not.
+    const columns: Columns = if (compact_spread)
+        .fit(0, if (any_failed) failures_cells else 0, content_w)
+    else
+        .fit(rounds, 0, content_w);
 
     var lw: std.Io.Writer = .fixed(&canvas.scratch);
     try lw.print("{s}{s}", .{ theme.margin_pad, theme.bold });
     try title_bar.writeWordmark(&lw);
     try lw.print("{s} {s}·{s} compare{s}", .{ theme.reset, theme.sep, theme.sub, theme.reset });
-    try canvas.row(lw.buffered());
+    try cutRow(&canvas, lw.buffered(), content_w);
 
-    try metaRow(&canvas, "device", v.device);
-    try metaRow(&canvas, "model", v.model);
-    var policy_buf: [128]u8 = undefined;
-    const policy = try std.fmt.bufPrint(
-        &policy_buf,
-        "{d} reps ({s}), warm-up excluded, {d} threads, pp{d}/tg{d}",
-        .{ v.reps, v.stat, v.threads, v.n_prompt, v.n_generate },
-    );
-    try metaRow(&canvas, "policy", policy);
+    try metaRow(&canvas, "device", v.device, content_w);
+    try metaRow(&canvas, "model", v.model, content_w);
+    try policyRow(&canvas, v, content_w);
     try canvas.blank();
 
     var head: std.Io.Writer = .fixed(&canvas.scratch);
-    try head.print("{s}{s}{s: <18}{s: <14}{s: <15}{s: <15}{s}", .{
+    try head.print("{s}{s}{f}{f}{f}{f}{s}", .{
         theme.margin_pad,
         theme.label,
-        "ENGINE",
-        if (compact_spread) "SPREAD pp/tg" else "ROUNDS",
-        "PREFILL tok/s",
-        "DECODE tok/s",
+        tty.column(tui.cell.truncate("ENGINE", columns.labelText()), columns.label),
+        tty.column(if (compact_spread) "SPREAD pp/tg" else "ROUNDS", columns.rounds),
+        tty.column("PREFILL tok/s", columns.metric),
+        tty.column("DECODE tok/s", columns.metric),
         theme.reset,
     });
-    try canvas.row(head.buffered());
-    try canvas.rule(port.content_w);
+    try cutRow(&canvas, head.buffered(), content_w);
+    try canvas.rule(content_w);
 
     for (v.arms[0..v.arm_count], 0..) |arm, index| {
-        try armRow(&canvas, v, arm, index, details_fit, port.content_w);
+        try armRow(&canvas, v, arm, index, columns, details_fit, content_w);
     }
 
     try canvas.blank();
     if (v.done) {
-        try footerDone(&canvas, v, compact_spread);
+        try footerDone(&canvas, v, compact_spread, content_w);
     } else {
-        try footerRunning(&canvas, v);
+        try footerRunning(&canvas, v, content_w);
     }
     try canvas.finish();
 }
@@ -165,18 +213,27 @@ fn detailsFit(v: View, port: tui.Viewport) bool {
     // Seven header rows, a separator and the final key row. Receipt and
     // live progress rows must fit before spending any rows on detail.
     var rows: usize = 9 + v.arm_count;
-    if (v.done and v.receipt.len > 0) rows += 1;
+    if (v.receipt_incomplete or (v.done and v.receipt.len > 0)) rows += 1;
     if (v.live) |live| {
         if (!v.done and live.arm < v.arm_count) rows += 1;
     }
     for (v.arms[0..v.arm_count]) |arm| {
-        if (arm.prefill_stats != null) rows += 1;
-        if (arm.decode_stats != null) rows += 1;
+        for (arm.metrics.values) |metric| {
+            if (metric.stats != null) rows += 1;
+        }
     }
     return rows <= port.rowsOr(24);
 }
 
-fn armRow(canvas: *tui.Canvas, v: View, arm: Arm, index: usize, details_fit: bool, content_w: usize) !void {
+fn armRow(
+    canvas: *tui.Canvas,
+    v: View,
+    arm: Arm,
+    index: usize,
+    columns: Columns,
+    details_fit: bool,
+    content_w: usize,
+) !void {
     var lw: std.Io.Writer = .fixed(&canvas.scratch);
     const is_baseline = index == 0;
     // The label comes from a manifest — a file the operator may have
@@ -186,48 +243,53 @@ fn armRow(canvas: *tui.Canvas, v: View, arm: Arm, index: usize, details_fit: boo
         theme.margin_pad,
         if (is_baseline) theme.accent else theme.reset,
     });
-    const label = tui.cell.truncate(arm.label, label_cells);
-    try tui.sanitize.write(&lw, label);
-    var written = tui.cell.width(label);
-    while (written < label_cells) : (written += 1) try lw.writeByte(' ');
-    try lw.writeAll(theme.reset);
+    var label_buf: [4 * Columns.label_max]u8 = undefined;
+    try lw.print("{f}{s}", .{
+        tty.column(tty.fitted(&label_buf, arm.label, columns.labelText()), columns.label),
+        theme.reset,
+    });
 
     if (v.done and !details_fit) {
         // Finished round glyphs give way to spread percentages on short
         // terminals; every engine still gets both metrics in one row.
-        try writeSpreadPercent(&lw, arm.prefill_stats);
-        try writeSpreadPercent(&lw, arm.decode_stats);
+        for (result_mod.phases) |phase| try writeSpreadPercent(&lw, arm.metrics.get(phase).stats);
     } else {
-        try writeRounds(&lw, arm);
+        try writeRounds(&lw, arm, columns.round);
     }
 
-    try writeMetric(&lw, arm.prefill_tps, arm.prefill_ratio, is_baseline);
-    try writeMetric(&lw, arm.decode_tps, arm.decode_ratio, is_baseline);
-    if (arm.failures > 0) {
-        try lw.print("{s}{d} failed{s}", .{ theme.red, arm.failures, theme.reset });
+    const limit = theme.margin + content_w;
+    var column = theme.margin + columns.label + columns.rounds;
+    try tui.cell.padTo(&lw, column);
+    for (result_mod.phases) |phase| {
+        try writeMetric(&lw, arm.metrics.get(phase), is_baseline, limit);
+        column += columns.metric;
+        try lw.writeByte(' ');
+        try tui.cell.padTo(&lw, column);
     }
-    try canvas.row(lw.buffered());
+    if (arm.failures > 0) try writeFailures(&lw, arm.failures, limit);
+    try cutRow(canvas, lw.buffered(), content_w);
 
     // The live line belongs under the arm producing it, and only a
     // streaming adapter has one.
     if (v.live) |live| {
-        if (live.arm == index and !v.done) try liveRow(canvas, live);
+        if (live.arm == index and !v.done) try liveRow(canvas, live, content_w);
     }
     if (details_fit) {
-        if (arm.prefill_stats) |stats| try spreadRow(canvas, "prefill", stats, content_w);
-        if (arm.decode_stats) |stats| try spreadRow(canvas, "decode", stats, content_w);
+        for (result_mod.phases) |phase| {
+            if (arm.metrics.get(phase).stats) |stats| try spreadRow(canvas, phase, stats, content_w);
+        }
     }
 }
 
-fn writeRounds(out: *std.Io.Writer, arm: Arm) !void {
+/// Each round in `cells`, one of them its glyph's.
+fn writeRounds(out: *std.Io.Writer, arm: Arm, cells: usize) !void {
     for (arm.cells[0..arm.cell_count]) |cell| {
-        try out.print("{s}{s}{s} ", .{ cell.color(), cell.glyph(), theme.reset });
+        try out.print("{s}{s}{s}", .{ cell.color(), cell.glyph(), theme.reset });
+        try tui.padWidth(out, cells - 1);
     }
-    var pad = arm.cell_count * 2;
-    while (pad < 14) : (pad += 1) try out.writeByte(' ');
 }
 
-fn writeSpreadPercent(out: *std.Io.Writer, stats: ?comparison.measurement_stats.Summary) !void {
+fn writeSpreadPercent(out: *std.Io.Writer, stats: ?result_mod.Stats) !void {
     if (stats) |s| {
         if (s.spread_pct) |spread| {
             try out.print("{d: >5.1}% ", .{spread});
@@ -235,15 +297,15 @@ fn writeSpreadPercent(out: *std.Io.Writer, stats: ?comparison.measurement_stats.
     } else try out.writeAll("     — ");
 }
 
-fn spreadRow(canvas: *tui.Canvas, metric: []const u8, stats: comparison.measurement_stats.Summary, content_w: usize) !void {
+fn spreadRow(canvas: *tui.Canvas, phase: result_mod.Phase, stats: result_mod.Stats, content_w: usize) !void {
     var lw: std.Io.Writer = .fixed(&canvas.scratch);
     try lw.writeAll(theme.margin_pad);
-    try comparison.writeSpread(&lw, metric, stats);
+    try table.writeSpread(&lw, phase, stats);
     const line = std.mem.trimEnd(u8, lw.buffered(), "\n");
-    try canvas.row(tui.cell.truncate(line, theme.margin + content_w));
+    try canvas.row(wholeWords(line, theme.margin + content_w));
 }
 
-fn liveRow(canvas: *tui.Canvas, live: Live) !void {
+fn liveRow(canvas: *tui.Canvas, live: Live, content_w: usize) !void {
     var lw: std.Io.Writer = .fixed(&canvas.scratch);
     try lw.print("{s}  {s}", .{ theme.margin_pad, theme.faint });
     const round_label: []const u8 = if (live.round == 0) "warm-up" else "round";
@@ -261,32 +323,65 @@ fn liveRow(canvas: *tui.Canvas, live: Live) !void {
         2 => try lw.print("done · {d:.1} tok/s", .{live.decode_tps}),
         // A summary adapter reports nothing until it exits; saying so
         // beats an empty line that reads as a stall.
-        else => try lw.writeAll("running (no live signal from this adapter)"),
+        else => if (!try addWhole(&lw, theme.margin + content_w, "running (no live signal from this adapter)", .{})) {
+            try lw.writeAll("running (no live signal)");
+        },
     }
     try lw.writeAll(theme.reset);
-    try canvas.row(lw.buffered());
+    try cutRow(canvas, lw.buffered(), content_w);
 }
 
-fn writeMetric(lw: *std.Io.Writer, value: ?f64, ratio: ?f64, is_baseline: bool) !void {
-    if (value) |number| {
-        try lw.print("{s}{d: >7.2}{s}", .{ theme.text, number, theme.reset });
-        if (!is_baseline) {
-            if (ratio) |r| {
-                try lw.print(" {s}{d:.2}x{s}  ", .{ theme.sub, r, theme.reset });
-            } else {
-                try lw.writeAll("        ");
-            }
-        } else {
-            try lw.writeAll("        ");
-        }
-    } else {
+/// The rate, and its ratio unless it is the baseline's own, as far as a row of
+/// `limit` cells has room for each.
+fn writeMetric(lw: *std.Io.Writer, metric: result_mod.Metric, is_baseline: bool, limit: usize) !void {
+    const number = metric.tps orelse {
         // Nothing yet, or nothing at all — the same dash the table and
         // the JSON use for "this arm published no number".
-        try lw.print("{s}      —{s}        ", .{ theme.faint, theme.reset });
-    }
+        return lw.print("{s}      —{s}", .{ theme.faint, theme.reset });
+    };
+    if (!try addWhole(lw, limit, "{s}{d: >7.2}{s}", .{ theme.text, number, theme.reset })) return;
+    if (is_baseline) return;
+    const ratio = metric.ratio orelse return;
+    _ = try addWhole(lw, limit, " {s}{d:.2}x{s}", .{ theme.sub, ratio, theme.reset });
 }
 
-fn footerRunning(canvas: *tui.Canvas, v: View) !void {
+fn writeFailures(lw: *std.Io.Writer, failures: usize, limit: usize) !void {
+    if (try addWhole(lw, limit, "{s}{d} failed{s}", .{ theme.red, failures, theme.reset })) return;
+    // Short, and straight after the last rate.
+    lw.end = std.mem.trimEnd(u8, lw.buffered(), " ").len;
+    _ = try addWhole(lw, limit, " {s}{d}{s}{s}", .{ theme.red, failures, Cell.failed.glyph(), theme.reset });
+}
+
+/// Adds a piece to a row of `limit` cells if there is room for all of it:
+/// a number that lost its end is another number.
+fn addWhole(lw: *std.Io.Writer, limit: usize, comptime fmt: []const u8, args: anytype) !bool {
+    const end = lw.end;
+    try lw.print(fmt, args);
+    if (tui.cell.width(lw.buffered()) <= limit) return true;
+    lw.end = end;
+    return false;
+}
+
+/// As many of the words of `text` as `cells` hold, for the reason `addWhole`
+/// gives.
+fn wholeWords(text: []const u8, cells: usize) []const u8 {
+    const cut = tui.cell.truncate(text, cells);
+    if (cut.len == text.len or text[cut.len] == ' ') return cut;
+    return cut[0 .. std.mem.lastIndexOfScalar(u8, cut, ' ') orelse 0];
+}
+
+/// One row, cut to the terminal: a wider one would wrap, and push the rows
+/// below it off the screen.
+fn cutRow(canvas: *tui.Canvas, line: []const u8, content_w: usize) !void {
+    const shown = tui.cell.truncate(line, theme.margin + content_w);
+    try canvas.writeRaw(shown);
+    // Its colour ends with it, also when the escape for that was cut off.
+    if (shown.len < line.len) try canvas.writeRaw(theme.reset);
+    try canvas.row("");
+}
+
+fn footerRunning(canvas: *tui.Canvas, v: View, content_w: usize) !void {
+    if (v.receipt_incomplete) try receiptRow(canvas, v, content_w);
     var lw: std.Io.Writer = .fixed(&canvas.scratch);
     try lw.print("{s}{s}", .{ theme.margin_pad, theme.faint });
     if (v.stopping) {
@@ -298,8 +393,8 @@ fn footerRunning(canvas: *tui.Canvas, v: View) !void {
     try canvas.writeRaw(lw.buffered());
 }
 
-fn footerDone(canvas: *tui.Canvas, v: View, compact_spread: bool) !void {
-    if (v.receipt.len > 0) try metaRow(canvas, "receipt", v.receipt);
+fn footerDone(canvas: *tui.Canvas, v: View, compact_spread: bool, content_w: usize) !void {
+    if (v.receipt_incomplete or v.receipt.len > 0) try receiptRow(canvas, v, content_w);
     var lw: std.Io.Writer = .fixed(&canvas.scratch);
     try lw.print("{s}{s}", .{ theme.margin_pad, theme.faint });
     try writeKey(&lw, "any key", "exit");
@@ -308,23 +403,57 @@ fn footerDone(canvas: *tui.Canvas, v: View, compact_spread: bool) !void {
     try canvas.writeRaw(lw.buffered());
 }
 
+fn receiptRow(canvas: *tui.Canvas, v: View, content_w: usize) !void {
+    const note = if (!v.receipt_incomplete) "" else if (v.receipt.len > 0) "incomplete, at " else "not saved";
+    try notedRow(canvas, "receipt", note, v.receipt, content_w);
+}
+
 /// `value` is never ours: a device name arrives off the wire, a model
 /// path off the command line, a receipt path from the filesystem. One
 /// `\x1b` in any of them would let its source move the cursor, repaint
 /// rows, or write the clipboard through OSC 52 — and even without
 /// malice it breaks the layout, because an escape measures as zero
-/// cells. See `tui/sanitize.zig`.
-fn metaRow(canvas: *tui.Canvas, key: []const u8, value: []const u8) !void {
+/// cells. See `tui/sanitize.zig`. A path has no bound worth relying on
+/// either: one wider than the row is cut, and the table printed at the end
+/// has it whole.
+fn metaRow(canvas: *tui.Canvas, key: []const u8, value: []const u8, content_w: usize) !void {
+    try notedRow(canvas, key, "", value, content_w);
+}
+
+/// What each engine was asked for. Where there is no room for all of it, the
+/// printed table tells that the warm-up is left out of the numbers.
+fn policyRow(canvas: *tui.Canvas, v: View, content_w: usize) !void {
+    const cells = content_w -| key_cells;
+    var buf: [128]u8 = undefined;
+    var policy: []const u8 = "";
+    for ([_][]const u8{ "warm-up excluded, ", "" }) |warm_up| {
+        policy = try std.fmt.bufPrint(
+            &buf,
+            "{d} reps ({s}), {s}{d} threads, pp{d}/tg{d}",
+            .{ v.reps, v.stat, warm_up, v.threads, v.n_prompt, v.n_generate },
+        );
+        if (policy.len <= cells) break;
+    }
+    try metaRow(canvas, "policy", wholeWords(policy, cells), content_w);
+}
+
+/// The column a row's key stands in.
+const key_cells = 9;
+
+/// `metaRow` with `note`, which is ours, ahead of the value.
+fn notedRow(canvas: *tui.Canvas, key: []const u8, note: []const u8, value: []const u8, content_w: usize) !void {
     var lw: std.Io.Writer = .fixed(&canvas.scratch);
-    try lw.print("{s}{s}{s: <9}{s}", .{
+    try lw.print("{s}{s}{f}{s}{s}", .{
         theme.margin_pad,
         theme.label,
-        key,
+        tty.column(key, key_cells),
         theme.sub,
+        note,
     });
-    try tui.sanitize.write(&lw, value);
+    var value_buf: [512]u8 = undefined;
+    try lw.writeAll(tty.fitted(&value_buf, value, content_w));
     try lw.writeAll(theme.reset);
-    try canvas.row(lw.buffered());
+    try cutRow(canvas, lw.buffered(), content_w);
 }
 
 fn writeKey(lw: *std.Io.Writer, key: []const u8, action: []const u8) !void {
@@ -415,14 +544,14 @@ test "the finished screen carries the ratios and the receipt path" {
     var v = testView();
     v.done = true;
     v.receipt = "zzzbench-runs/20260828-120631-abc";
-    v.arms[0].prefill_tps = 347.52;
-    v.arms[0].decode_tps = 87.08;
-    v.arms[0].prefill_ratio = 1;
-    v.arms[0].decode_ratio = 1;
-    v.arms[1].prefill_tps = 515.36;
-    v.arms[1].decode_tps = 98.99;
-    v.arms[1].prefill_ratio = 1.4829;
-    v.arms[1].decode_ratio = 1.1368;
+    v.arms[0].metrics.getPtr(.prefill).tps = 347.52;
+    v.arms[0].metrics.getPtr(.decode).tps = 87.08;
+    v.arms[0].metrics.getPtr(.prefill).ratio = 1;
+    v.arms[0].metrics.getPtr(.decode).ratio = 1;
+    v.arms[1].metrics.getPtr(.prefill).tps = 515.36;
+    v.arms[1].metrics.getPtr(.decode).tps = 98.99;
+    v.arms[1].metrics.getPtr(.prefill).ratio = 1.4829;
+    v.arms[1].metrics.getPtr(.decode).ratio = 1.1368;
 
     var buf: [16 * 1024]u8 = undefined;
     const frame = try drawToBuf(v, &buf);
@@ -438,10 +567,10 @@ test "the finished screen carries the ratios and the receipt path" {
 test "an arm that published nothing renders a dash, not a zero" {
     var v = testView();
     v.done = true;
-    v.arms[0].prefill_tps = 300;
-    v.arms[0].decode_tps = 80;
-    v.arms[1].decode_tps = null;
-    v.arms[1].prefill_tps = null;
+    v.arms[0].metrics.getPtr(.prefill).tps = 300;
+    v.arms[0].metrics.getPtr(.decode).tps = 80;
+    v.arms[1].metrics.getPtr(.decode).tps = null;
+    v.arms[1].metrics.getPtr(.prefill).tps = null;
     v.arms[1].failures = 2;
 
     var buf: [16 * 1024]u8 = undefined;
@@ -479,6 +608,110 @@ test "text this screen did not write cannot drive the terminal" {
     try testing.expect(std.mem.indexOf(u8, frame, "\x1b[31m") == null);
 }
 
+test "an engine's label takes the same column with an escape in it as without" {
+    var v = testView();
+    const plain = "llama.cpp";
+    v.arms[1].label = "llama\x1b[1;1Hcpp";
+    var buf: [16 * 1024]u8 = undefined;
+    var other: [16 * 1024]u8 = undefined;
+    const hostile = try drawToBuf(v, &buf);
+    v.arms[1].label = plain;
+    const expected = try drawToBuf(v, &other);
+    try testing.expectEqual(cellOf(expected, plain, "·"), cellOf(hostile, "llama?[1;1Hcpp", "·"));
+}
+
+test "a name or a path of any length is cut to its row, not lost with the frame" {
+    var v = testView();
+    v.done = true;
+    v.model = "/models/\x1b[31m" ++ "m" ** 3000 ++ ".gguf";
+    v.receipt = "/receipts/" ++ "r" ** 3000;
+    v.device = "d" ** 100;
+    for ([_]bool{ false, true }) |incomplete| {
+        v.receipt_incomplete = incomplete;
+        var buf: [16 * 1024]u8 = undefined;
+        const frame = try drawToBuf(v, &buf);
+        var lines = std.mem.splitScalar(u8, frame, '\n');
+        while (lines.next()) |line| try testing.expect(tui.cell.width(line) <= theme.margin + 92);
+        try testing.expect(std.mem.indexOf(u8, frame, "/models/?[31mmmm") != null);
+        try testing.expect(std.mem.indexOf(u8, frame, "/receipts/rrr") != null);
+    }
+}
+
+/// Four engines at one of the stages a screen can catch them in, with `reps`
+/// repetitions each and the warm-up.
+fn stagedView(stage: enum { running, done, failed }, reps: u8) View {
+    var v = testView();
+    v.reps = reps;
+    v.arm_count = 4;
+    v.done = stage != .running;
+    v.receipt = "zzzbench-runs/example";
+    for (v.arms[0..v.arm_count], [_][]const u8{ "zzz", "llama.cpp", "example-engine-one", "engine-4" }, 0..) |*arm, label, index| {
+        arm.* = .{ .label = label, .cell_count = @as(usize, reps) + 1 };
+        for (arm.cells[0..arm.cell_count]) |*cell| cell.* = if (stage == .failed) .failed else .done;
+        if (stage == .failed) arm.failures = arm.cell_count;
+        // A failed warm-up leaves the rates standing.
+        if (stage == .running or (stage == .failed and index % 2 == 0)) continue;
+        const stats: result_mod.Stats = .{ .count = reps, .min = 1234.56, .max = 1234.56, .mean = 1234.56, .spread_pct = 20 };
+        arm.metrics = .initFill(.{ .tps = 1234.56, .ratio = 12.34, .stats = stats });
+    }
+    if (stage == .running) v.live = .{ .arm = 1, .round = reps };
+    return v;
+}
+
+test "no row is wider than the terminal, and none shows half a number" {
+    // The narrowest the layout is drawn for, both sides of where the columns
+    // close up, the usual two, and two it is too small for.
+    for ([_][2]u16{ .{ 56, 20 }, .{ 56, 60 }, .{ 64, 24 }, .{ 65, 24 }, .{ 80, 24 }, .{ 86, 60 }, .{ 80, 19 }, .{ 52, 24 } }) |size| {
+        const port = tui.Viewport.fromWinsize(.{ .col = size[0], .row = size[1], .xpixel = 0, .ypixel = 0 }, theme.limits);
+        inline for (.{ .running, .done, .failed }) |stage| for ([_]u8{ 1, 3, 6, 7, 9, 16 }) |reps| {
+            var buf: [frame_buf_size]u8 = undefined;
+            var out: std.Io.Writer = .fixed(&buf);
+            try draw(stagedView(stage, reps), port, &out);
+            errdefer std.debug.print("{d}x{d} {t} {d} reps\n{s}\n", .{ size[0], size[1], stage, reps, out.buffered() });
+            var lines = std.mem.splitScalar(u8, out.buffered(), '\n');
+            while (lines.next()) |line| try testing.expect(tui.cell.width(line) < size[0]);
+            for ([_][]const u8{ "PHONE01", "/data/local/tmp/", "pp128/tg32", "ENG", "zzz " }) |text| {
+                try testing.expect(std.mem.indexOf(u8, out.buffered(), text) != null);
+            }
+            try expectWhole(out.buffered(), "1234.56");
+            try expectWhole(out.buffered(), "12.34x");
+            try testing.expectEqual(std.mem.count(u8, out.buffered(), "spread 2"), std.mem.count(u8, out.buffered(), "spread 20.00%"));
+        };
+    }
+}
+
+/// Wherever `number` starts in `frame` it is all there.
+fn expectWhole(frame: []const u8, number: []const u8) !void {
+    const start = number[0..3];
+    var cursor: usize = 0;
+    while (std.mem.indexOfPos(u8, frame, cursor, start)) |at| : (cursor = at + 1) {
+        if (at > 0 and std.ascii.isDigit(frame[at - 1])) continue;
+        try testing.expect(std.mem.startsWith(u8, frame[at..], number));
+    }
+}
+
+test "the header stands over its columns, however many rounds there are" {
+    for ([_]u16{ 56, 80, 120 }) |cols| for ([_]u8{ 1, 7, 16 }) |reps| {
+        var buf: [frame_buf_size]u8 = undefined;
+        var out: std.Io.Writer = .fixed(&buf);
+        const port = tui.Viewport.fromWinsize(.{ .col = cols, .row = 60, .xpixel = 0, .ypixel = 0 }, theme.limits);
+        try draw(stagedView(.done, reps), port, &out);
+        errdefer std.debug.print("{d} columns, {d} reps\n{s}\n", .{ cols, reps, out.buffered() });
+        try testing.expectEqual(cellOf(out.buffered(), "ENGIN", "ROUNDS"), cellOf(out.buffered(), "zzz ", "✓"));
+        try testing.expectEqual(cellOf(out.buffered(), "ENGIN", "PREFILL"), cellOf(out.buffered(), "zzz ", "1234.56"));
+    };
+}
+
+/// The cell `text` starts at in the row that shows `row`.
+fn cellOf(frame: []const u8, row: []const u8, text: []const u8) ?usize {
+    var lines = std.mem.splitScalar(u8, frame, '\n');
+    while (lines.next()) |line| {
+        if (std.mem.indexOf(u8, line, row) == null) continue;
+        return tui.cell.width(line[0 .. std.mem.indexOf(u8, line, text) orelse return null]);
+    }
+    return null;
+}
+
 test "completed comparisons keep all engines and the footer within the viewport" {
     const labels = [_][]const u8{
         "engine-1", "engine-2", "engine-3", "engine-4",
@@ -491,12 +724,10 @@ test "completed comparisons keep all engines and the footer within the viewport"
         arm.* = .{
             .label = label,
             .cell_count = 4,
-            .prefill_tps = 100,
-            .decode_tps = 50,
-            .prefill_ratio = 1,
-            .decode_ratio = 1,
-            .prefill_stats = comparison.measurement_stats.summarize(&.{ 90, 110 }),
-            .decode_stats = comparison.measurement_stats.summarize(&.{ 40, 60 }),
+            .metrics = .init(.{
+                .prefill = .{ .tps = 100, .ratio = 1, .stats = .{ .count = 2, .min = 90, .max = 110, .mean = 100, .spread_pct = 20 } },
+                .decode = .{ .tps = 50, .ratio = 1, .stats = .{ .count = 2, .min = 40, .max = 60, .mean = 50, .spread_pct = 40 } },
+            }),
         };
     }
     for ([_]usize{ 2, 6, 8 }) |count| {
@@ -535,10 +766,10 @@ test "compact comparisons keep unknown and missing spreads distinct" {
     v.done = true;
     v.arm_count = max_arms;
     for (&v.arms) |*arm| {
-        arm.prefill_stats = comparison.measurement_stats.summarize(&.{100});
-        arm.decode_stats = comparison.measurement_stats.summarize(&.{ 40, 60 });
+        arm.metrics.getPtr(.prefill).stats = .{ .count = 1, .min = 100, .max = 100, .mean = 100, .spread_pct = null };
+        arm.metrics.getPtr(.decode).stats = .{ .count = 2, .min = 40, .max = 60, .mean = 50, .spread_pct = 40 };
     }
-    v.arms[0].decode_stats = null;
+    v.arms[0].metrics.getPtr(.decode).stats = null;
     var buf: [frame_buf_size]u8 = undefined;
     var out: std.Io.Writer = .fixed(&buf);
     try draw(v, .{ .cols = 86, .rows = 24, .content_w = 81 }, &out);

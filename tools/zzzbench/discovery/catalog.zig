@@ -8,11 +8,12 @@ const device = @import("device.zig");
 const ios = @import("ios.zig");
 const ssh = @import("ssh.zig");
 const ssh_config = @import("ssh_config.zig");
+const tty = @import("../tty.zig");
 const wire = @import("../wire.zig");
 
 pub const Filter = enum { all, android, ios, host, linux };
 
-/// What a scan found.
+/// What a scan found. The rows are in the scan's `arena`.
 pub const Inventory = struct {
     candidates: []device.Candidate,
     unlisted: Unlisted = .{},
@@ -24,7 +25,7 @@ pub const Unlisted = struct {
     android: bool = false,
     ios: bool = false,
 
-    /// What to tell whoever chooses among the devices that were found.
+    /// What to tell whoever chooses among the devices that were found. Static.
     pub fn notice(self: Unlisted) ?[]const u8 {
         if (self.android and self.ios) return "adb and devicectl both failed — Android phones, iPhones and iPads are not listed";
         if (self.android) return "adb failed — Android phones are not listed";
@@ -38,6 +39,8 @@ pub const Unlisted = struct {
 /// `config_hosts` are the aliases of this Mac's SSH config
 /// (`ssh_config.hosts`), listed last and not contacted at all: a picker
 /// checks them once its SSH group is opened (`ssh_checks`).
+///
+/// The rows are `arena`'s. Those of `config_hosts` keep its strings.
 pub fn scan(
     gpa: std.mem.Allocator,
     arena: std.mem.Allocator,
@@ -89,7 +92,7 @@ pub fn scan(
     return .{ .candidates = try arena.dupe(device.Candidate, candidates.items), .unlisted = unlisted };
 }
 
-/// The SSH config rows among `candidates`, by index.
+/// The SSH config rows among `candidates`, by index, in a list of `arena`'s.
 pub fn configRows(arena: std.mem.Allocator, candidates: []const device.Candidate) ![]usize {
     var rows: std.ArrayListUnmanaged(usize) = .empty;
     for (candidates, 0..) |candidate, index| {
@@ -111,14 +114,14 @@ fn endpointProbeState(endpoint: []const u8) device.ProbeState {
 pub fn writeTable(writer: *std.Io.Writer, candidates: []const device.Candidate) !void {
     try writer.writeAll("ID                       PLATFORM  TRANSPORT   STATE         PROBE     NAME                   SOC              SOURCE\n");
     for (candidates) |candidate| {
-        try writer.print("{s: <24} {s: <9} {s: <11} {s: <13} {s: <9} {s: <22} {s: <16} {s}\n", .{
-            candidate.id,
-            candidate.platformName(),
+        try writer.print("{f} {f} {s: <11} {f} {s: <9} {f} {f} {s}\n", .{
+            tty.column(candidate.id, 24),
+            tty.column(candidate.platformName(), 9),
             candidate.transport,
-            candidate.transport_state,
+            tty.column(candidate.transport_state, 13),
             candidate.probe_state.label(),
-            candidate.name,
-            candidate.soc,
+            tty.column(candidate.name, 22),
+            tty.column(candidate.soc, 16),
             sourceLabel(candidate.source),
         });
     }
@@ -177,6 +180,22 @@ test "device JSON is stable and scriptable" {
         "[{\"id\":\"pixel\",\"platform\":\"android\",\"name\":\"Pixel 8\",\"soc\":\"\",\"transport\":\"adb-usb\",\"transport_state\":\"ready\",\"selectable\":true,\"probe_state\":\"live\",\"source\":\"discovered\",\"address\":\"\"}]\n",
         writer.buffered(),
     );
+}
+
+test "an SSH host's name cannot drive the terminal from the device table, nor bend it" {
+    const candidates = [_]device.Candidate{
+        .{ .platform = .linux, .id = "ssh:pi\u{9b}2J", .name = "pi\u{9b}2J", .transport = "ssh", .transport_state = "ready", .source = .ssh_config },
+        .{ .platform = .ios, .id = "phone", .name = "Zoë's phone", .transport = "coredevice" },
+    };
+    var buf: [512]u8 = undefined;
+    var writer: std.Io.Writer = .fixed(&buf);
+    try writeTable(&writer, &candidates);
+    try std.testing.expectEqualStrings(
+        \\ID                       PLATFORM  TRANSPORT   STATE         PROBE     NAME                   SOC              SOURCE
+        \\ssh:pi?2J                linux     ssh         ready         unknown   pi?2J                                   ssh-config
+        \\phone                    ios       coredevice  ready         unknown   Zoë's phone                             discovered
+        \\
+    , writer.buffered());
 }
 
 test "filtered discovery propagates its scanner failure" {
