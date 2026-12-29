@@ -151,6 +151,13 @@ pub const Telemetry = struct {
         return self.firmware_since_boot_after & ~(self.firmware_since_boot_before orelse self.firmware_since_boot_after);
     }
 
+    /// Whether the device said anything of its firmware, also if only in the
+    /// frame from before the run, which counts against it.
+    pub fn sawFirmware(self: Telemetry) bool {
+        return self.firmware_samples > 0 or self.firmware_since_boot_before != null or
+            self.firmware_unreadable or self.firmware_read_failed;
+    }
+
     pub fn sawArmClock(self: Telemetry) bool {
         return self.arm_clock_mhz_max >= self.arm_clock_mhz_min;
     }
@@ -532,7 +539,7 @@ pub const FakeProbe = struct {
         try self.sendBytes(frame);
     }
 
-    const Tick = struct {
+    pub const Tick = struct {
         soc_temp_mc: i32 = std.math.minInt(i32),
         power_mw: u32 = std.math.maxInt(u32),
         throttling: u8 = 0,
@@ -549,7 +556,7 @@ pub const FakeProbe = struct {
     /// The 10 Hz tick keeps arriving during a run. The client has to
     /// step over it without losing the frame boundary — and, since it is
     /// the socket's only reader, record what it said.
-    fn sendTelemetry(self: *FakeProbe, tick: Tick) !void {
+    pub fn sendTelemetry(self: *FakeProbe, tick: Tick) !void {
         var frame = proto.sentinelFrame(1);
         frame.soc_temp_mc = tick.soc_temp_mc;
         frame.power_mw = tick.power_mw;

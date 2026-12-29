@@ -25,7 +25,7 @@ pub const Failure = enum {
     not_run,
     rejected,
     /// The run finished, but the device was in no state to measure:
-    /// throttled, swapping, or with a throttle state it would not show.
+    /// throttled, swapping, or in a state it would not show.
     /// `reason` names each condition; the numbers stay in the receipt.
     conditions,
     timeout,
@@ -127,7 +127,40 @@ pub const Result = struct {
     pub fn baseline(self: *const Result) *const ArmResult {
         return &self.arms[0];
     }
+
+    /// Whether any engine has a rate for either phase. Without one there is
+    /// nothing but failures to read.
+    pub fn anyRate(self: Result) bool {
+        for (self.arms) |arm| {
+            for (arm.metrics.values) |metric| if (metric.tps != null) return true;
+        }
+        return false;
+    }
 };
+
+test "one rate of one engine makes a result, and numbers that make up none do not" {
+    const fixture = @import("fixture.zig");
+    try std.testing.expect(fixture.result.anyRate());
+    try std.testing.expect(!fixture.cut_short.anyRate());
+
+    // One good repetition of two.
+    var repetitions = [_]Repetition{
+        .{ .round = 1, .measured = true, .sample = .{ .decode_tps = 20 } },
+        .{ .round = 2, .measured = true, .failure = .timeout },
+    };
+    var arms = [_]ArmResult{
+        .{ .id = "zzz", .label = "zzz", .fidelity = .streaming, .repetitions = &repetitions },
+        .{ .id = "llamacpp", .label = "llama.cpp", .fidelity = .summary, .repetitions = &repetitions },
+    };
+    var result = fixture.result;
+    result.arms = &arms;
+    try std.testing.expect(!result.anyRate());
+    for (std.enums.values(Phase)) |phase| {
+        arms[1].metrics = .initFill(.{});
+        arms[1].metrics.set(phase, .{ .tps = 20 });
+        try std.testing.expect(result.anyRate());
+    }
+}
 
 test "failure labels are the ones stored receipts use" {
     const labels = [_][]const u8{

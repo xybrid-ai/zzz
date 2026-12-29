@@ -66,13 +66,13 @@ fn conditions(out: *std.Io.Writer, result: result_mod.Result) !void {
     var swap = false;
     for (result.arms) |arm| {
         for (arm.repetitions) |rep| {
-            if (rep.telemetry.firmware_samples > 0 or rep.telemetry.firmware_unreadable or rep.telemetry.firmware_read_failed) firmware = true;
+            if (rep.telemetry.sawFirmware()) firmware = true;
             if (rep.telemetry.swap_samples > 0) swap = true;
         }
     }
     try out.writeAll("Device conditions: a repetition is void if ");
-    if (firmware) try out.writeAll("the firmware reports throttling, under-voltage or a frequency cap at any point in it, or if ");
-    try out.writeAll("pages are swapped out while it runs. ");
+    if (firmware) try out.writeAll("the firmware reports throttling, under-voltage or a frequency cap at any point in it, if ");
+    try out.writeAll("pages are swapped out while it runs, or if the probe reports nothing while it runs. ");
     if (!firmware) try out.writeAll("This device reported no firmware throttle state, so throttling was not judged. ");
     if (!swap) try out.writeAll("Swap traffic was not sampled. ");
     try out.writeAll("\n\n");
@@ -246,6 +246,36 @@ test "a Linux run's report says what voids a repetition and what it could not ju
     defer android.deinit();
     try write(&android.writer, .{ .run_id = 1, .device = "phone", .model_path = "m", .model_sha256 = "", .policy = .{}, .arms = &arms }, .{});
     try std.testing.expect(std.mem.indexOf(u8, android.written(), "Device conditions") == null);
+}
+
+test "a throttle state seen only as a run started is one the report and the JSON know of" {
+    var reps = [_]result_mod.Repetition{.{
+        .round = 1,
+        .measured = true,
+        .failure = .conditions,
+        .reason = "firmware reported throttled",
+        .telemetry = .{ .firmware_now = proto.firmware_throttled, .firmware_since_boot_before = 0x4 },
+    }};
+    var arms = [_]result_mod.ArmResult{.{ .id = "zzz", .label = "zzz", .fidelity = .summary, .repetitions = &reps }};
+    const result: result_mod.Result = .{ .run_id = 1, .device = "pi", .model_path = "m", .model_sha256 = "", .policy = .{}, .conditions = .linux, .arms = &arms };
+    var out = std.Io.Writer.Allocating.init(std.testing.allocator);
+    defer out.deinit();
+    try write(&out.writer, result, .{});
+    try std.testing.expect(std.mem.indexOf(u8, out.written(), "a repetition is void if the firmware reports throttling") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out.written(), "throttling was not judged") == null);
+
+    out.clearRetainingCapacity();
+    try @import("json.zig").writeResult(&out.writer, result);
+    const document = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, out.written(), .{});
+    defer document.deinit();
+    const rep = document.value.object.get("engines").?.array.items[0].object.get("repetitions").?.array.items[0].object;
+    const firmware = rep.get("telemetry").?.object.get("firmware").?.object;
+    try std.testing.expectEqual(0, firmware.get("samples").?.integer);
+    try std.testing.expectEqualStrings("0x4", firmware.get("throttle_now").?.string);
+    // No frame of the run itself says what the bits were after it.
+    const since_boot = firmware.get("since_boot").?.array.items;
+    try std.testing.expectEqualStrings("0x4", since_boot[0].string);
+    try std.testing.expectEqual(.null, since_boot[1]);
 }
 
 test "report escapes metadata and preserves failed results without invented rates" {

@@ -270,7 +270,9 @@ fn runOnce(
 ///   earlier pressure pushed out, returning to processes that woke, and
 ///   each run's engine is a fresh process none of whose pages were out;
 /// - the device has the firmware interface but would not show it, or a
-///   read of it failed, because unknown is never clean.
+///   read of it failed, because unknown is never clean;
+/// - no frame arrived while it ran, for the same reason. The probe promises
+///   one just before the end, so a run too short for any other has that one.
 fn conditionsReason(arena: std.mem.Allocator, seen: exec_client.Telemetry) error{OutOfMemory}!?[]const u8 {
     var text: std.Io.Writer.Allocating = .init(arena);
     writeConditions(&text, seen) catch |err| switch (err) {
@@ -304,6 +306,10 @@ fn writeConditions(text: *std.Io.Writer.Allocating, seen: exec_client.Telemetry)
     if (seen.firmware_read_failed) {
         if (text.written().len > 0) try out.writeAll("; ");
         try out.writeAll("throttle state unknown: a firmware read failed");
+    }
+    if (seen.samples == 0) {
+        if (text.written().len > 0) try out.writeAll("; ");
+        try out.writeAll("device state unknown: the probe sent no telemetry while it ran");
     }
 }
 
@@ -376,6 +382,9 @@ const json_mod = @import("json.zig");
 
 /// A transport that answers with canned output.
 const FakeTransport = struct {
+    /// What a probe reports of a device with nothing wrong.
+    const clean: exec_client.Telemetry = .{ .samples = 1 };
+
     /// tok/s the arm reports on each round; index 0 is the warm-up.
     prefill: [2][]const f64,
     decode: [2][]const f64,
@@ -389,8 +398,8 @@ const FakeTransport = struct {
     /// Stands in for a streaming adapter: this arm answers with real
     /// `EngineReport` frames instead of a JSON summary.
     stream_binary_arm: ?usize = null,
-    /// Device conditions this arm reports on `conditions_round`; every
-    /// other repetition reports none.
+    /// Device conditions this arm reports on `conditions_round`; in every
+    /// other repetition the probe finds nothing wrong.
     conditions_arm: ?usize = null,
     conditions_round: u8 = 0,
     conditions: exec_client.Telemetry = .{},
@@ -439,7 +448,7 @@ const FakeTransport = struct {
                 const bytes: *const [@sizeOf(proto.EngineReport)]u8 = @ptrCast(&report);
                 sink.write(sink.context, .stdout, bytes);
             }
-            return .{ .kind = .exited, .reason = .none, .exit_code = 0 };
+            return .{ .kind = .exited, .reason = .none, .exit_code = 0, .telemetry = clean };
         }
 
         var buf: [256]u8 = undefined;
@@ -467,7 +476,7 @@ const FakeTransport = struct {
             .exit_code = 0,
             .stdout_bytes = body.len,
             .out_of_order = if (self.gap_arm == invocation.arm and self.gap_round == invocation.round) 1 else 0,
-            .telemetry = if (reported) self.conditions else .{},
+            .telemetry = if (reported) self.conditions else clean,
         };
     }
 };
@@ -579,7 +588,7 @@ test "on a Linux device a throttled repetition is void; its numbers stay in the 
         .decode = .{ &.{ 1, 9, 10, 11 }, &.{ 2, 4, 5, 6 } },
         .conditions_arm = 1,
         .conditions_round = 2,
-        .conditions = .{ .firmware_samples = 40, .firmware_now = proto.firmware_soft_temp_limit },
+        .conditions = .{ .samples = 40, .firmware_samples = 40, .firmware_now = proto.firmware_soft_temp_limit },
     };
     defer fake.deinit();
 
@@ -616,7 +625,7 @@ test "a voided repetition does not upset the next one's streaming parse" {
         .stream_binary_arm = 0,
         .conditions_arm = 1,
         .conditions_round = 1,
-        .conditions = .{ .swap_samples = 20, .swapped_out = true },
+        .conditions = .{ .samples = 20, .swap_samples = 20, .swapped_out = true },
     };
     defer fake.deinit();
 
@@ -639,7 +648,7 @@ test "an Android device's repetitions are not judged on the same conditions" {
         .decode = .{ &.{ 1, 9, 10, 11 }, &.{ 2, 4, 5, 6 } },
         .conditions_arm = 1,
         .conditions_round = 2,
-        .conditions = .{ .swap_samples = 40, .swapped_out = true },
+        .conditions = .{ .samples = 40, .swap_samples = 40, .swapped_out = true },
     };
     defer fake.deinit();
 
@@ -652,9 +661,10 @@ test "each condition that voids a run is named, and a clean run has none" {
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    try testing.expectEqual(@as(?[]const u8, null), try conditionsReason(a, .{}));
+    try testing.expectEqual(@as(?[]const u8, null), try conditionsReason(a, .{ .samples = 1 }));
     // Clean, with the soft limit already hit some time before the run.
     try testing.expectEqual(@as(?[]const u8, null), try conditionsReason(a, .{
+        .samples = 10,
         .firmware_samples = 10,
         .firmware_since_boot_before = 0x8,
         .firmware_since_boot_after = 0x8,
@@ -662,6 +672,7 @@ test "each condition that voids a run is named, and a clean run has none" {
     // Under-voltage came and went between samples: only "since boot"
     // shows it, and it is named once, not again as "now".
     try testing.expectEqualStrings("firmware reported between samples under-voltage", (try conditionsReason(a, .{
+        .samples = 10,
         .firmware_samples = 10,
         .firmware_since_boot_before = 0x8,
         .firmware_since_boot_after = 0x9,
@@ -669,6 +680,7 @@ test "each condition that voids a run is named, and a clean run has none" {
     try testing.expectEqualStrings(
         "firmware reported ARM frequency capped, soft temperature limit; pages swapped out",
         (try conditionsReason(a, .{
+            .samples = 10,
             .firmware_samples = 10,
             .firmware_now = proto.firmware_arm_capped | proto.firmware_soft_temp_limit,
             .firmware_since_boot_before = 0,
@@ -678,12 +690,19 @@ test "each condition that voids a run is named, and a clean run has none" {
         })).?,
     );
     // Pages coming back in, alone, are recorded and void nothing.
-    try testing.expectEqual(@as(?[]const u8, null), try conditionsReason(a, .{ .swap_samples = 10, .swapped_in = true }));
-    const unknown = (try conditionsReason(a, .{ .firmware_unreadable = true })).?;
+    try testing.expectEqual(@as(?[]const u8, null), try conditionsReason(a, .{ .samples = 10, .swap_samples = 10, .swapped_in = true }));
+    const unknown = (try conditionsReason(a, .{ .samples = 10, .firmware_unreadable = true })).?;
     try testing.expect(std.mem.indexOf(u8, unknown, "video group") != null);
     try testing.expectEqualStrings(
         "throttle state unknown: a firmware read failed",
-        (try conditionsReason(a, .{ .firmware_samples = 9, .firmware_read_failed = true })).?,
+        (try conditionsReason(a, .{ .samples = 10, .firmware_samples = 9, .firmware_read_failed = true })).?,
+    );
+    // No frame while it ran. What the last one before it showed still counts.
+    const none = "device state unknown: the probe sent no telemetry while it ran";
+    try testing.expectEqualStrings(none, (try conditionsReason(a, .{})).?);
+    try testing.expectEqualStrings(
+        "firmware reported throttled; " ++ none,
+        (try conditionsReason(a, .{ .firmware_now = proto.firmware_throttled })).?,
     );
 }
 
@@ -1096,7 +1115,7 @@ fn compareOnce(gpa: std.mem.Allocator, arena: std.mem.Allocator) !void {
         .decode = .{ &.{ 0, 9 }, &.{ 0, 4 } },
         .conditions_arm = 1,
         .conditions_round = 1,
-        .conditions = .{ .firmware_samples = 40, .firmware_now = proto.firmware_soft_temp_limit },
+        .conditions = .{ .samples = 40, .firmware_samples = 40, .firmware_now = proto.firmware_soft_temp_limit },
     };
     defer fake.deinit();
     var plan = testPlan(.{ .reps = 1, .warmup = false });
@@ -1336,10 +1355,10 @@ test "a result holds no memory that running used, and its JSON is exact" {
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
     var replay: Replay = .{ .runs = &.{
-        .{ .stdout = std.mem.asBytes(&finalReport(100, 20)) },
+        .{ .stdout = std.mem.asBytes(&finalReport(100, 20)), .telemetry = .{ .samples = 20 } },
         .{
             .stdout = "{\"prefill_tps\": \"50.5\", \"decode_tps\": 10}",
-            .telemetry = .{ .swap_samples = 20, .swapped_out = true },
+            .telemetry = .{ .samples = 20, .swap_samples = 20, .swapped_out = true },
         },
     } };
     var plan = testPlan(.{ .reps = 1, .warmup = false });

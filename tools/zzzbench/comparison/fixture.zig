@@ -122,32 +122,32 @@ var arms = [_]result_mod.ArmResult{
 };
 
 var baseline_repetitions = [_]result_mod.Repetition{
-    .{ .round = 0, .measured = false, .sample = .{ .prefill_tps = 80, .decode_tps = 18 } },
+    .{ .round = 0, .measured = false, .sample = .{ .prefill_tps = 80, .decode_tps = 18 }, .telemetry = .{ .samples = 4 } },
     .{
         .round = 1,
         .measured = true,
         .sample = .{ .prefill_tps = 90, .decode_tps = 20 },
-        .telemetry = .{ .firmware_samples = 4, .swap_samples = 4 },
+        .telemetry = .{ .samples = 4, .firmware_samples = 4, .swap_samples = 4 },
         .metrics = .{ .flags = 1, .user_ns = 1_500_000, .system_ns = 250_000, .minor_faults = 12, .major_faults = 3, .max_rss_bytes = 4096 },
     },
-    .{ .round = 2, .measured = true, .sample = .{ .prefill_tps = 110, .decode_tps = 20 } },
+    .{ .round = 2, .measured = true, .sample = .{ .prefill_tps = 110, .decode_tps = 20 }, .telemetry = .{ .samples = 4 } },
 };
 
 var comparator_repetitions = [_]result_mod.Repetition{
     .{ .round = 0, .measured = false, .failure = .timeout, .reason = "timeout", .exit_code = 137 },
-    .{ .round = 1, .measured = true, .sample = .{ .prefill_tps = 49, .decode_tps = 24 } },
-    .{ .round = 2, .measured = true, .sample = .{ .prefill_tps = 51, .decode_tps = 26 } },
+    .{ .round = 1, .measured = true, .sample = .{ .prefill_tps = 49, .decode_tps = 24 }, .telemetry = .{ .samples = 4 } },
+    .{ .round = 2, .measured = true, .sample = .{ .prefill_tps = 51, .decode_tps = 26 }, .telemetry = .{ .samples = 4 } },
 };
 
 var failed_repetitions = [_]result_mod.Repetition{
-    .{ .round = 0, .measured = false },
+    .{ .round = 0, .measured = false, .telemetry = .{ .samples = 4 } },
     .{
         .round = 1,
         .measured = true,
         .failure = .conditions,
         .reason = "pages swapped out",
         .sample = .{ .prefill_tps = 70 },
-        .telemetry = .{ .swap_samples = 4, .swapped_out = true },
+        .telemetry = .{ .samples = 4, .swap_samples = 4, .swapped_out = true },
     },
     .{ .round = 2, .measured = true, .failure = .nonzero_exit, .exit_code = 7 },
 };

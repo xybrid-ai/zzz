@@ -187,7 +187,7 @@ fn Repeated(comptime T: type, comptime max: usize) type {
 pub const ExitStatus = enum(u8) {
     success = 0,
     /// The work was done and its answer is a failure: a check that did not
-    /// hold, a run that broke off.
+    /// hold, a run that broke off, a comparison in which no engine has a rate.
     failed = 1,
     /// Nothing to answer with: bad usage, or something the command needs is
     /// missing, unreadable or refused.
@@ -1674,6 +1674,28 @@ test "a listing whose reader has gone says it was not written, and exits 2" {
     }
 }
 
+test "a command started without a stdout has no other file or connection take its place, and exits 2" {
+    const gpa = std.testing.allocator;
+    var env = std.process.Environ.Map.init(gpa);
+    defer env.deinit();
+    try env.put("PATH", "/no-such-zzzbench-test-path");
+    for ([_][]const []const u8{
+        &.{"--help"},               &.{"--logos"},                        &.{"engines"},                         &.{ "engines", "--json" },
+        &.{"models"},               &.{ "models", "--json" },             &.{ "devices", "--platform", "host" }, &.{ "devices", "--platform", "host", "--json" },
+        &.{ "ssh", "check", "pi" }, &.{ "ssh", "check", "pi", "--json" },
+    }) |args| {
+        const argv = try std.mem.concat(gpa, []const u8, &.{ &.{ "/bin/sh", "-c", "exec \"$0\" \"$@\" 1>&-", ExitTest.exe }, args });
+        defer gpa.free(argv);
+        const result = try ExitTest.process.capture(gpa, std.testing.io, argv, 10_000, &env);
+        defer result.deinit(gpa);
+        errdefer std.debug.print("{s}: {any}\n{s}\n", .{ args[0], result.term, result.stderr });
+        try std.testing.expectEqual(@intFromEnum(ExitStatus.setup), result.term.exited);
+        // One line that says why, and no trace.
+        try std.testing.expectStringStartsWith(result.stderr, "zzzbench");
+        try std.testing.expectEqual(1, std.mem.count(u8, result.stderr, "\n"));
+    }
+}
+
 test "a probe is not tested when its report cannot be written, and the command exits 2" {
     const io = std.testing.io;
     var contacts = try Contacts.init();
@@ -1697,8 +1719,7 @@ test "a probe is not tested when its report cannot be written, and the command e
         };
         defer ExitTest.process.cleanup(&child, io);
         const term = try ExitTest.process.wait(&child, io, .within(10 * std.time.ns_per_s));
-        // Its socket would have had the number of the closed stderr, and what
-        // is said there would have gone to the probe.
+        // Nobody would learn what came of the test.
         try std.testing.expect(!try contacts.connected());
         try std.testing.expectEqual(@intFromEnum(ExitStatus.setup), term.exited);
     }

@@ -308,10 +308,12 @@ that is short of a repetition gets no rate.
 
 On a Linux host, a repetition is void — recorded with its reason and left out of
 the results — if the firmware reports throttling, under-voltage, or a frequency
-cap during it, if pages are swapped out while it runs, or if the device has a
-firmware interface the probe cannot read. Android repetitions are not judged this
-way. Install `llama-bench` separately and configure its path in
-an adapter manifest if it differs from the built-in default.
+cap during it, if pages are swapped out while it runs, if the device has a
+firmware interface the probe cannot read, or if the probe reports nothing while it
+runs. A short run still counts, because the probe sends a last report just before
+the run ends. Android repetitions are not judged this way, nor are those of a
+probe too old to report these conditions. Install `llama-bench` separately and
+configure its path in an adapter manifest if it differs from the built-in default.
 
 Built-in adapters cover llama.cpp's `llama-bench`. Add your own with manifests
 in `~/.config/zzzbench/engines/` (or `$XDG_CONFIG_HOME/zzzbench/engines/`), or
@@ -400,7 +402,10 @@ with exit status `2`, and a few other command lines have changed:
 | `zzzbench devices help` listed the devices | Prints the help, as `--help` does wherever it stands |
 | `zzzbench ssh check --json my-pi` was refused | Runs, as `zzzbench ssh check my-pi --json` does |
 | `zzzbench ssh check @pi --json` printed a report of a check that could not run | Give the user too, or leave out the `@`: `zzzbench ssh check pi --json`. `@pi`, `pi@`, and a host with control characters or invalid UTF-8 are refused in any endpoint |
-| `ZZZBENCH_RUNS_DIR=DIR zzzbench compare ...` exited with `2` and ran nothing when it could not create its receipt in `DIR` | Runs, prints its numbers, and exits with `0`; a script that needs the receipt checks for it: `ls DIR/*/result.json` |
+| `ZZZBENCH_RUNS_DIR=DIR zzzbench compare ...` exited with `2` and ran nothing when it could not create its receipt in `DIR` | Runs, prints its numbers, and [exits](#exit-codes) as it would with a receipt; a script that needs one checks for it: `ls DIR/*/result.json` |
+| `zzzbench compare ...` exited with `0` when no engine had a result | Exits with `1`, and prints what went wrong as before |
+| `zzzbench compare ... >&-`, which has no stdout, sent its numbers to the probe and exited with `0` | Sends the probe nothing but requests, and exits with `2` |
+| `zzzbench --help` and the dashboard exited with `1` and an error trace when stdout could not be written, as on a full disk | Exit with `2`, and stderr says why |
 
 ### Output Changes
 
@@ -424,6 +429,9 @@ text was lost, cut without saying so, or shown as it came:
 | A comparison with `--prompt`, which [some adapters](adapters.md#fields-and-templates) take | Gave the length of the synthetic prompt, which was not used, as in `pp16/tg32` and `"n_prompt": 16` | The table, `SUMMARY.md`, and the screen say `text prompt`, and `policy.n_prompt` is null in `result.json`, `plan.json`, and `compare --json` |
 | `policy` in the same JSON | Did not say what the prompt was, nor the `--kernel` asked for | Ends with two more fields: `prompt_kind`, which is `synthetic` or `text`, and `kernel` |
 | A comparison that loses its probe | Tried every repetition left, which with a probe that hangs took over five minutes each, and gave `transport` as the reason for all of them | Ends there: the reason names the error, as in `ClientDeadline`, and the repetitions left are `not_run` |
+| A repetition on a Linux host during which the probe reported nothing | Counted, as if nothing had been wrong with the device | Is void, and its reason says `device state unknown` |
+| An engine whose good repetitions do not all report a phase, in the table and `SUMMARY.md` | Had no rate for it, and nothing said why | Still has none, and the reason, `no rate in some repetitions`, stands where the ratio would; in the JSON it is the phase's `ratio_reason` |
+| The Raspberry Pi firmware's state when only a report from before the run had it | `SUMMARY.md` said that throttling was not judged, though it had voided the repetition, and `telemetry.firmware` in the JSON was null | Both have it. The second value of `since_boot`, which is what the run left behind, is then null |
 | Repetitions that were not run, in the table and `SUMMARY.md` | A line for each, with an exit code | One line for each engine, as in `rounds 2 to 3: not run` |
 | `--logos` when its output cannot be written, as on a full disk | `SocketError` | The reason, as in `NoSpaceLeft` |
 | DEL and the characters U+0080 to U+009F in `result.json`, `plan.json`, and the `--json` of `compare`, `devices`, `models`, `engines`, and `ssh check` | Written as they came | Written as `\u` escapes, which a JSON reader turns back into the same characters |
@@ -493,15 +501,22 @@ so and the model is used all the same.
 
 | Exit | Meaning |
 |------|---------|
-| `0` | The command finished, or you closed the device picker without choosing |
-| `1` | The work ran and failed, such as an `ssh check` case, a `--probe-test`, or a broken dashboard session |
-| `2` | Bad usage, or something the command needs is missing, unreadable, or refused |
+| `0` | The command finished, or you closed the device picker without choosing. A comparison has a result for at least one engine |
+| `1` | The work ran and failed, such as an `ssh check` case, a `--probe-test`, a broken dashboard session, or a comparison with no result for any engine |
+| `2` | Bad usage, or something the command needs is missing, unreadable, or refused. A comparison could not run, or the output of any command could not be written, as on a full disk or with stdout closed |
 | `130` | `ssh check` was interrupted |
 
 When `devices`, `models`, or `engines` exits with `2`, the reason is on stderr and
-stdout stays empty, so a script never reads part of a list. `compare` exits with
-`0` once it prints a result; check the result for repetitions that failed, were
-void, or were not run. That holds even if its [receipt](#results) could not be
-saved: a script that needs the evidence should check that `result.json` is there,
-and stderr for anything else that is missing. [`ssh check`](#check-an-ssh-host)
-lists what each code means for its cases.
+stdout stays empty, so a script never reads part of a list.
+
+`compare` and `--vs` exit with `0` when at least one engine has a rate; check the
+result for engines without one, and for repetitions that failed, were void, or
+were not run. They exit with `1` when none has, including when you stopped the
+comparison or its probe was lost before any engine was done. What went wrong is
+then in the same table, JSON, and receipt as any result: the failed repetitions, or
+the reason why good ones make up no rate, such as `no rate in some repetitions`.
+Neither code says whether the [receipt](#results) could be saved: a script that
+needs the evidence should check that `result.json` is there, and stderr for
+anything else that is missing.
+
+[`ssh check`](#check-an-ssh-host) lists what each code means for its cases.
