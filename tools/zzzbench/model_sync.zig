@@ -218,10 +218,9 @@ fn prepareAndroid(
     const workspace_root = bootstrap_android.remoteWorkspacePath(workspace_path, &root_buf);
     const name = safeBasename(std.fs.path.basename(model.path));
     const hex = std.fmt.bytesToHex(digest, .lower);
-    // Content address goes in the directory, not the filename: the
-    // probe derives its Hello model name from the basename, and a
-    // `bd258782e35f-` prefix would ride all the way into the title bar
-    // and every screencap.
+    // The content address goes in the directory, not the filename: the
+    // probe derives its Hello model name from the basename, and the title
+    // bar shows that.
     const remote_dir = try std.fmt.allocPrint(gpa, "{s}/models/{s}", .{ workspace_root, hex[0..12] });
     defer gpa.free(remote_dir);
     const remote_path = try std.fmt.allocPrint(arena, "{s}/{s}", .{ remote_dir, name });
@@ -299,7 +298,7 @@ const PushProgress = struct {
 /// Headroom left free beside a model: the host keeps running, and a
 /// filesystem filled to the last block fails in ways that look like
 /// anything but a full disk.
-const free_space_margin: u64 = 64 * 1024 * 1024;
+const free_space_margin_bytes: u64 = 64 * 1024 * 1024;
 
 fn prepareSsh(
     gpa: std.mem.Allocator,
@@ -349,7 +348,7 @@ fn prepareSsh(
         if (!roomFor(slot.available, model.size_bytes)) {
             tty.diag(
                 "zzzbench: {f}: {d} MiB free beside {f}; the model needs {d} MiB and {d} MiB of headroom\n",
-                .{ tty.safe(host), slot.available.? >> 20, tty.safe(slot.path), model.size_bytes >> 20, free_space_margin >> 20 },
+                .{ tty.safe(host), slot.available.? >> 20, tty.safe(slot.path), model.size_bytes >> 20, free_space_margin_bytes >> 20 },
             );
             return error.NoSpaceOnDevice;
         }
@@ -373,7 +372,7 @@ fn prepareSsh(
 /// cleanly on a full disk, and leaves nothing behind.
 fn roomFor(available: ?u64, size: u64) bool {
     const free = available orelse return true;
-    const needed = std.math.add(u64, size, free_space_margin) catch return false;
+    const needed = std.math.add(u64, size, free_space_margin_bytes) catch return false;
     return free >= needed;
 }
 
@@ -386,8 +385,8 @@ test "a model needs its size plus headroom, and unknown space does not refuse" {
     try std.testing.expect(roomFor(null, 400 * mib));
     // The largest size the headroom can be added to, and one past it.
     const full: u64 = std.math.maxInt(u64);
-    try std.testing.expect(roomFor(full, full - free_space_margin));
-    try std.testing.expect(!roomFor(full, full - free_space_margin + 1));
+    try std.testing.expect(roomFor(full, full - free_space_margin_bytes));
+    try std.testing.expect(!roomFor(full, full - free_space_margin_bytes + 1));
 }
 
 /// Upload progress for the sync screen: bytes handed to ssh, repainted
@@ -514,6 +513,11 @@ fn upsertCache(
 /// Replace the cache file at `path`, creating its directory. The new text is
 /// on disk under a temporary name before it takes the old one's place, so an
 /// interrupted write leaves the previous cache whole.
+///
+/// Nothing locks it between `loadCache` and here, so of two benches at once
+/// the later can drop what the other recorded, which costs a checksum on the
+/// device. An entry it brings back is still true: the start of a model's
+/// digest is in its path, so the file there does not become another model.
 fn writeCache(gpa: std.mem.Allocator, io: std.Io, path: []const u8, entries: []const CacheEntry) !void {
     var output: std.Io.Writer.Allocating = .init(gpa);
     defer output.deinit();

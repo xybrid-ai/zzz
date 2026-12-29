@@ -19,7 +19,7 @@ const exec_client = @import("exec_client.zig");
 
 pub const Platform = enum { android, linux };
 
-/// The probe resolves no PATH: `argv[0]` must be a path it can `access`.
+/// The probe resolves no PATH: `argv[0]` must be a path it can `access`. Static.
 pub fn sha256sumPath(platform: Platform) []const u8 {
     return switch (platform) {
         .android => "/system/bin/sha256sum",
@@ -31,8 +31,9 @@ pub fn sha256sumPath(platform: Platform) []const u8 {
 /// not hurried.
 pub const timeout_ms: u32 = 10 * 60 * 1000;
 
-/// Lowercase hex per path, in order; "" where the device gave none.
-/// `error.HashIncomplete` when its answer did not arrive whole.
+/// Lowercase hex per path, in order; "" where the device gave none. The list
+/// and the digests are `arena`'s. `error.HashIncomplete` when the device's
+/// answer did not arrive whole.
 pub fn hash(
     arena: std.mem.Allocator,
     connection: *exec_client.Connection,
@@ -101,8 +102,9 @@ const Collected = struct {
     }
 };
 
-/// The digests in whole lines of `sha256sum` output, matched to `paths`. A
-/// last line without its newline was cut short, and could name a shorter path.
+/// The digests in whole lines of `sha256sum` output, matched to `paths` and
+/// copied into `arena`; "" for a path without one. A last line without its
+/// newline was cut short, and could name a shorter path.
 pub fn digestsFor(arena: std.mem.Allocator, output: []const u8, paths: []const []const u8) ![]const []const u8 {
     const digests = try arena.alloc([]const u8, paths.len);
     @memset(digests, "");

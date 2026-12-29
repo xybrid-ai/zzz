@@ -25,9 +25,7 @@ const Session = @import("session.zig").Session;
 pub const ssh_model_refusal = "model picker unavailable: no model target for this SSH device, " ++
     "and this Mac's runner cannot stand in for it";
 
-/// Draws the sync screen on demand. Owns nothing but the spinner
-/// position, so a phase that reports no measurable progress still
-/// visibly moves between frames.
+/// Draws the sync screen, with a spinner that moves on with every frame.
 pub const SyncPainter = struct {
     tick: usize = 0,
 
@@ -46,22 +44,19 @@ pub const SyncPainter = struct {
         self.tick += 1;
         var shown = status;
         shown.tick = self.tick;
-        // A frame that cannot be drawn must not abort a sync that
-        // is already uploading; the flash reports the outcome.
+        // A frame that cannot be drawn must not abort a sync.
         picker_screen.renderSync(shown) catch {};
     }
 };
 
-/// One place a selected model can land. `socket` is the connection
-/// to configure, or null for the host-local runner in a session
-/// that has no discovery metadata to attach it to.
+/// A device a chosen model goes to. `socket` is its index in the device set, or
+/// null for this Mac's runner in a session without targets.
 pub const Sink = struct { target: model_sync.Target, socket: ?usize };
 
-pub const SinkPlan = struct {
+const SinkPlan = struct {
     sinks: [model_sync.max_targets]Sink = undefined,
     len: usize = 0,
-    /// Set instead of any sinks: what to tell the operator, in the
-    /// terms of the thing they would have to fix.
+    /// Set instead of any sinks: what to tell the operator. Static text.
     refusal: ?[]const u8 = null,
 };
 
@@ -92,10 +87,8 @@ pub fn planSinks(session: *const Session) SinkPlan {
         plan.refusal = ssh_model_refusal;
         return plan;
     }
-    // No discovery metadata at all — a manual endpoint session
-    // (`zzzbench tcp:7779`). The host-local runner is still a real
-    // place to put a model, and it is exactly what `r` falls back
-    // to, so the picker has to be able to configure it.
+    // A session on a typed endpoint, such as `zzzbench tcp:7779`: `r` falls
+    // back to the host-local runner, so that is what takes the model.
     if (session.host_run.engine_bin.len > 0) {
         plan.sinks[0] = .{ .target = .{ .kind = .host }, .socket = null };
         plan.len = 1;
@@ -111,7 +104,8 @@ pub fn choose(session: *Session) bool {
     return chooseWith(session, model_picker.interactive);
 }
 
-// As with `runs.startWithPicker`, the terminal stays at the boundary.
+/// `choose` with the picker as a parameter, since the real one needs a
+/// terminal.
 fn chooseWith(session: *Session, comptime pick: fn ([]const model_catalog.Model) anyerror!usize) bool {
     if (session.isAnyRunning()) {
         session.ui.flash("finish the current benchmark before changing model");
@@ -123,9 +117,8 @@ fn chooseWith(session: *Session, comptime pick: fn ([]const model_catalog.Model)
         return false;
     }
 
-    // Scanning maps and parses every GGUF header under three
-    // roots; on a full Hugging Face cache that is long enough to
-    // read as a hang if the dashboard just sits there.
+    // Scanning reads the header of every GGUF there is, which takes a while on
+    // a full Hugging Face cache.
     var painter: SyncPainter = .{};
     painter.paint(.{ .phase = .scanning });
     // The catalogue goes when this attempt ends, however it ends:
@@ -153,26 +146,14 @@ fn chooseWith(session: *Session, comptime pick: fn ([]const model_catalog.Model)
         }
         return false;
     };
-    // The picker is interactive, so a failure here is a flash and
-    // a return to the dashboard — unlike `--model`, which aborts.
+    // `apply` has flashed why. `--model` ends the program instead.
     apply(session, plan, models[selected], &painter) catch return false;
     return true;
 }
 
-/// Select a model by name or path, without the picker.
-///
-/// Same scan, same sink plan, same upload path `m` uses — the only
-/// difference is where the choice comes from. This makes scripted
-/// runs deterministic: encoding the choice as `j`/`j`/`enter` would
-/// depend on whatever happens to be in the operator's model cache
-/// that day.
-/// Errors are returned, not flashed: `--model` is the scripted
-/// path, and a capture that could not apply the model it was told
-/// to must not carry on. A probe that already advertises a
-/// `Hello.model_name` would otherwise run *that* model on the next
-/// `r`, so the launch line would name one model while the GIF
-/// measured another — the exact failure `--model` exists to
-/// remove.
+/// Select the model `--model` names, by name or path, as `m` does with the
+/// picker. Its errors are returned, and end the program: a probe can have a
+/// model of its own, which the next `r` would run in place of the one asked for.
 pub fn chooseNamed(session: *Session, wanted: []const u8) !void {
     const plan = planSinks(session);
     if (plan.refusal) |why| {
@@ -197,8 +178,7 @@ pub fn chooseNamed(session: *Session, wanted: []const u8) !void {
         tty.diag("zzzbench: model scan failed: {s}\n", .{reason});
         return error.ModelScanFailed;
     };
-    // A path first, resolved on both sides, so an ordinary relative
-    // path works and a symlink and its target are one answer.
+    // A path counts before a name, and a symlink as the file it leads to.
     const model = switch (try model_catalog.select(session.allocator, session.io, std.Io.Dir.cwd(), models, wanted)) {
         .found => |found| found,
         .ambiguous => {
@@ -238,9 +218,7 @@ pub fn apply(
     }
     const requested = session.selection.request(session.allocator, choice) catch |err| return syncFailed(session, err);
     const model = requested.model;
-    // Keep the requested choice across a partial sync failure. Until all
-    // devices accept it, r retries this selection instead of racing a
-    // mixture of the old and new models.
+    // Until every device has it, `r` sends it again and starts no run.
     session.model_sync_required = true;
     var targets: [model_sync.max_targets]model_sync.Target = undefined;
     for (plan.sinks[0..plan.len], 0..) |sink, i| targets[i] = syncTarget(session, sink);
@@ -290,8 +268,7 @@ fn adopt(session: *Session, plan: SinkPlan) void {
         switch (sink.target.kind) {
             .host => {
                 session.host_run.engine_model = path;
-                // The title bar names the *primary*. A host peer
-                // sharing that field would relabel the phone.
+                // The title bar names the primary's model.
                 if (sink.socket == null or sink.socket.? == 0) {
                     session.fallback_model_name = requested.model.name;
                     session.engine.model = requested.model.name;
@@ -306,8 +283,7 @@ fn adopt(session: *Session, plan: SinkPlan) void {
 }
 
 /// What model sync is handed for a sink. An SSH device's models go to
-/// the endpoint it runs from — `DIR/models/`, beside its probe —
-/// whether setup staged it or the operator typed the directory.
+/// `DIR/models/` of the endpoint it runs from.
 fn syncTarget(session: *const Session, sink: Sink) model_sync.Target {
     if (sink.target.kind != .ssh) return sink.target;
     const index = sink.socket orelse return sink.target;

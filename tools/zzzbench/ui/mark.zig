@@ -9,19 +9,15 @@ const tui = @import("tuiz");
 /// the canvas scratch holds (`tui.logo.maxRowBytes`).
 pub const max_cells: usize = 128;
 
-/// One mark, in whichever of the two art formats suits it.
-///
-/// The choice is a property of the source, not a preference. Art with a
-/// colour ramp or gradient of its own has to be a bitmap or it stops being
-/// that brand. Art that is a single flat ink has no reason to spend 32 bytes
-/// a cell carrying one repeated colour, and vector exports are very often
-/// near-black, which on a dark panel means a bitmap renders an invisible
-/// mark. Those take the mask and get their ink from the palette.
+/// One mark, in the art format its source needs: a bitmap for art with colours
+/// of its own, and a mask for art of a single colour, which gets its ink from
+/// the palette because the colour of the source is often too dark for the
+/// screen.
 pub const Mark = union(enum) {
     bitmap: tui.logo.Bitmap,
     mask: Inked,
 
-    pub const Inked = struct { art: tui.logo.Mask, ink: tui.Rgb };
+    const Inked = struct { art: tui.logo.Mask, ink: tui.Rgb };
 
     pub fn cols(self: Mark) usize {
         return switch (self) {

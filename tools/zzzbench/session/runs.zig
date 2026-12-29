@@ -24,11 +24,11 @@ const RemoteStart = enum {
     needs_model,
     /// The probe does not advertise kernel selection and would run `auto`.
     needs_newer_probe,
-    /// The probe uses the fixed-size `RunRequest` path, which carries
-    /// no policy — `m` moves it onto `RunSpec`.
+    /// The probe gets a `RunRequest`, which carries no policy, until `m` gives
+    /// it a model and with that a `RunSpec`.
     needs_model_for_pin,
-    /// Still busy with a run the operator abandoned. It would
-    /// ignore this request and keep reporting the old one.
+    /// Still busy with a run the operator abandoned: it ignores a request and
+    /// goes on reporting that one.
     finishing_abandoned,
 };
 
@@ -37,18 +37,13 @@ fn startRemote(session: *Session, index: usize, want_text: bool) RemoteStart {
     const fd = session.devices.socketFor(index) orelse return .unavailable;
     const hello = session.devices.helloFor(index) orelse return .unavailable;
     if (hello.has_engine != 1) return .unavailable;
-    // Re-read the capability from the Hello in hand rather than
-    // trusting that a path was cached earlier: this socket may
-    // have reconnected to a probe without RunSpec support,
-    // which reads the RunSpec magic as a desync and hangs up —
-    // while the dashboard counts the run as started.
+    // From the latest Hello: the socket may have reconnected to an older
+    // probe, which hangs up on a `RunSpec`.
     const speaks_run_spec = hello.proto_version >= proto.run_spec_min_version;
     if (speaks_run_spec and session.devices.model_paths[index].len > 0) {
         const policy = session.devices.policyFor(index);
-        // A version-1 probe reads the kernel byte as reserved and
-        // runs `auto` anyway, while the dashboard would label the
-        // result with the kernel that was asked for. Refuse the
-        // run rather than publish a mislabelled A/B.
+        // A version-1 probe takes the kernel byte for a reserved one and runs
+        // `auto`, under a label that names the other kernel.
         if (policy.kernel != .auto and hello.proto_version < proto.kernel_pin_min_version) {
             return .needs_newer_probe;
         }
@@ -65,16 +60,11 @@ fn startRemote(session: *Session, index: usize, want_text: bool) RemoteStart {
         session.progressFor(index).markStarted(policy.n_generate);
         return .started;
     }
-    // A probe this bench bootstrapped can spawn an engine but was
-    // started model-less, and says so by leaving Hello.model_name
-    // empty. Sending it a RunRequest would be dropped on the
-    // device while the dashboard claimed a run was in flight — so
-    // report the real state and let `m` fix it.
+    // A probe this bench started has an engine and no model, and drops a
+    // `RunRequest`.
     if (proto.Hello.nameSlice(&hello.model_name).len == 0) return .needs_model;
-    // `RunRequest` carries no policy at all, so this probe will run
-    // its own startup configuration — including `auto`. Accepting a
-    // pinned kernel here and then labelling the result with it
-    // would publish an A/B that never happened.
+    // The probe would run its own startup configuration, under a label that
+    // names the pinned kernel.
     if (session.devices.policyFor(index).kernel != .auto) return .needs_model_for_pin;
     wire.sendRunRequest(fd, want_text) catch return .unavailable;
     session.progressFor(index).markStarted(0);
@@ -83,21 +73,14 @@ fn startRemote(session: *Session, index: usize, want_text: bool) RemoteStart {
 
 pub const abandon_prompt = "comparison still running — press r again to abandon it";
 
-/// Give up on a comparison that will not finish on its own.
+/// Give up on a comparison that will not finish on its own: stops this Mac's
+/// engine and counts every other run as failed. Without it, a probe that takes
+/// a run and never reports would block run, model, params and devices, which
+/// all wait for `isAnyRunning` to end.
 ///
-/// The bench cannot stop a probe-spawned engine — that lifecycle is
-/// the device's — so a probe that accepts a run and then never
-/// reports holds `isAnyRunning()` true, and with it run, model,
-/// params and devices, until quit. Abandoning stops the one engine
-/// the bench does own and writes the rest off as failed.
-///
-/// Written off is not stopped, though. A device that was only slow
-/// is still running the old request, will ignore the next one, and
-/// will go on reporting — so it is quarantined until that run ends
-/// (`Progress.take`), and `r` leaves it out meanwhile. Otherwise
-/// the operator could change the model or the params, press `r`,
-/// and watch the abandoned run's numbers arrive labelled as the new
-/// one's.
+/// A device that was only slow still runs the old request and reports on it.
+/// Its reports are dropped until that run ends (`Progress.take`), and `r`
+/// leaves it out, so they are never shown as those of a new run.
 pub fn abandon(session: *Session) void {
     const local_was_running = session.host_run.isRunning();
     session.host_run.stop();
@@ -105,8 +88,7 @@ pub fn abandon(session: *Session) void {
     for (0..session.devices.count()) |index| {
         const progress = session.progressFor(index);
         if (!progress.isRunning()) continue;
-        // The local engine is dead once `stop` returns; nothing of
-        // its run can arrive late, so there is nothing to hold off.
+        // Nothing of the local engine's run can arrive after `stop`.
         if (index == 0 and local_was_running) progress.markFailed() else progress.markAbandoned();
         abandoned += 1;
     }
@@ -123,14 +105,11 @@ pub fn start(session: *Session) void {
     startWithPicker(session, models.choose);
 }
 
-// Keep terminal input at the boundary so the complete selection-to-run
-// transition can also be exercised without an interactive terminal.
+/// `start` with the picker as a parameter, since the real one needs a
+/// terminal.
 fn startWithPicker(session: *Session, comptime pick: fn (*Session) bool) void {
     if (session.multi == .race and session.isAnyRunning()) {
-        // A comparison is not restarted under the devices still in
-        // it. But refusal alone left no way out when one of them
-        // never reports, so a second press while the explanation is
-        // still on screen is taken as the operator overruling it.
+        // A second `r` while the prompt is on screen abandons the run.
         if (session.ui.isFlashing(abandon_prompt)) abandon(session) else session.ui.flash(abandon_prompt);
         return;
     }
@@ -139,8 +118,7 @@ fn startWithPicker(session: *Session, comptime pick: fn (*Session) bool) void {
         if (plan.refusal == null) {
             const chosen = if (session.model_sync_required) session.selection.current() else null;
             if (chosen) |model| {
-                // A device that reconnects after selection still needs
-                // the chosen model; retry that sync before starting.
+                // A device did not get the chosen model, so it is sent again.
                 var painter: models.SyncPainter = .{};
                 models.apply(session, plan, model, &painter) catch return;
             } else if (!pick(session)) return;
@@ -151,15 +129,9 @@ fn startWithPicker(session: *Session, comptime pick: fn (*Session) bool) void {
     }
     reset(session);
 
-    // Ask for text when the panel is open, or when this bench has a
-    // prompt for the engine it might spawn itself. Not always:
-    // without a prompt somewhere the engine decodes a random token
-    // sequence, and streaming that back is bandwidth spent on noise.
-    //
-    // The panel being open is the load-bearing half for a device.
-    // A probe carries its own `--prompt` — what a phone is asked to
-    // generate belongs to the phone's config — so the bench's copy
-    // says nothing about whether that probe will produce text.
+    // Without a prompt an engine decodes random tokens, not worth sending
+    // back. This bench's `--prompt` is for the engine on this Mac. A probe can
+    // have one of its own, which only shows once the panel is open.
     const want_text = session.ui.show_output or session.prompt.len > 0;
     var sent_remote: usize = 0;
     var awaiting_model: usize = 0;
@@ -177,8 +149,8 @@ fn startWithPicker(session: *Session, comptime pick: fn (*Session) bool) void {
             .unavailable => {},
         }
     }
-    // Include manually configured remote probes, which have no discovery
-    // target metadata and therefore cannot participate in model sync.
+    // A device without a target, such as a typed TCP address, still takes a
+    // run, but no model.
     if (session.devices.targets.len == 0 or session.devices.targets[0].kind == .unsupported) {
         switch (startRemote(session, 0, want_text)) {
             .started => sent_remote += 1,
@@ -202,24 +174,17 @@ fn startWithPicker(session: *Session, comptime pick: fn (*Session) bool) void {
         }
     }
 
-    // The host-local runner is pumped into `session.engine` and
-    // `session.output` — the same state the primary probe writes.
-    // So it may only run when the host IS the primary: as a peer
-    // its reports would interleave with the phone's headline
-    // instead of landing in the Mac's own row.
+    // The host-local runner writes the state the primary's probe writes, so as
+    // a peer its reports would mix with the primary's.
     const host_is_primary = session.devices.hostIsPrimary();
     const host_is_peer = session.devices.hasHostPeer();
-    // Nor as the fallback while a probe is still finishing an
-    // abandoned run: with nothing else started that is the primary,
-    // and its reports share the state the runner would write. Nor ever
-    // for an SSH primary: that row is another machine, and this Mac's
-    // numbers would be shown as its.
+    // Nor does it stand in while a probe is finishing an abandoned run, which
+    // may be the primary's, nor for an SSH primary: this Mac's numbers would be
+    // shown as another machine's.
     const primary_is_remote = ssh_transport.isSsh(session.devices.primary.endpoint);
     const run_local = host_is_primary or (!primary_is_remote and sent_remote == 0 and finishing == 0);
     var sent_local: usize = 0;
     if (run_local and session.host_run.isReady()) {
-        // The local runner is the primary's engine, so it takes
-        // the primary's policy.
         const policy = session.devices.policyFor(0);
         session.host_run.start(policy, session.prompt) catch |e| {
             if (e == error.EngineTierMismatch) {
@@ -283,9 +248,6 @@ fn startWithPicker(session: *Session, comptime pick: fn (*Session) bool) void {
         });
         return;
     }
-    // Host-local fallback: only when no remote probe could spawn.
-    // Kept for the dev loop where bench, synthetic probe, and
-    // engine all live on the same machine.
     if (session.host_run.engine_bin.len == 0) {
         session.ui.flash(engine_mod.setup_hint);
         return;
@@ -293,15 +255,9 @@ fn startWithPicker(session: *Session, comptime pick: fn (*Session) bool) void {
     session.ui.flash("no model selected — press m");
 }
 
-/// Clear per-run state so the visual fresh start lines up with the
-/// first inbound report.
-///
-/// Per device, and only for devices that are not mid-run. A probe
-/// treats a RunRequest during an active run as a no-op, so `r`
-/// pressed twice must not wipe that device's output and progress:
-/// the stream keeps arriving with its sequence intact, and a reset
-/// here made the panel go blank and then flag a false gap when the
-/// next chunk's seq was no longer the zero a fresh run expects.
+/// Clears what the last run left, of every device that is not in one. A probe
+/// ignores a request during a run, whose text keeps its sequence numbers: a
+/// cleared `output` would take the next chunk for one after a gap.
 pub fn reset(session: *Session) void {
     if (!session.engine.progress.isRunning()) {
         session.engine.tok_s = 0;
@@ -314,8 +270,7 @@ pub fn reset(session: *Session) void {
     }
 }
 
-/// Open the run-params grid. Nothing is pushed and no probe is
-/// restarted — the numbers ride the next `r` in its `RunSpec`.
+/// Open the run-params grid. What it changes takes effect with the next `r`.
 pub fn editPolicies(session: *Session) void {
     if (session.isAnyRunning()) {
         session.ui.flash("finish the current benchmark before changing params");
@@ -341,12 +296,8 @@ pub fn editPolicies(session: *Session) void {
         session.ui.flash("params unchanged");
         return;
     }
-    // Pin only the thread counts the operator actually moved.
-    // Pinning all of them would mean that opening `p` to nudge a
-    // token count freezes every device at whatever placeholder was
-    // on screen — including a peer still connecting, whose real
-    // core count would then never be adopted and which would run
-    // the next `r` at the default 4.
+    // Only a thread count the operator moved is pinned. The others still
+    // follow what the devices report, a peer still connecting included.
     for (session.devices.policies[0..count], edited[0..count], 0..) |before, after, index| {
         if (before.threads != after.threads) session.devices.threads_pinned[index] = true;
     }
@@ -356,10 +307,7 @@ pub fn editPolicies(session: *Session) void {
     }
     session.devices.policies = edited;
     if (changed) {
-        // The numbers on screen were produced by the old settings.
-        // Leaving them beside the new ones would attribute a
-        // finished run to a policy it never ran under — which is
-        // the whole failure the policy display exists to prevent.
+        // The numbers on screen came from the old settings.
         reset(session);
     }
     session.ui.flash("run params updated — press r");
@@ -368,8 +316,6 @@ pub fn editPolicies(session: *Session) void {
 /// Fold a report into the primary's figures, whether its probe sent it or this
 /// Mac's own engine did.
 pub fn applyReport(session: *Session, rep: proto.EngineReport) void {
-    // Not the run on screen if the operator abandoned the one this
-    // device is still finishing — see `Progress.take`.
     if (!session.engine.progress.take(rep)) return;
     const rate = session.engine.progress.decode_tok_s;
     if (session.multi == .race and engine_mod.validTokS(rate)) session.race_tok_series.push(rate);
@@ -379,16 +325,10 @@ pub fn applyReport(session: *Session, rep: proto.EngineReport) void {
     if (rep.phase == engine_mod.phase_done) noteFinished(session, rate);
 }
 
-/// The host-local engine went away without a final report — it
-/// crashed, failed to load a model, or the user pressed `r` to
-/// stop it. Whatever the cause, the run produced no result.
-///
-/// Stopping the engine leaves `engine.progress` at its last mid-run
-/// values. Left there, the title bar would read `decoding` forever,
-/// and — since the decode lane samples the run's rate on every
-/// telemetry tick — the chart would go on extending a flat line at the
-/// final rate with no engine behind it. Failed rather than done: a killed
-/// run's last partial running average is not the finished figure.
+/// The host-local engine went away without a final report: it crashed, could
+/// not load its model, or was stopped with `r`. The run counts as failed, since
+/// the average it had reached is not its result. Until it is marked, the title
+/// bar says `decoding` and the chart extends the last rate.
 pub fn noteHostStopped(session: *Session) void {
     if (!session.engine.progress.isRunning()) return;
     session.engine.progress.markFailed();
@@ -401,11 +341,7 @@ fn noteFinished(session: *Session, tok_s: f32) void {
         noteComparisonProgress(session);
         return;
     }
-    // Neither lane is touched: the run's columns stay on screen
-    // and scroll off the left over the following seconds while
-    // load keeps ticking below them. Clearing a lane here — or
-    // swapping the panel to a different series — is what made the
-    // chart jump at the end of every run.
+    // Both lanes stay as they are, and the run scrolls off to the left.
     if (session.engine.progress.state() == .complete) {
         session.ui.flashFmt("engine done — {d:.2} tok/s", .{tok_s});
     } else {
@@ -413,11 +349,9 @@ fn noteFinished(session: *Session, tok_s: f32) void {
     }
 }
 
-/// Counted against the devices that took the run, not the devices
-/// on screen. `r` skips a device whose probe is stale, has no
-/// engine, or is not connected yet, and that device stays
-/// `never_ran`; measured against every column, a comparison with
-/// one such device read `waiting for remaining devices` for good.
+/// Flashes how many of the devices that took the run have finished. One that
+/// `r` left out, for having no engine, an old probe or no connection, is not
+/// waited for.
 pub fn noteComparisonProgress(session: *Session) void {
     var started: usize = 0;
     var finished: usize = 0;
@@ -568,8 +502,7 @@ test "a second r abandons a comparison whose device never reports" {
     session.progressFor(1).markStarted(64);
     start(&session);
     try std.testing.expect(session.isAnyRunning());
-    // An unrelated flash in between disarms the prompt rather than
-    // letting a stray keypress land on a confirmation nobody can see.
+    // Another flash in its place takes the prompt back.
     session.ui.flash("output shown");
     start(&session);
     try std.testing.expect(session.isAnyRunning());
@@ -602,7 +535,7 @@ test "an abandoned device's late reports are not drawn as the next run" {
     start(&session);
     start(&session);
     try std.testing.expect(!session.isAnyRunning());
-    // The Mac's engine is gone for good; only the phone can report late.
+    // Only the phone can report late.
     try std.testing.expect(!session.engine.progress.abandoned);
     try std.testing.expect(peers[0].engine_progress.abandoned);
 
@@ -618,8 +551,7 @@ test "an abandoned device's late reports are not drawn as the next run" {
     try std.testing.expectEqual(@as(usize, 0), peers[0].tok_series.count);
     try std.testing.expect(!peers[0].have_engine_report);
 
-    // `r` leaves it out rather than ask a busy probe that would ignore
-    // the request and answer with the old run.
+    // `r` leaves the busy probe out.
     start(&session);
     try RunTest.expectNoRequest(phone);
     try std.testing.expect(session.host_run.isRunning());

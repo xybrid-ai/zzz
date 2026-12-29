@@ -32,7 +32,7 @@ const tty = @import("tty.zig");
 /// `zzzbench --internal-login-terminal -- SSH ARGV...`: a master's first
 /// step, which makes its own process group the terminal's foreground group
 /// and then becomes ssh (`terminalTrampoline`).
-pub const trampoline_flag = "--internal-login-terminal";
+const trampoline_flag = "--internal-login-terminal";
 
 /// What the master runs on the host: the quiet-shell marker, then nothing
 /// until its input ends.
@@ -54,8 +54,10 @@ pub const Terminal = struct {
     enter: *const fn (context: *anyopaque) void,
 };
 
+/// The main thread's, which draws the view and runs every login.
 var terminal_owner: ?Terminal = null;
 
+/// The owner's context is borrowed until the next call.
 pub fn setTerminalOwner(owner: ?Terminal) void {
     terminal_owner = owner;
 }
@@ -75,6 +77,8 @@ const Master = struct {
 
 const max_masters = 16;
 var registry_mutex: std.Io.Mutex = .init;
+/// Guarded by `registry_mutex`. A master is never freed, so one found here is
+/// good without the lock.
 var masters: [max_masters]?*Master = @splat(null);
 
 pub const State = enum {
@@ -111,7 +115,7 @@ fn find(host: []const u8) ?*Master {
 
 /// Whether ssh has anywhere to ask: a person at this terminal, or an askpass
 /// program the user set up (`SSH_ASKPASS_REQUIRE=force`).
-pub fn canPrompt() bool {
+fn canPrompt() bool {
     if (askpassForced()) return true;
     return std.c.isatty(std.posix.STDIN_FILENO) != 0 and std.c.isatty(std.posix.STDERR_FILENO) != 0;
 }

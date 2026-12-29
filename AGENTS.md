@@ -22,9 +22,11 @@ dashboard snapshot. The interactive app targets macOS; Linux runs portable tests
 Public tests must work without models, device access, engine/probe binaries, or
 credentials. Register application tests in `tools/zzzbench/tests.zig`.
 `tools/tidy.zig` fails on unreachable Zig files, unregistered tests,
-documented build steps that do not exist, and undocumented environment
-configuration; fix the cause, not the check. Changes to zzzbench and the public
-interfaces start here; see CONTRIBUTING.md.
+documented build steps and repository paths that do not exist, zzzbench files
+missing from the source map in docs/architecture.md, undocumented environment
+configuration, and the code conventions CONTRIBUTING.md marks as checked; fix the
+cause, not the check. Changes to zzzbench and the public interfaces start here;
+see CONTRIBUTING.md.
 
 Only `proto` and `engine_contract` are exported modules. Read
 [`shared/AGENTS.md`](shared/AGENTS.md) before changing a shared interface and

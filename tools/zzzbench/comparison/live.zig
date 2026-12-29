@@ -12,8 +12,8 @@ const receipt_mod = @import("receipt.zig");
 const result_mod = @import("result.zig");
 const run = @import("run.zig");
 
-/// Runs the coordinator off the render loop. Owns nothing the UI thread
-/// touches except through `LiveComparison`'s mutex.
+/// Runs the coordinator on a thread of its own. The screen's thread sees of it
+/// only `live`, and `result` or `failure` once this one has ended.
 pub const Worker = struct {
     gpa: std.mem.Allocator,
     arena: std.mem.Allocator,
@@ -40,11 +40,9 @@ pub const Worker = struct {
     }
 };
 
-/// The screen's state, written by the coordinator's thread and read by
-/// the render loop. Everything is fixed-size and copied out under the
-/// lock, so the renderer never holds a pointer into a running run: the
-/// names it borrows are the plan's and the receipt's path, which no run
-/// changes.
+/// The screen's state, written by the coordinator's thread and copied out by
+/// the screen's, under the lock. What a copy borrows, the plan's names and the
+/// receipt's path, no run changes.
 pub const LiveComparison = struct {
     io: std.Io,
     mutex: std.Io.Mutex = .init,
@@ -82,7 +80,7 @@ pub const LiveComparison = struct {
             .output = output,
             .finished = finished,
             .progress = progress,
-            .stopRequested = stopRequested,
+            .stop_requested = stopRequested,
         };
     }
 

@@ -1,6 +1,6 @@
 //! Android probe preparation: forward an existing probe when possible,
-//! otherwise validate supplied executables, checksum, push, launch, and verify workspace-scoped
-//! artifacts before the dashboard starts.
+//! otherwise validate supplied executables, checksum, push, launch, and
+//! verify workspace-scoped artifacts before the dashboard starts.
 
 const std = @import("std");
 const proto = @import("proto");
@@ -92,10 +92,7 @@ pub fn prepare(
     try pushVerified(gpa, io, adb, serial, probe_path, remote_probe);
     try pushVerified(gpa, io, adb, serial, engine_path, remote_engine);
     // Query on the target before launching a probe configured with this engine.
-    const contract = @import("engine_contract");
-    const info = try contract.queryInfo(gpa, io, &.{ "adb", "-s", serial, "shell", remote_engine, "bench-info" });
-    defer gpa.free(info);
-    try contract.validateInfo(gpa, info, .android);
+    gpa.free(try bundle.queryInfo(gpa, io, &.{ "adb", "-s", serial, "shell", remote_engine, "bench-info" }, .android));
     try startProbe(gpa, io, adb, serial, remote_probe, remote_engine, remote_root);
 
     var attempt: usize = 0;
@@ -177,11 +174,6 @@ fn clearPort(
 ) !void {
     var buf: ProbeBuffers = undefined;
     const running = try findRunningProbe(gpa, io, adb, serial, &buf);
-    // Ours or a stranger's? An exact match on the full remote path,
-    // not a prefix: `zzz-abc-backup` starts with `zzz-abc`, and a
-    // prefix test would classify a neighbouring workspace's probe
-    // as ours and kill it without asking.
-    //
     // Kill by PID rather than by argv pattern: a probe started with
     // a relative path has an argv that no absolute pattern matches,
     // and a `pkill` that quietly matches nothing looks exactly like
@@ -269,18 +261,34 @@ fn killProbeTree(gpa: std.mem.Allocator, io: std.Io, adb: android.Adb, serial: [
         tree_buf[0] = pid;
         break :blk tree_buf[0..1];
     };
-    // Pids are digits only (`isPid`), so one unquoted command is safe.
-    var command_buf: [16 + max_tree * 11]u8 = undefined;
-    var command: std.Io.Writer = .fixed(&command_buf);
+    var command_buf: [kill_command_max]u8 = undefined;
+    try adbChecked(gpa, io, adb, &.{ "adb", "-s", serial, "shell", killCommand(&command_buf, tree) });
+}
+
+const kill_command_max = "kill -9".len + max_tree * (1 + pid_digits_max);
+
+/// The command that kills `tree`, in `buf`. Its pids are digits only and at
+/// most `pid_digits_max` of them (`isPid`): safe unquoted, and never too long.
+fn killCommand(buf: *[kill_command_max]u8, tree: []const []const u8) []const u8 {
+    std.debug.assert(tree.len <= max_tree);
+    var command: std.Io.Writer = .fixed(buf);
     command.writeAll("kill -9") catch unreachable;
-    for (tree) |member| command.print(" {s}", .{member}) catch unreachable;
-    try adbChecked(gpa, io, adb, &.{ "adb", "-s", serial, "shell", command.buffered() });
+    for (tree) |pid| command.print(" {s}", .{pid}) catch unreachable;
+    return command.buffered();
+}
+
+test "the kill command holds a full tree of the longest pids" {
+    const longest = "4194304000";
+    try std.testing.expect(isPid(longest) and !isPid(longest ++ "0"));
+    var buf: [kill_command_max]u8 = undefined;
+    const tree: [max_tree][]const u8 = @splat(longest);
+    try std.testing.expectEqualStrings("kill -9" ++ (" " ++ longest) ** max_tree, killCommand(&buf, &tree));
 }
 
 /// `root` and every process descended from it, read from
 /// `ps -A -o PID,PPID`: a part of `out`. `root` comes first; the rest borrow
 /// `ps_output`.
-pub fn processTree(ps_output: []const u8, root: []const u8, out: [][]const u8) []const []const u8 {
+fn processTree(ps_output: []const u8, root: []const u8, out: [][]const u8) []const []const u8 {
     out[0] = root;
     var len: usize = 1;
     // One pass per generation: a child can be listed before its parent
@@ -342,7 +350,7 @@ test "replacing a probe takes its engine and exec children with it" {
 /// same pid, same executable, same engine, and no second claimant to
 /// make it unclear which one actually holds the port. A row whose path
 /// cannot be recovered still counts as a claimant.
-pub fn soleHolder(ps_output: []const u8, endpoint: []const u8, expected: RunningProbe) bool {
+fn soleHolder(ps_output: []const u8, endpoint: []const u8, expected: RunningProbe) bool {
     var buf: [256]u8 = undefined;
     var probes: ProbeLines = .init(ps_output, endpoint, &buf);
     const first = probes.next() orelse return false;
@@ -498,12 +506,12 @@ test "only an explicit yes stops another workspace's probe" {
 }
 
 /// What to do with a probe that is already serving this port.
-pub const Reuse = enum { reuse, replace_stale, replace_unverifiable };
+const Reuse = enum { reuse, replace_stale, replace_unverifiable };
 
 /// Adopt a running probe only when its checksum matches the supplied binary.
 /// A compatible Hello establishes protocol support, not binary identity.
 /// Missing checksums prevent reuse because the runtime cannot be verified.
-pub fn reuseDecision(local: ?[32]u8, running: ?[32]u8) Reuse {
+fn reuseDecision(local: ?[32]u8, running: ?[32]u8) Reuse {
     const want = local orelse return .replace_unverifiable;
     const have = running orelse return .replace_unverifiable;
     return if (std.mem.eql(u8, &want, &have)) .reuse else .replace_stale;
@@ -513,9 +521,9 @@ pub fn reuseDecision(local: ?[32]u8, running: ?[32]u8) Reuse {
 ///
 /// Exact, not a prefix. `/data/local/tmp/zzz-abc-backup/zzzprobe`
 /// starts with `/data/local/tmp/zzz-abc`, so a prefix test would
-/// classify a neighbouring workspace's probe as ours and kill it —
-/// exactly the foreign-probe protection this is meant to uphold.
-pub fn isOurProbe(running_path: []const u8, remote_probe: []const u8) bool {
+/// classify a neighbouring workspace's probe as ours and kill it
+/// without asking.
+fn isOurProbe(running_path: []const u8, remote_probe: []const u8) bool {
     return std.mem.eql(u8, running_path, remote_probe);
 }
 
@@ -536,7 +544,7 @@ const device_endpoint = "tcp:7779";
 
 /// The running probe, as `ps` sees it. Borrows the `ProbeBuffers` it was read
 /// into.
-pub const RunningProbe = struct {
+const RunningProbe = struct {
     pid: []const u8,
     /// Its executable. Empty when `ps` does not say: a bare `zzzprobe`
     /// with no `--engine`, or a path too long to hold.
@@ -586,23 +594,17 @@ fn reuseDecisionFor(
     );
 }
 
-/// SHA-256 of the executable the running probe was launched from, or
-/// null when that cannot be established.
-///
-/// The *process*, not the file at this workspace's remote path. Only
-/// one probe can hold device port 7779, so the one answering may have
-/// been started by another workspace from another directory — and it
-/// is the running code that produced any number, not whatever happens
-/// to sit at the path we would have used.
 /// Scratch the caller owns for one `findRunningProbe` result.
-pub const ProbeBuffers = struct {
+const ProbeBuffers = struct {
     path: [256]u8 = undefined,
     engine: [256]u8 = undefined,
-    pid: [32]u8 = undefined,
+    pid: [pid_digits_max]u8 = undefined,
 };
 
 /// Ask the device which probe is running. Null when none is, or when
-/// `ps` cannot be read.
+/// `ps` cannot be read. Only one can hold device port 7779, so it may be
+/// another workspace's, launched from another directory. The result
+/// borrows `buf`.
 fn findRunningProbe(
     gpa: std.mem.Allocator,
     io: std.Io,
@@ -613,11 +615,9 @@ fn findRunningProbe(
     const ps = try devicePs(gpa, io, adb, serial) orelse return null;
     defer gpa.free(ps);
 
-    // `path` is written into the caller's buffer; `pid` still slices
-    // `ps`, which the defer above frees as this returns, so it is
-    // copied out too. Returning a borrow of freed stdout was a
-    // use-after-free the caller had no way to see.
-    // An engine path too long to copy is unknown, not "no probe": the
+    // `path` is written into the caller's buffer; `pid` and `engine` are
+    // parts of `ps`, which is freed as this returns, so they are copied
+    // out. An engine path too long to copy is unknown, not "no probe": the
     // process is still there, and still holds the port.
     const found = runningProbeLine(ps, device_endpoint, &buf.path) orelse return null;
     const engine = if (found.engine.len <= buf.engine.len) found.engine else "";
@@ -646,28 +646,14 @@ fn devicePs(gpa: std.mem.Allocator, io: std.Io, adb: android.Adb, serial: []cons
     return result.stdout;
 }
 
-/// Path of the running `zzzprobe` binary, read out of `ps` output.
+/// The first `ps` row for a probe advertising `endpoint`, or null.
 ///
-/// Two shapes, because Android gives both. A hand-launched probe shows
-/// its full path as argv[0]. One this bench started shows a *bare*
-/// `zzzprobe` — it goes through `nohup` inside `sh -c`, and that is
-/// what toybox reports:
+/// The endpoint is part of the match: a shared device can carry several
+/// probes, and the Hello that prompted this came from one specific port.
+/// Taking the first `zzzprobe` in `ps` would hash one process and kill
+/// another.
 ///
-///   zzzprobe tcp:7779 --engine /data/local/tmp/zzz-8fff9cb/zzz
-///
-/// In that shape the `--engine` argument still names the directory the
-/// probe was launched from, which is the workspace-scoped root, so the
-/// probe sits beside it. Reading only argv[0] found nothing here and
-/// made every launch re-push — a check that never verifies is worse
-/// than no check, because it looks like one.
-/// The `ps` line for the probe listening on `endpoint`, or null.
-///
-/// The endpoint is part of the match, not an afterthought: a shared
-/// device can carry several probes, and the Hello that prompted this
-/// came from one specific port. Taking the first `zzzprobe` in `ps`
-/// would hash one process and kill another.
-///
-/// `path` may borrow from `ps_output` — the caller copies it out.
+/// `path` is written to `buf`; `pid` and `engine` borrow `ps_output`.
 fn runningProbeLine(ps_output: []const u8, endpoint: []const u8, buf: []u8) ?RunningProbe {
     var probes: ProbeLines = .init(ps_output, endpoint, buf);
     return probes.next();
@@ -676,9 +662,8 @@ fn runningProbeLine(ps_output: []const u8, endpoint: []const u8, buf: []u8) ?Run
 /// Every `ps` row for a probe advertising `endpoint`, in order. A row
 /// whose executable cannot be recovered — a bare `zzzprobe` with no
 /// `--engine`, or a path longer than `buf` — still comes back, with an
-/// empty `path`: it is still a process that may hold the port, and
-/// dropping it made a busy one invisible. `path` lives in `buf` until
-/// the next call.
+/// empty `path`: it is still a process that may hold the port. `path`
+/// lives in `buf` until the next call.
 const ProbeLines = struct {
     lines: std.mem.TokenIterator(u8, .scalar),
     endpoint: []const u8,
@@ -720,8 +705,12 @@ const ProbeLines = struct {
     }
 
     /// A hand-launched probe carries its path as argv[0]. One launched
-    /// through `nohup` inside `sh -c` reports a bare argv[0], and its
-    /// `--engine` names the directory it lives in. Empty when neither.
+    /// through `nohup` inside `sh -c`, as `startProbe` does, reports a bare
+    /// argv[0], and its `--engine` names the directory it lives in:
+    ///
+    ///   zzzprobe tcp:7779 --engine /data/local/tmp/zzz-8fff9cb/zzz
+    ///
+    /// Empty when neither.
     fn probePath(self: *ProbeLines, argv0: []const u8, engine: []const u8) []const u8 {
         if (std.mem.indexOfScalar(u8, argv0, '/') != null) {
             return std.fmt.bufPrint(self.buf, "{s}", .{argv0}) catch "";
@@ -731,10 +720,12 @@ const ProbeLines = struct {
     }
 };
 
-/// Bounded as well as numeric, so every pid fits `ProbeBuffers.pid`;
 /// Linux tops out at 4194304.
+const pid_digits_max = 10;
+
+/// Bounded as well as numeric, so every pid fits `ProbeBuffers.pid`.
 fn isPid(field: []const u8) bool {
-    if (field.len == 0 or field.len > 10) return false;
+    if (field.len == 0 or field.len > pid_digits_max) return false;
     for (field) |c| if (!std.ascii.isDigit(c)) return false;
     return true;
 }
@@ -787,8 +778,7 @@ test "the probe path and pid survive both shapes Android reports" {
         runningProbeLine("  PID ARGS\n 1 /system/bin/init\n", device_endpoint, &buf),
     );
     // A bare name with no `--engine` to locate it by is still a probe on
-    // the port — just one whose executable is unknown. Dropping it made a
-    // busy one invisible, and the launch that followed died on bind.
+    // the port, just one whose executable is unknown.
     const bare = runningProbeLine(" 12 zzzprobe tcp:7779\n", device_endpoint, &buf).?;
     try std.testing.expectEqualStrings("12", bare.pid);
     try std.testing.expectEqualStrings("", bare.path);
@@ -836,6 +826,7 @@ pub fn remoteWorkspacePath(workspace_path: []const u8, out: *[96]u8) []const u8 
     var digest: [std.crypto.hash.sha2.Sha256.digest_length]u8 = undefined;
     std.crypto.hash.sha2.Sha256.hash(workspace_path, &digest, .{});
     const hex = std.fmt.bytesToHex(digest, .lower);
+    // The same 32 bytes long for every workspace.
     return std.fmt.bufPrint(out, "/data/local/tmp/zzz-{s}", .{hex[0..12]}) catch unreachable;
 }
 

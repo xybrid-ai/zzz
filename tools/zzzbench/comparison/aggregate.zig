@@ -33,9 +33,7 @@ fn aggregateArm(arm: *result_mod.ArmResult, policy: plan_mod.Policy, profile: pl
         const samples: Samples = .collect(arm.repetitions, phase);
         const metric = arm.metrics.getPtr(phase);
         metric.ratio_reason = samples.incomparable;
-        // Per metric, for the same reason: a mean over the repetitions that
-        // happened to report prefill is a different measurement than the one
-        // the policy asked for.
+        // The same for each metric: every measured repetition has to carry it.
         if (!arm.complete or samples.count < valid or samples.incomparable != null) continue;
         const rates = samples.rates[0..samples.count];
         metric.* = .{
@@ -113,9 +111,8 @@ fn combine(values: []const f64, stat: plan_mod.Stat) f64 {
     }
 }
 
-/// Compare each phase to the same reference workload. Equal rates,
-/// matching adapter names or a shared output schema prove nothing about
-/// how much work was timed.
+/// Why a rate of `phase` cannot be compared to another engine's, or null when
+/// it can: `work` has to show that it timed what `policy` asks for.
 fn unverified(profile: plan_mod.Profile, policy: plan_mod.Policy, work: engine_parser.Work, phase: result_mod.Phase) ?[]const u8 {
     const depth = if (phase == .prefill) 0 else policy.n_prompt;
     switch (profile) {
@@ -155,8 +152,8 @@ fn applyRatio(metric: *result_mod.Metric, baseline: result_mod.Metric) void {
         metric.ratio_reason = "missing baseline";
         return;
     };
-    // Defensive: every recorded rate has passed this. Dividing by anything
-    // else can give infinity or NaN, and JSON has neither.
+    // Dividing by anything else can give infinity or NaN, which JSON does not
+    // have.
     if (!engine.validTokS(denominator) or !engine.validTokS(numerator)) {
         metric.ratio_reason = "rate out of range";
         return;

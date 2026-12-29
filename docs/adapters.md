@@ -19,7 +19,8 @@ whole earlier manifest:
 3. Each `--engine-dir DIR`, in command-line order.
 
 Within a directory, `.toml` files load in filename order. A missing default config
-directory is allowed; an explicit `--engine-dir` must exist. Unknown fields,
+directory is allowed; an explicit `--engine-dir` must exist. A directory or file
+that cannot be read is an error, which names it. Unknown fields,
 duplicate fields, and invalid manifests fail with source and field diagnostics.
 An override must be a complete manifest, not a partial configuration patch.
 
@@ -82,7 +83,8 @@ This command runs both zzz and `example-json`; it does not install either execut
 
 Use flat assignments, double-quoted strings, string arrays, inline environment
 maps, and `#` comments as shown in the built-ins. The parser does not implement
-arbitrary TOML tables or every TOML feature.
+arbitrary TOML tables or every TOML feature. A string cannot hold a NUL byte, and
+a `bin.*` path cannot be empty.
 
 | Field | Meaning |
 |---|---|
@@ -174,6 +176,8 @@ Document tokenization, context depth, warmup behavior, threads, and what time th
 executable includes in its rate. The shared comparison policy cannot infer those
 semantics from a field called tokens-per-second.
 
+To ship an adapter with zzzbench, see
+[Adding an Engine Adapter](../CONTRIBUTING.md#adding-an-engine-adapter).
 When adding a parser, place synthetic output under `tools/zzzbench/testdata/` and test
 incremental input, invalid output, and nonzero exits in `engine_parser.zig`. Use the
 fake transport in `comparison/run.zig` to check integration without a real engine.

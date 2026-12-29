@@ -65,8 +65,8 @@ pub const Plan = struct {
 
 /// Which device conditions void a repetition.
 pub const Conditions = enum {
-    /// None. Android keeps its long-standing behaviour: its probe reports
-    /// no throttle state, and swapping there is routine.
+    /// None, as on Android, whose probe reports no throttle state and where
+    /// swapping is routine.
     unjudged,
     /// A Linux device, judged on what its probe sees: the firmware's
     /// throttle bits where it can read them (a Raspberry Pi), and swap.
@@ -87,8 +87,6 @@ pub fn armForSlot(arm_count: usize, round: u8, slot: usize) usize {
 }
 
 test "engines alternate round-major so neither is permanently first" {
-    // The warm-up and round 1 in declared order, then one rotation per
-    // round.
     try std.testing.expectEqual(@as(usize, 0), armForSlot(2, 0, 0));
     try std.testing.expectEqual(@as(usize, 1), armForSlot(2, 0, 1));
     try std.testing.expectEqual(@as(usize, 0), armForSlot(2, 1, 0));
@@ -96,7 +94,6 @@ test "engines alternate round-major so neither is permanently first" {
     try std.testing.expectEqual(@as(usize, 0), armForSlot(2, 2, 1));
     try std.testing.expectEqual(@as(usize, 0), armForSlot(2, 3, 0));
 
-    // Three arms rotate rather than swap.
     try std.testing.expectEqual(@as(usize, 2), armForSlot(3, 3, 0));
     try std.testing.expectEqual(@as(usize, 0), armForSlot(3, 3, 1));
 }

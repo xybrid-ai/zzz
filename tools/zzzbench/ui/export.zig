@@ -1,12 +1,15 @@
-//! Self-contained, styled snapshots of the exact terminal frame.
-//! Only the SGR colors emitted by our renderer become HTML; text is
-//! escaped and terminal control commands never become page content.
+//! Self-contained, styled snapshots of the exact terminal frame. Only the
+//! colours `theme.zig` names become styles; text is escaped, and no other
+//! terminal command reaches the page.
 
 const std = @import("std");
 const theme = @import("theme.zig");
 
 pub const path_capacity = 96;
 
+/// Writes `bytes`, a frame, to `exports/bench-TIME.html` and `.txt` under
+/// `parent`, `timestamp` being seconds since 1970 in UTC. Returns the path of
+/// the first, in `path_buf`. The name has a number after it when it is taken.
 pub fn save(io: std.Io, parent: std.Io.Dir, bytes: []const u8, timestamp: i64, path_buf: *[path_capacity]u8) ![]const u8 {
     try parent.createDirPath(io, "exports");
     const dir = try parent.openDir(io, "exports", .{});
@@ -33,6 +36,7 @@ fn timestampName(timestamp: i64, buf: *[32]u8) []const u8 {
     const year_day = epoch.getEpochDay().calculateYearDay();
     const month_day = year_day.calculateMonthDay();
     const day_secs = epoch.getDaySeconds();
+    // Always fits: the year is a u16, and every other part two digits.
     return std.fmt.bufPrint(buf, "{d:0>4}{d:0>2}{d:0>2}-{d:0>2}{d:0>2}{d:0>2}", .{
         year_day.year,              @intFromEnum(month_day.month), month_day.day_index + 1,
         day_secs.getHoursIntoDay(), day_secs.getMinutesIntoHour(), day_secs.getSecondsIntoMinute(),
@@ -59,7 +63,7 @@ fn writePair(io: std.Io, dir: std.Io.Dir, stem: []const u8, bytes: []const u8) !
     try text.writeStreamingAll(io, bytes);
 }
 
-pub fn renderHtml(out: *std.Io.Writer, bytes: []const u8) !void {
+fn renderHtml(out: *std.Io.Writer, bytes: []const u8) !void {
     try out.writeAll(
         \\<!doctype html>
         \\<html lang="en"><meta charset="utf-8">

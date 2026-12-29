@@ -1,5 +1,5 @@
 //! `zzzbench devices`, `models` and `engines`: one inventory each, as a table
-//! or as JSON, printed and done.
+//! or as JSON.
 //!
 //! Each returns the status the process ends with. What went wrong is on
 //! stderr by then.

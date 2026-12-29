@@ -17,11 +17,10 @@ const ssh_transport = @import("ssh_transport.zig");
 pub const reconnect_min_ms: i64 = 250;
 pub const reconnect_max_ms: i64 = 4000;
 
-/// Bits that mean "socket is unusable, time to leave". POLL.ERR alone
-/// (no POLL.IN) is what a TCP RST looks like — kill -9'ing the probe
-/// sets only ERR, and an earlier loop spun forever rendering stale
-/// frames. POLL.HUP fires on orderly close; POLL.NVAL means the fd was
-/// closed under us (shouldn't happen here, defensive).
+/// Bits that mean the socket is unusable. A TCP RST, as from a probe that
+/// was killed, sets POLL.ERR alone: a loop that looks only for POLL.IN
+/// spins on it. POLL.HUP fires on orderly close; POLL.NVAL means the
+/// descriptor is not open, which nothing here should cause.
 pub const sock_err_mask: i16 = std.posix.POLL.ERR | std.posix.POLL.HUP | std.posix.POLL.NVAL;
 
 /// Result of `extractFrame`. The probe socket carries TelemetryFrame
@@ -206,7 +205,8 @@ test "probe platform comes from Hello.platform, else the legacy source inference
 
 // --- connecting ---------------------------------------------------
 
-/// Cap on the time spent in a single connect attempt. Picked short so
+/// Cap on the time spent in a single connect attempt, but for looking a host
+/// name up, which takes as long as the system does. Picked short so
 /// a peer at a network-unreachable address (`--probe pixel:tcp:
 /// 192.0.2.50:7779` after the wifi drops) doesn't stall the render
 /// loop on the OS-level TCP SYN timeout (20–75 s on Linux/macOS).
@@ -237,7 +237,8 @@ pub fn parseTcpEndpoint(endpoint: []const u8) !TcpEndpoint {
     };
 }
 
-/// Connect to the probe with a bounded latency. The socket is created
+/// Connect to the probe with a latency bounded by `connect_timeout_ms`, plus
+/// the lookup of a host name if there is one. The socket is created
 /// `SOCK_NONBLOCK` so `connect()` returns immediately with
 /// `EINPROGRESS`; we then poll() up to `connect_timeout_ms` for
 /// POLL.OUT and check SO_ERROR to confirm the connect actually
@@ -305,14 +306,11 @@ fn connectWithTimeout(
     if (so_err != 0) return error.ConnectionRefused;
 }
 
-/// Connect to the probe and read its on-connect Hello frame. Used at
-/// startup and on every reconnect attempt — the bench re-reads Hello
-/// on reconnect so the title bar reflects the current device (which
-/// lets the user swap phones mid-session). The hello validation errors
-/// are intentionally distinct from the connect errors so a caller can
-/// decide whether to retry (connect failed → retry quietly) vs bail
-/// (bad magic → wrong protocol). For v1 the bench retries either way,
-/// because the alternative is dying mid-screencap.
+/// Connect to the probe and read its on-connect Hello frame, at startup
+/// and at every reconnect: the user can swap phones mid-session, and the
+/// title bar names the current device. A Hello that cannot be used is a
+/// different error from a failed connect, though the dashboard retries
+/// after either.
 pub fn connectAndReadHello(
     endpoint: []const u8,
     hello_buf: *align(@alignOf(proto.Hello)) [@sizeOf(proto.Hello)]u8,
@@ -320,12 +318,8 @@ pub fn connectAndReadHello(
     const sock = try connectEndpoint(endpoint);
     errdefer net.close(sock);
 
-    // Bound the *total* hello-read latency, not just time-to-first-
-    // byte. Hello is 128 B and TCP can fragment it across segments on
-    // a real network — without re-polling between reads a fragmented
-    // Hello could block the render loop indefinitely. Deadline-driven:
-    // each iteration polls for the remaining budget and reads what's
-    // ready, treating WouldBlock as "more not ready yet, re-poll".
+    // One deadline for the whole Hello, not for its first byte: TCP can
+    // split its 128 B, and the render loop waits for all of them.
     const budget_ns: i128 = if (ssh_transport.isSsh(endpoint))
         ssh_transport.hello_timeout_ns
     else

@@ -36,6 +36,9 @@ pub const Client = struct {
         return .{ .path = path, .version = version, .failure = null };
     }
 
+    /// `command` on `host`, under the policy. The result is `buf`, as it is for
+    /// the two below, and its arguments borrow the client's path and the
+    /// strings given here.
     pub fn argv(self: Client, buf: *Argv, host: []const u8, command: []const u8) Error![]const []const u8 {
         if (self.failure) |err| return err;
         buf[0..2].* = .{ self.path, "-T" };
@@ -78,7 +81,7 @@ fn optionSlot(comptime option: []const u8) usize {
     @compileError("not a pinned option: " ++ option);
 }
 
-pub fn resolve(gpa: std.mem.Allocator, io: std.Io, path_env: ?[]const u8) ![]const u8 {
+fn resolve(gpa: std.mem.Allocator, io: std.Io, path_env: ?[]const u8) ![]const u8 {
     const paths = path_env orelse return error.SshMissing;
     const cwd = try std.process.currentPathAlloc(io, gpa);
     defer gpa.free(cwd);
@@ -108,6 +111,7 @@ pub fn resolve(gpa: std.mem.Allocator, io: std.Io, path_env: ?[]const u8) ![]con
 }
 
 /// The fix for a local client that cannot be used; null for any other error.
+/// Static.
 pub fn hint(err: anyerror) ?[]const u8 {
     return switch (err) {
         error.SshMissing => "install OpenSSH and put ssh on PATH, then restart zzzbench",
@@ -116,6 +120,7 @@ pub fn hint(err: anyerror) ?[]const u8 {
     };
 }
 
+/// A device row's transport state for the same errors. Static.
 pub fn state(err: anyerror) ?[]const u8 {
     return switch (err) {
         error.SshMissing => "ssh-missing",

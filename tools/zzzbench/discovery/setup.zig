@@ -1,6 +1,5 @@
-//! Orchestrates discovery selection and transport preparation, then
-//! composes the result with explicit/manual endpoints for the existing
-//! dashboard session shape.
+//! Orchestrates discovery selection and transport preparation, then puts
+//! the result together with the endpoints typed on the command line.
 
 const std = @import("std");
 
@@ -166,7 +165,7 @@ fn selectNamed(
 /// Startup runs in the operator's normal terminal, so a foreign probe
 /// can be asked about there. Without one — a script, CI —
 /// nobody can answer, and the safe answer is to leave it running.
-pub fn foreignProbePolicy(replace_probe: bool, interactive: bool) bootstrap_android.ForeignProbe {
+fn foreignProbePolicy(replace_probe: bool, interactive: bool) bootstrap_android.ForeignProbe {
     if (replace_probe) return .replace;
     return if (interactive) .ask else .refuse;
 }
@@ -285,8 +284,8 @@ fn readyForSsh(gpa: std.mem.Allocator, arena: std.mem.Allocator, io: std.Io, can
 /// A host typed as `ssh:HOST` or `ssh:HOST:DIR`, before anything uses it:
 /// asked what it is, and logged in to when it wants a password or a new host
 /// key confirmed. Any other answer is left to the staging or session that
-/// follows, which reports it as it always has.
-pub fn readyForTypedSsh(gpa: std.mem.Allocator, arena: std.mem.Allocator, io: std.Io, host: []const u8) !void {
+/// follows, which reports it.
+fn readyForTypedSsh(gpa: std.mem.Allocator, arena: std.mem.Allocator, io: std.Io, host: []const u8) !void {
     if (ssh_login.state(host) == .live) return;
     const result = try ssh_discovery.check(gpa, arena, io, host, .{});
     if (ssh_transport.Failure.isLoginState(result.state)) try ssh_login.ensure(io, host, host, "");
@@ -361,7 +360,7 @@ test "a host from the SSH config cannot reach the terminal as a command" {
     const Stderr = @import("../stand_in.zig").Stderr;
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
-    const id = "ssh:example-pi\u{9b}2J";
+    const id = "ssh:example-pi\u{202e}2J";
     var candidates = [_]device.Candidate{
         .{ .platform = .linux, .id = id, .name = "example-pi", .transport = "ssh", .transport_state = device.state_unchecked, .source = .ssh_config },
     };

@@ -40,7 +40,7 @@ const max_depth = 16;
 /// Where reading stops, far past any config a person keeps: includes that
 /// fan out, or a glob over the wrong directory, end here. Each limit leaves
 /// out only what is past it.
-pub const Limits = struct {
+const Limits = struct {
     /// Files read. Those past it are skipped.
     files: usize = 1024,
     /// Bytes of one file. A longer one is skipped whole: a host cut out of
@@ -59,7 +59,7 @@ pub const Limits = struct {
     aliases: usize = 1024,
 };
 
-pub const Limit = std.meta.FieldEnum(Limits);
+const Limit = std.meta.FieldEnum(Limits);
 
 /// `ssh -G` reads config only, but a `Match exec` line runs a command.
 const resolve_timeout_ms = 2000;
@@ -101,6 +101,11 @@ pub fn hosts(
         var notice_buf: [256]u8 = undefined;
         if (incompleteNotice(&notice_buf, limit)) |notice| tty.diag("{s}", .{notice});
     }
+    // Counted, never echoed: such a name may hold control bytes.
+    if (aliases.refused > 0 and !refused_said.swap(true, .acq_rel)) tty.diag(
+        "zzzbench: SSH config: skipped {d} host{s} — {s}\n",
+        .{ aliases.refused, if (aliases.refused == 1) "" else "s", ssh_transport.host_rule },
+    );
     const found = try arena.alloc(Host, aliases.names.len);
     for (aliases.names, found) |alias, *host| host.* = .{ .alias = alias };
     try resolveAll(gpa, arena, io, found);
@@ -113,12 +118,14 @@ pub fn hosts(
     return found[0..listed];
 }
 
-/// Set once a listing has said that it is incomplete.
+/// Set once a listing has said that it is incomplete, and once one has said
+/// that it skipped hosts. The dashboard lists the hosts again each time its
+/// device picker opens.
 var incomplete_said: std.atomic.Value(bool) = .init(false);
+var refused_said: std.atomic.Value(bool) = .init(false);
 
 /// The line that says hosts are missing and why, in `buf`; null when an
-/// earlier listing said so. The dashboard lists the hosts again each time
-/// its device picker opens.
+/// earlier listing said so.
 fn incompleteNotice(buf: []u8, limit: Limit) ?[]const u8 {
     if (incomplete_said.swap(true, .acq_rel)) return null;
     var writer: std.Io.Writer = .fixed(buf);
@@ -184,7 +191,7 @@ fn isForge(name: []const u8) bool {
 }
 
 /// What to read. Its strings are lent until `readAliases` returns.
-pub const Sources = struct {
+const Sources = struct {
     home: ?[]const u8,
     /// `~/.ssh/config`; null reads only the system file.
     user_config: ?[]const u8,
@@ -197,21 +204,23 @@ pub const Sources = struct {
 };
 
 /// The concrete aliases found; `readAliases` says whose they are.
-pub const Aliases = struct {
+const Aliases = struct {
     names: []const []const u8,
     /// The first limit something was left out for; null when nothing was.
     exceeded: ?Limit = null,
+    /// Aliases that would have been listed, and that ssh would misread.
+    refused: usize,
 };
 
 /// Every concrete alias, in file order, each once. The names are left to
 /// `arena`; everything else read is freed before this returns.
-pub fn readAliases(gpa: std.mem.Allocator, arena: std.mem.Allocator, io: std.Io, sources: Sources) Error!Aliases {
+fn readAliases(gpa: std.mem.Allocator, arena: std.mem.Allocator, io: std.Io, sources: Sources) Error!Aliases {
     var scratch = std.heap.ArenaAllocator.init(gpa);
     defer scratch.deinit();
     var reader: Reader = .{ .gpa = gpa, .arena = arena, .scratch = scratch.allocator(), .io = io, .sources = sources, .paths_left = sources.limits.paths };
     if (sources.user_config) |path| try reader.readFile(path, .user, 0);
     try reader.readFile(sources.system_config, .system, 0);
-    return .{ .names = reader.aliases.items, .exceeded = reader.exceeded };
+    return .{ .names = reader.aliases.items, .exceeded = reader.exceeded, .refused = reader.refused.count() };
 }
 
 const Scope = enum {
@@ -232,13 +241,16 @@ const Reader = struct {
     gpa: std.mem.Allocator,
     /// Owns `aliases`, the result.
     arena: std.mem.Allocator,
-    /// Owns what is remembered from file to file: `known` and `nearest`.
+    /// Owns what is remembered from file to file: `known`, `refused` and
+    /// `nearest`.
     scratch: std.mem.Allocator,
     io: std.Io,
     sources: Sources,
     aliases: std.ArrayListUnmanaged([]const u8) = .empty,
     /// The names in `aliases`, which owns them.
     known: std.StringHashMapUnmanaged(void) = .empty,
+    /// The aliases that are no host, each once.
+    refused: std.StringHashMapUnmanaged(void) = .empty,
     /// The least depth each file was read at, by its resolved path. A
     /// relative include in it depends on the scope, so each has its own.
     nearest: std.EnumArray(Scope, std.StringHashMapUnmanaged(usize)) = .initFill(.empty),
@@ -331,9 +343,9 @@ const Reader = struct {
         // Not network hosts: systemd's `.host` and `machine/NAME` reach this
         // machine and its containers through a local socket.
         if (pattern[0] == '.' or std.mem.indexOfScalar(u8, pattern, '/') != null) return;
-        if (!ssh_transport.validHost(pattern)) return;
-        if (self.known.contains(pattern)) return;
+        if (self.known.contains(pattern) or self.refused.contains(pattern)) return;
         if (contains(self.sources.configured, pattern) or excluded(self.sources.exclude, pattern)) return;
+        if (!ssh_transport.validHost(pattern)) return self.refused.put(self.scratch, try self.scratch.dupe(u8, pattern), {});
         if (self.aliases.items.len == self.sources.limits.aliases) return self.exceed(.aliases);
         const alias = try self.arena.dupe(u8, pattern);
         try self.aliases.append(self.arena, alias);
@@ -523,7 +535,7 @@ fn exists(io: std.Io, path: []const u8) error{Canceled}!bool {
 
 /// fnmatch(3) without flags: `*`, `?`, and `[...]` with ranges and `!` or `^`
 /// negation.
-pub fn globMatch(pattern: []const u8, name: []const u8) bool {
+fn globMatch(pattern: []const u8, name: []const u8) bool {
     var p: usize = 0;
     var n: usize = 0;
     var star_p: ?usize = null;
@@ -679,6 +691,27 @@ test "aliases come from Host lines, never from patterns or negations" {
     try std.testing.expectEqualStrings("nas", aliases[1]);
     try std.testing.expectEqualStrings("quoted-box", aliases[2]);
     try std.testing.expectEqualStrings("other", aliases[3]);
+    try std.testing.expectEqual(@as(usize, 2), listed.refused);
+}
+
+test "hosts of the SSH config that cannot be one are counted on stderr, once" {
+    const Stderr = @import("../stand_in.zig").Stderr;
+    var config = try TestConfig.init();
+    defer config.deinit();
+    try config.tmp.dir.createDirPath(std.testing.io, ".ssh");
+    try config.tmp.dir.createDirPath(std.testing.io, ".config/zzzbench");
+    try config.write(".ssh/config", "Host zzzbench-test-pi @pi work@ @pi pi\u{9b}2J\n");
+    try config.write(".config/zzzbench/config.toml", "ssh_config_exclude = [\"zzzbench-test-*\", \"work*\"]\n");
+    refused_said.store(false, .release);
+    defer refused_said.store(false, .release);
+    var stderr: Stderr = try .begin();
+    defer stderr.deinit();
+    const arena = config.arena_state.allocator();
+    for (0..2) |_| _ = try hosts(std.testing.allocator, arena, std.testing.io, config.root, null, &.{});
+    try std.testing.expectEqualStrings(
+        "zzzbench: SSH config: skipped 2 hosts — a host may not be empty, start with '-', start or end with '@', or hold ':', whitespace, control characters or invalid UTF-8\n",
+        try stderr.take(),
+    );
 }
 
 test "includes follow globs, ~ and relative paths, and stop at cycles and depth" {

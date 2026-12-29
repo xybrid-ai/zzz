@@ -1,16 +1,16 @@
-//! Single-model chooser. The dashboard already owns raw mode and the
-//! alternate screen, so this module only reads a bounded key burst and
-//! asks `ui/picker_screen.zig` for the frame.
+//! The model picker, which runs inside the dashboard's raw mode and alternate
+//! screen.
 
 const std = @import("std");
 const catalog = @import("model_catalog.zig");
 const keys = @import("keys.zig");
 const picker_screen = @import("ui/picker_screen.zig");
 
+/// The index of the model the operator chose, or an error when they chose
+/// none.
 pub fn interactive(models: []const catalog.Model) !usize {
     if (models.len == 0) return error.NoModels;
-    // The frame goes to stdout, the same channel the dashboard draws
-    // through, and keys come from stdin. Both have to be a terminal.
+    // Frames go to stdout and keys come from stdin.
     if (std.c.isatty(std.posix.STDIN_FILENO) == 0 or std.c.isatty(std.posix.STDOUT_FILENO) == 0) {
         return error.InteractiveSelectionNeedsTty;
     }

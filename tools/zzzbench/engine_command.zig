@@ -42,13 +42,16 @@ pub fn resolve(
     options: ResolveOptions,
 ) !Command {
     if (options.model.len == 0) return error.ModelRequired;
-    const raw_bin = options.binary orelse manifest.bin.get(options.platform) orelse
-        return error.PlatformUnavailable;
     // The binary is itself an argument, so one that outgrows these buffers
     // could not be sent either.
     var workspace_buf: [manifest_mod.command_bytes_max]u8 = undefined;
     var home_buf: [manifest_mod.command_bytes_max]u8 = undefined;
-    const workspace_bin = try expandWorkspace(&workspace_buf, raw_bin, options.workspace);
+    // Only a manifest's path is a template.
+    const workspace_bin = options.binary orelse try expandWorkspace(
+        &workspace_buf,
+        manifest.bin.get(options.platform) orelse return error.PlatformUnavailable,
+        options.workspace,
+    );
     const bin = if (options.platform == .host)
         try expandHome(&home_buf, workspace_bin, options.home)
     else
@@ -153,10 +156,12 @@ fn expandHome(buf: []u8, path: []const u8, home: ?[]const u8) ![]const u8 {
 /// `path`, or its expansion in `buf`.
 fn expandWorkspace(buf: []u8, path: []const u8, workspace: ?[]const u8) ![]const u8 {
     const marker = "{workspace}";
-    const at = std.mem.indexOf(u8, path, marker) orelse return path;
+    if (std.mem.indexOf(u8, path, marker) == null) return path;
     const root = workspace orelse return error.WorkspaceRequired;
-    return std.fmt.bufPrint(buf, "{s}{s}{s}", .{ path[0..at], root, path[at + marker.len ..] }) catch
-        error.CommandTooLarge;
+    const size = std.mem.replacementSize(u8, path, marker, root);
+    if (size > buf.len) return error.CommandTooLarge;
+    _ = std.mem.replace(u8, path, marker, root, buf);
+    return buf[0..size];
 }
 
 test "command resolution expands policy values without a shell" {
@@ -244,6 +249,25 @@ test "workspace paths resolve without becoming shell text" {
         "/data/local/tmp/zzz-a1b2/zzz",
         command.argv[0],
     );
+}
+
+test "a binary path takes the workspace wherever it names it, and a path given in its place is taken as it is" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const manifest = try parseFixture(arena, "bin.host = \"{workspace}/bin/{workspace}/zzz\"\nargv = [\"{bin}\"]");
+    for ([_]struct { binary: ?[]const u8, argument: []const u8 }{
+        .{ .binary = null, .argument = "w/bin/w/zzz" },
+        .{ .binary = "/srv/{workspace}/zzz", .argument = "/srv/{workspace}/zzz" },
+    }) |case| {
+        const command = try resolve(arena, manifest, .{
+            .platform = .host,
+            .binary = case.binary,
+            .workspace = "w",
+            .model = "m",
+        });
+        try std.testing.expectEqualStrings(case.argument, command.argv[0]);
+    }
 }
 
 const command_fixture =

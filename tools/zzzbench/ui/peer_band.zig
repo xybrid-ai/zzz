@@ -1,19 +1,7 @@
-//! One comparison band per peer device.
-//!
-//! A peer used to be a divider and a single telemetry line, which read
-//! as "some other machine is also plugged in". The point of a
-//! multi-device window is the comparison, so a peer now gets a band:
-//! an accent bar, its index and name, the rate it is achieving, and
-//! the two measurements that rate is derived from, with the hardware
-//! and model on a quieter second line.
-//!
-//! No `peak`. The wire carries a *running average* — tokens-so-far ÷
-//! elapsed-so-far — and the maximum of a running average is not a rate
-//! any device sustained; it is whatever the average happened to reach
-//! while the run was still short. `ui/hero.zig` says the same at more
-//! length, having shipped that number and had to withdraw it. What is
-//! shown instead is `N tok · T s`, which divides back into the
-//! headline and so cannot mislead.
+//! One band per peer device: an accent bar, its index and name, its rate, and
+//! the tokens and seconds the rate is derived from, with the hardware and
+//! model on a second line. Like the hero it shows no peak
+//! (`hero.writeRunStats`).
 
 const std = @import("std");
 const proto = @import("proto");
@@ -29,21 +17,17 @@ const wire = @import("../wire.zig");
 
 /// Rows one band occupies: two of content and the gap that separates
 /// it from the next.
-pub const rows_per_peer: usize = 3;
+const rows_per_peer: usize = 3;
 
-/// Rows the section spends once, whatever the peer count: a blank to
-/// separate it from the stats grid above, the heading, and a blank
-/// under it. The leading one is not decoration — without it the
-/// heading butts straight onto the last stats row and reads as a
-/// fourth stats column.
-pub const heading_rows: usize = 3;
+/// Rows the section spends once, whatever the peer count: a blank, the
+/// heading, and a blank.
+const heading_rows: usize = 3;
 
 /// Left rule of a band, in the peer accent.
 const bar = "▌";
 
-/// Cells from the gutter to the device name — the bar, the index, and
-/// the spaces around them. The sub-line indents to the same column so
-/// the two rows of a band read as one block.
+/// Cells from the gutter to the device name: the bar, the index, and the
+/// spaces around them. The second line starts there too.
 const name_col: usize = 8;
 
 /// Cells given to the name before the rate starts, so rates line up
@@ -74,11 +58,8 @@ pub fn renderHeading(canvas: *tui.Canvas) !void {
     try canvas.blank();
 }
 
-/// `index` numbers the device within the window — the primary is 1, so
-/// the first peer is 2. It is a label, not a keybind: nothing reads
-/// digit keys yet, and the chip said "focus" before anything could
-/// focus, which is a promise the footer never made and `readKeys`
-/// cannot keep.
+/// `index` numbers the device within the window. The primary is 1, so the
+/// first peer is 2.
 pub fn render(
     canvas: *tui.Canvas,
     p: *const Peer,
@@ -91,23 +72,16 @@ pub fn render(
     try canvas.blank();
 }
 
-/// The band's top row, laid out against a hard budget.
-///
-/// Every column here is optional except the name and the rate. The
-/// dashboard accepts terminals down to `theme.limits.min_cols`, where
-/// the content is 52 cells — less than this row's natural footprint —
-/// and a row that overruns does not get clipped by the canvas, it
-/// *wraps*, which pushes every band below it and the footer past the
-/// height `draw` already promised. So segments are measured before
-/// they are written and dropped in reverse order of worth: sparkline,
-/// then derivation, then the status chip, and the name squeezes last.
+/// The band's top row. The canvas does not clip, and a row wider than the
+/// terminal wraps and pushes everything below it down, so each segment is
+/// measured before it is written. At `theme.limits.min_cols`, where the
+/// content is 52 cells, not all fit: the sparkline goes first, then the tokens
+/// and seconds, then the status chip, and last the name is shortened.
 fn writeTopRow(canvas: *tui.Canvas, p: *const Peer, index: usize, content_w: usize) !void {
     var line_buf: [tui.scratch_len]u8 = undefined;
     var lw: std.Io.Writer = .fixed(&line_buf);
     const budget = theme.margin + content_w;
 
-    // What the name may take: its usual column, less whatever the rate
-    // and the chip cannot give up.
     const fixed = name_col + rate_w + seg_gap;
     const name_room = std.math.clamp(
         content_w -| fixed,
@@ -122,17 +96,13 @@ fn writeTopRow(canvas: *tui.Canvas, p: *const Peer, index: usize, content_w: usi
     try lw.writeAll(tty.fitted(&name_buf, displayName(p), name_room -| 1));
     try lw.writeAll(theme.reset);
 
-    // Disconnected wins over have_frame: once the probe drops, the band
-    // says so rather than keeping the last frame's numbers on screen as
-    // though they were still arriving.
+    // First, because the last frame's numbers are still there.
     if (p.sock_opt == null) return finish(canvas, &lw, budget, "disconnected — retrying...");
     if (!p.have_frame) return finish(canvas, &lw, budget, "connecting...");
 
     try tui.cell.padTo(&lw, theme.margin + name_col + name_room);
     if (p.have_engine_report) try writeRate(&lw, p) else try writeTelemetry(&lw, p);
 
-    // Everything past here is spent only if it is affordable, and the
-    // chip is reserved for while the optional parts are measured.
     const chip = statusWidth(p);
     if (p.have_engine_report) {
         try writeDerivation(&lw, p.engine_progress, room(&lw, budget -| chip));
@@ -154,19 +124,13 @@ fn room(lw: anytype, budget: usize) usize {
     return budget -| used;
 }
 
-/// Last line of defence: whatever the layout decided, the row cannot
-/// be wider than its budget. `truncate` cuts on a cell boundary and
-/// carries escapes through, so a clipped row keeps its colours and
-/// never ends mid-sequence.
+/// `line` cut to `budget` cells. `truncate` keeps its escapes whole.
 fn clip(line: []const u8, budget: usize) []const u8 {
     return tui.cell.truncate(line, budget);
 }
 
-/// The sparkline takes what is left, and is the first thing to go.
-///
-/// A gap at both ends, not just the leading one: `avail` runs to where
-/// the status chip begins, so a sparkline that spent the whole of it
-/// would end flush against `✓ done`.
+/// The sparkline, in `avail` cells with a gap at both ends, or nothing if they
+/// are too few. The status chip follows them.
 fn writeSparkline(lw: anytype, p: *const Peer, avail: usize) !void {
     if (avail <= 2 * seg_gap) return;
     const w = avail - 2 * seg_gap;
@@ -182,10 +146,6 @@ fn writeSparkline(lw: anytype, p: *const Peer, avail: usize) !void {
 }
 
 /// `SoC · model · t8 · 128/60`, indented under the name.
-///
-/// The policy rides here rather than on the top row because the top
-/// row is already fighting for cells, and because a peer's thread
-/// count belongs beside the hardware it is a choice about.
 fn writeSubRow(canvas: *tui.Canvas, p: *const Peer, policy: ?run_policy.Shown, content_w: usize) !void {
     var line_buf: [tui.scratch_len]u8 = undefined;
     var lw: std.Io.Writer = .fixed(&line_buf);
@@ -207,15 +167,14 @@ fn writeSubRow(canvas: *tui.Canvas, p: *const Peer, policy: ?run_policy.Shown, c
             wrote = true;
         }
     }
-    // No Hello yet, so the endpoint is all we know it by.
+    // No Hello yet, so only the endpoint is known.
     var endpoint_buf: [512]u8 = undefined;
     if (!wrote) try lw.writeAll(tty.fitted(&endpoint_buf, p.endpoint, content_w));
     try lw.writeAll(theme.reset);
 
-    // Appended only when it fits whole. A clipped `t8 · 12` would
-    // read as a thread count and a token count that were never set.
-    // Sized for the text plus its SGR escapes, which are ~19 bytes
-    // apiece in truecolor.
+    // Appended only when it fits whole: `t8 · 128/60` cut to `t8 · 12` would
+    // show a count that was never set. The buffer also holds the colours,
+    // about 19 bytes each.
     var policy_buf: [160]u8 = undefined;
     var pw: std.Io.Writer = .fixed(&policy_buf);
     if (policy) |in_force| {
@@ -230,9 +189,6 @@ fn writeSubRow(canvas: *tui.Canvas, p: *const Peer, policy: ?run_policy.Shown, c
     {
         try lw.writeAll(policy_text);
     }
-    // Identity text is unbounded — an endpoint is a user-supplied
-    // string and a model name comes off the wire — so this row needs
-    // the same clip the top one does.
     try canvas.row(clip(lw.buffered(), theme.margin + content_w));
 }
 
@@ -247,9 +203,7 @@ fn writeBar(lw: anytype, p: *const Peer) !void {
     });
 }
 
-/// `24.76 avg` — the rate alone. The pair it divides out of follows
-/// separately, because that part is affordable only sometimes.
-/// Nothing here is a peak; see the module header.
+/// `24.76 avg`, the run's average so far.
 fn writeRate(lw: anytype, p: *const Peer) !void {
     const progress = p.engine_progress;
     const rate = if (engine_mod.validTokS(progress.decode_tok_s))
@@ -266,15 +220,8 @@ fn writeRate(lw: anytype, p: *const Peer) !void {
     }
 }
 
-/// The two measurements behind the rate, written only if `avail` cells
-/// can hold them whole. Mid-run this is tokens *produced*, not the
-/// run's target: a total there would contradict the average beside it,
-/// which is computed from what has actually been decoded.
-///
-/// Rendered to a scratch buffer and measured first. A token count has
-/// no bound worth relying on — a long run legitimately reaches seven
-/// figures — so guessing its width from a constant is how the row ends
-/// up wider than the terminal.
+/// The tokens produced so far and the seconds they took, written only if
+/// `avail` cells can hold them whole: a token count can reach seven figures.
 fn writeDerivation(lw: anytype, progress: engine_mod.Progress, avail: usize) !void {
     if (progress.token_index == 0 and progress.elapsed_ns == 0) return;
 
@@ -292,8 +239,7 @@ fn writeDerivation(lw: anytype, progress: engine_mod.Progress, avail: usize) !vo
     try lw.print("{s}{s}{s}", .{ theme.label, text, theme.reset });
 }
 
-/// A peer with no engine attached still has telemetry worth showing,
-/// and a rate for it would be an invention.
+/// What a peer without an engine shows in place of a rate.
 fn writeTelemetry(lw: anytype, p: *const Peer) !void {
     const frame = &p.current;
     const ios_probe = p.have_hello and wire.isIosProbe(p.helloPtr());
@@ -309,11 +255,8 @@ fn writeTelemetry(lw: anytype, p: *const Peer) !void {
     }
 }
 
-/// `RAM 2.0/8G`, written only if `avail` holds it whole.
-///
-/// Measured rather than clipped, for the same reason the derivation is:
-/// the row's final clip cuts on a cell boundary, which would leave
-/// `RAM 4.0/12G` reading as `RAM 4.0/12` — a different number, quietly.
+/// `RAM 2.0/8G`, written only if `avail` holds it whole: cut, a number reads
+/// as another number.
 fn writeRam(lw: anytype, frame: *const proto.TelemetryFrame, avail: usize) !void {
     if (frame.sys_total_mb == 0) return;
 
@@ -330,9 +273,7 @@ fn writeRam(lw: anytype, frame: *const proto.TelemetryFrame, avail: usize) !void
     try lw.print("{s}{s}{s}", .{ theme.label, text, theme.reset });
 }
 
-/// Cells `writeStatus` will take. Reserved before the optional
-/// segments are measured, so the chip is never the thing squeezed out
-/// by a sparkline.
+/// Cells `writeStatus` will take.
 fn statusWidth(p: *const Peer) usize {
     return switch (p.engine_progress.state()) {
         .running => "● ".len + p.engine_progress.activityLabel().len,
@@ -361,9 +302,7 @@ fn displayName(p: *const Peer) []const u8 {
     return p.endpoint;
 }
 
-/// Close a band's top row early with a status in place of the numbers
-/// it has none of. Only the top row — the caller still draws the
-/// sub-line and the gap, so every state costs `rows_per_peer`.
+/// End a band's top row with a status in place of numbers it does not have.
 fn finish(canvas: *tui.Canvas, lw: anytype, budget: usize, text: []const u8) !void {
     try tui.padWidth(lw, seg_gap);
     try lw.print("{s}{s}{s}", .{ theme.faint, text, theme.reset });
@@ -386,9 +325,6 @@ fn liveEnginePeer(label: []const u8) Peer {
 }
 
 test "a band is two rows of content and a gap, in every state" {
-    // The dashboard budgets `rows_per_peer` per peer before it knows
-    // which state each one is in, so every path has to spend exactly
-    // that many rows.
     var connected = liveEnginePeer("Mac mini");
     connected.engine_progress = .{ .have_report = true, .phase = 1, .decode_tok_s = 57.3 };
 
@@ -450,7 +386,6 @@ test "a band shows the rate with the pair it divides out of, and no peak" {
     try testing.expect(std.mem.indexOf(u8, text, "320 tok") != null);
     try testing.expect(std.mem.indexOf(u8, text, "5.58 s") != null);
     try testing.expect(std.mem.indexOf(u8, text, "✓ done") != null);
-    // The statistic this layout deliberately does not carry.
     try testing.expect(std.mem.indexOf(u8, text, "peak") == null);
 }
 
@@ -536,14 +471,8 @@ fn widestRow(frame: []const u8) usize {
 }
 
 test "no band overruns its width, at any accepted terminal size" {
-    // A row wider than the terminal is not clipped by the canvas, it
-    // wraps — which pushes every band below it and the footer past the
-    // height `dashboard.draw` already committed to, and re-opens the
-    // redraw cascade `expectFits` exists to prevent.
-    //
-    // Every one of these overran before the row was laid out against a
-    // budget: at 52 cells of content an engine band measured 63, and a
-    // seven-figure token count measured 70 at every width up to 72.
+    // Unbudgeted, an engine's band measures 63 cells and a seven-figure token
+    // count makes it 70.
     var engine_peer = liveEnginePeer("Mac mini");
     engine_peer.engine_progress = .{
         .have_report = true,
@@ -554,8 +483,6 @@ test "no band overruns its width, at any accepted terminal size" {
         .elapsed_ns = 5_584_642_233,
     };
 
-    // Telemetry with real percentages and RAM: the values the sweep's
-    // own fixtures lack, which is why it never caught any of this.
     var telemetry_peer = Peer{ .label = "pi-5", .endpoint = "tcp:7781" };
     telemetry_peer.sock_opt = 0;
     telemetry_peer.have_frame = true;
@@ -564,9 +491,7 @@ test "no band overruns its width, at any accepted terminal size" {
     telemetry_peer.current.sys_used_mb = 2048;
     telemetry_peer.current.sys_total_mb = 8192;
 
-    // Identity text runs long from two directions: `Hello` caps its
-    // names at 32 bytes, but the endpoint is user-supplied argv and has
-    // no bound at all.
+    // `Hello` caps its names at 32 bytes, but nothing caps an endpoint.
     var long_peer = Peer{
         .label = "a-device-with-a-very-long-name",
         .endpoint = "tcp:host.example.internal.very.long:7781",
@@ -581,7 +506,6 @@ test "no band overruns its width, at any accepted terminal size" {
     @memcpy(hello.model_name[0..model.len], model);
     @memcpy(&long_peer.hello_buf, std.mem.asBytes(&hello));
 
-    // A long run legitimately reaches seven figures.
     var big_peer = engine_peer;
     big_peer.engine_progress.token_index = 4_000_000;
     big_peer.engine_progress.elapsed_ns = 999_999_999_999;
@@ -614,8 +538,6 @@ test "no band overruns its width, at any accepted terminal size" {
 }
 
 test "a narrow band gives up its sparkline and derivation, never its rate" {
-    // The drop order is the point: what a comparison window is for is
-    // the number, so the number is the last thing to go.
     var p = liveEnginePeer("Mac mini");
     p.engine_progress = .{
         .have_report = true,
@@ -641,7 +563,6 @@ test "a narrow band gives up its sparkline and derivation, never its rate" {
     // The rate survives everywhere.
     try testing.expect(std.mem.indexOf(u8, tight, "57.30") != null);
     try testing.expect(std.mem.indexOf(u8, roomy, "57.30") != null);
-    // The derivation is affordable only with room to spare.
     try testing.expect(std.mem.indexOf(u8, tight, "320 tok") == null);
     try testing.expect(std.mem.indexOf(u8, roomy, "320 tok") != null);
 }

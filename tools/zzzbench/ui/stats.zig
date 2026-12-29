@@ -18,8 +18,8 @@ const thermal_col_w: usize = 32;
 /// Rows in one column cell: a section label plus three readings.
 const cell_rows: usize = 4;
 
-/// Width at or above which all three columns sit side by side, and
-/// the width at which thermal/memory can still be paired.
+/// Least width with all three columns side by side, then least width with
+/// THERMAL and MEMORY paired.
 const three_up_min_w: usize = 100;
 const paired_min_w: usize = 64;
 
@@ -40,8 +40,7 @@ pub const Context = struct {
     idle: bool,
 };
 
-/// Rows this block will occupy at `content_w`. The hero's height
-/// budget needs this before anything is drawn.
+/// Rows this block occupies at `content_w`.
 pub fn rowCount(content_w: usize) usize {
     if (content_w >= three_up_min_w) return cell_rows;
     if (content_w >= paired_min_w) return 2 * cell_rows;
@@ -54,9 +53,7 @@ pub fn render(canvas: *tui.Canvas, ctx: Context, content_w: usize) !void {
     return renderStacked(canvas, ctx);
 }
 
-/// Columns spread with the width like the mock's grid — thermal at
-/// ~30%, memory at ~55% — instead of clustering against the left edge
-/// of a wide terminal.
+/// THERMAL starts at about 30% of the width, MEMORY at about 55%.
 fn renderThreeUp(canvas: *tui.Canvas, ctx: Context, content_w: usize) !void {
     const cpu_w: usize = theme.margin + @max(cpu_col_w, content_w * 3 / 10);
     const mem_start: usize = @max(cpu_w + thermal_col_w, theme.margin + content_w * 11 / 20);
@@ -112,9 +109,7 @@ fn renderStacked(canvas: *tui.Canvas, ctx: Context) !void {
                 1 => try writeThermalCell(&lw, r, ctx),
                 else => try writeMemCell(&lw, r, ctx),
             }
-            // An empty cell row (iOS thermal row 2) contributes
-            // nothing but the gutter — drop it rather than emit a
-            // blank line mid-section.
+            // Only the gutter: iOS has nothing for row 2 of THERMAL.
             if (lw.buffered().len == theme.margin) continue;
             try canvas.row(lw.buffered());
         }
@@ -124,7 +119,7 @@ fn renderStacked(canvas: *tui.Canvas, ctx: Context) !void {
 /// One row (0..3) of the CPU column. Row 0 is the section label;
 /// Android rows are the three cluster bars, iOS rows swap in the chip
 /// name plus app-CPU.
-pub fn writeCpuCell(lw: anytype, row: usize, ctx: Context) !void {
+fn writeCpuCell(lw: anytype, row: usize, ctx: Context) !void {
     if (row == 0) {
         try lw.print(" {s}C P U{s}", .{ theme.label, theme.reset });
         return;
@@ -166,7 +161,6 @@ fn writeChipRow(lw: anytype, ctx: Context) !void {
         try lw.print(" {s}chip   {s}—{s}", .{ theme.mid, theme.faint, theme.reset });
         return;
     }
-    // Probe-supplied — filtered, never printed raw (tui/sanitize.zig).
     try lw.print(" {s}chip   {s}", .{ theme.mid, theme.text });
     try tui.sanitize.write(lw, soc_name);
     try lw.writeAll(theme.reset);
@@ -209,7 +203,7 @@ fn writeCoreRow(lw: anytype, name: []const u8, util: f32, freq_mhz: u32, idle: b
 
 /// One row (0..3) of the THERMAL column: skin + soc heat bars and the
 /// nominal / warm / throttling verdict.
-pub fn writeThermalCell(lw: anytype, row: usize, ctx: Context) !void {
+fn writeThermalCell(lw: anytype, row: usize, ctx: Context) !void {
     if (row == 0) {
         try lw.print(" {s}T H E R M A L{s}", .{ theme.label, theme.reset });
         return;
@@ -229,8 +223,7 @@ pub fn writeThermalCell(lw: anytype, row: usize, ctx: Context) !void {
         return;
     }
     switch (row) {
-        // lo/hi map the interesting range onto the bar and the heat
-        // ramp — the same spans the mock uses.
+        // The last two arguments are the °C at either end of the bar.
         1 => try writeTempRow(lw, "skin", frame.skin_temp_mc, 26.0, 46.0),
         2 => try writeTempRow(lw, "soc", frame.soc_temp_mc, 40.0, 95.0),
         else => try writeThrottleVerdict(lw, ctx),
@@ -288,7 +281,7 @@ fn writeThrottleVerdict(lw: anytype, ctx: Context) !void {
 /// One row (0..3) of the MEMORY column: the used/total bar, then the
 /// engine footprint plus power (Android) or battery (iOS). Idle with
 /// the engine gone renders `model unloaded` instead of `engine 0 MB`.
-pub fn writeMemCell(lw: anytype, row: usize, ctx: Context) !void {
+fn writeMemCell(lw: anytype, row: usize, ctx: Context) !void {
     const frame = ctx.frame;
     switch (row) {
         0 => try lw.print(" {s}M E M O R Y{s}", .{ theme.label, theme.reset }),
@@ -430,8 +423,7 @@ test "writeCpuCell keeps an unknown machine id out of the chip name" {
     });
     const out = writer.buffered();
 
-    // soc_name is empty everywhere, so the chip row falls back to a
-    // dash — the raw machine id must never leak in as the chip name.
+    // No frame names the chip, and the machine's id must not stand in for it.
     try std.testing.expect(std.mem.indexOf(u8, out, "chip") != null);
     try std.testing.expect(std.mem.indexOf(u8, out, "iPhone99,9") == null);
     try std.testing.expect(std.mem.indexOf(u8, out, "—") != null);

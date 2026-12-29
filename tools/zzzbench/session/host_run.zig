@@ -12,10 +12,9 @@ const engine_mod = @import("../engine.zig");
 const wire = @import("../wire.zig");
 const RunPolicy = @import("../run_policy.zig").RunPolicy;
 
-/// Engine reports arrive faster than renders when a slow terminal
-/// gates the loop through stdout backpressure. A one-frame buffer
-/// drained 64 B per cycle falls minutes behind and the TUI replays a
-/// long-dead run; this holds a burst and the drain loop catches up.
+/// Reports one read can take. A terminal slow to take a frame holds up the
+/// loop, and reports arrive meanwhile: read one at a time, they would be shown
+/// long after the run.
 const report_burst_frames: usize = 64;
 
 /// Owns the child process and both its pipes. Only the event loop's thread
@@ -29,19 +28,16 @@ pub const HostRun = struct {
     /// outlast it.
     engine_model: []const u8,
     runner: engine_mod.Runner,
-    /// Set once the engine's build mode has been reported, so a
-    /// long session does not repeat the warning every poll.
+    /// The engine's build mode has been reported, which is done once.
     warned_build_mode: bool = false,
 
-    /// Burst buffer for the engine's stdout. Sized to hold a
-    /// run of reports *and* at least one whole frame of any kind — a
-    /// buffer smaller than the largest legal frame would stall the pump
-    /// on a frame it could never assemble.
+    /// What has been read of the engine's stdout. It holds a burst of reports,
+    /// and at least the largest frame there is.
     report_buf: [@max(report_burst_frames * @sizeOf(proto.EngineReport), proto.max_frame_bytes)]u8 align(@alignOf(proto.TelemetryFrame)) = undefined,
     report_pos: usize = 0,
 
     /// What one `pump` came to.
-    pub const Turn = union(enum) {
+    const Turn = union(enum) {
         /// Nothing to redraw for.
         quiet,
         /// The sink took something that shows.
@@ -86,11 +82,9 @@ pub const HostRun = struct {
 
     /// The engine's build mode, once, when it is not a ReleaseFast build.
     ///
-    /// The engine is a supplied binary, and `zzz` defaults to Debug,
-    /// so a bare `zig build` leaves exactly the engine this catches at
-    /// `zig-out/bin/zzz`. A Debug binary benched against a phone is not
-    /// a comparison, and nothing else in the session could tell. Host
-    /// only: an Android engine's banner goes to the probe's stderr.
+    /// A plain `zig build` of the engine is a Debug one, far slower, and
+    /// nothing else in the session tells. Only for this Mac's engine: a probe
+    /// does not forward the banner of its own.
     pub fn slowBuildMode(self: *HostRun) ?[]const u8 {
         if (self.warned_build_mode) return null;
         const mode = self.runner.buildMode() orelse return null;
@@ -111,6 +105,8 @@ pub const HostRun = struct {
         const runner = &self.runner;
         if (now_ns >= runner.deadline_ns) return self.fail("timed out");
         const was_finishing = runner.term != null or runner.terminal != null;
+        // Before what follows can fail, which reports the engine's first line
+        // of stderr as the reason.
         runner.drainStderr();
         const term = runner.pollExit();
 
@@ -160,14 +156,8 @@ pub const HostRun = struct {
         return .{ .failed = if (reason.len > 0) reason else message };
     }
 
-    /// Process every complete frame the last read buffered. Handling one
-    /// per poll cycle falls behind a fast engine when renders gate the
-    /// loop.
-    ///
-    /// Reports and generated text are interleaved, so this reads them with
-    /// the dispatcher the socket path uses: a fixed stride over a stream
-    /// with a variable-length frame in it doesn't misread one frame, it
-    /// loses the phase of every frame after.
+    /// Process every complete frame the last read buffered. Reports and
+    /// generated text are interleaved, and the text's frames vary in length.
     fn drainReports(self: *HostRun, sink: anytype) error{InvalidReport}!bool {
         var dirty = false;
         while (true) {

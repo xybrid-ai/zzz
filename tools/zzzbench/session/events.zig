@@ -3,10 +3,14 @@
 //!
 //! It is one thread, and nothing it calls between two polls may wait long. The
 //! exceptions are what the operator asked for and watches — a picker, a model
-//! on its way to a device, a login — and a lost probe being connected again:
-//! one that accepts and says nothing holds the loop for the time
-//! `wire.connectAndReadHello` gives its Hello, about a second, or
-//! `ssh_transport.hello_timeout_ns` over SSH.
+//! on its way to a device, a login — and two more:
+//!
+//! - A lost probe being connected again. One that accepts and says nothing
+//!   holds the loop for the time `wire.connectAndReadHello` gives its Hello,
+//!   about a second, or `ssh_transport.hello_timeout_ns` over SSH; a host name
+//!   is looked up first, for as long as the system takes.
+//! - This Mac's engine being asked what it is before a run. One that does not
+//!   answer holds the loop for `engine_contract.info_timeout_s`.
 
 const builtin = @import("builtin");
 const std = @import("std");
@@ -25,16 +29,16 @@ const tty = @import("../tty.zig");
 const wire = @import("../wire.zig");
 const Session = @import("session.zig").Session;
 
-/// Poll ceiling, so flash messages expire and the screen stays
-/// responsive even when every probe is silent.
+/// How often the loop turns when nothing arrives, for flashes to expire and
+/// lost probes to be connected again.
 const poll_timeout_ms: i32 = 100;
 
-/// Fallback size when the winsize ioctl fails (non-tty stdout, odd
-/// harness), so piped runs still produce readable output.
+/// The size drawn for when stdout does not say its own, as when it is a pipe.
 const default_winsize = std.posix.winsize{ .col = 86, .row = 24, .xpixel = 0, .ypixel = 0 };
 
 /// The dashboard's hold on the terminal, released while a login lets ssh
-/// ask on it (`ssh_login.Terminal`) and taken back after.
+/// ask on it (`ssh_login.Terminal`) and taken back after. A write that fails
+/// here fails again in the next frame, which reports it.
 const DashboardTerminal = struct {
     raw: *tui.RawTty,
 
@@ -60,13 +64,10 @@ const DashboardTerminal = struct {
 /// Run the dashboard until the operator quits. `session` stays connected; the
 /// caller closes it.
 pub fn run(session: *Session) !void {
-    // Connect peers at startup. Failures aren't fatal — a peer just
-    // starts disconnected and the reconnect loop retries it, so
-    // `--probe pixel:… --probe pi:…` launches with the Pi unplugged.
+    // A peer that cannot be reached is tried again by the loop.
     for (session.devices.peers) |*p| p.tryReconnect();
 
-    // Raw mode degrades cleanly when stdin isn't a tty (e.g. piped):
-    // the bench runs without keybinds rather than failing.
+    // With a stdin that is no terminal the dashboard runs without keys.
     var raw_tty = tui.RawTty.enable();
     defer raw_tty.disable();
 
@@ -82,25 +83,19 @@ pub fn run(session: *Session) !void {
     ssh_login.setTerminalOwner(terminal.owner());
     defer ssh_login.setTerminalOwner(null);
 
-    // `--model` runs here rather than before `run`, so its sync screen
-    // paints inside the alternate screen. Ahead of it, the frames
-    // would home the cursor and erase the operator's actual terminal.
-    // Peers get a moment to hand over their Hello first: the sink plan
-    // asks each device whether it can take a model, and a peer still
-    // mid-handshake would be refused.
+    // `--model` is applied here because its sync screen has to be drawn on the
+    // alternate screen, and after the peers have had time to send the Hello
+    // that says whether each can take a model.
     if (session.pending_model.len > 0) {
         session.devices.settlePeers(session.io);
         try models.chooseNamed(session, session.pending_model);
     }
 
-    // First paint before any telemetry lands: the sentinel frame fills
-    // the data slots, so the layout appears as one piece the moment the
-    // alt screen opens instead of popping in with the first frame.
+    // The whole layout before any telemetry arrives, with dashes for readings.
     try session.render(view);
 
-    // Built per iteration: [sock?, peer socks…, stdin?, engine stdout?,
-    // engine stderr?]. Slot meanings shift with which fds are active,
-    // so indices are tracked by name rather than by constant.
+    // Filled on every turn: the primary's socket, the peers', stdin, the
+    // engine's stdout and stderr, each only when there is one to poll.
     var pfds: [cli.max_peers + 4]std.posix.pollfd = undefined;
     var peer_pfd_idx: [cli.max_peers]?usize = @splat(null);
     var prev_flash_active = false;
@@ -113,8 +108,7 @@ pub fn run(session: *Session) !void {
                 const next = tui.Viewport.fromWinsize(ws, theme.limits);
                 if (next.cols != view.cols or next.rows != view.rows) {
                     view = next;
-                    // Clear the previous, larger frame's ghost cells in
-                    // case the terminal just shrank.
+                    // What a larger frame left on the terminal.
                     try tty.write(tui.terminal.home_and_clear_below);
                     dirty = true;
                 }
@@ -124,9 +118,6 @@ pub fn run(session: *Session) !void {
         if (session.tryReconnect()) dirty = true;
         if (devices.remindLogin(session)) dirty = true;
 
-        // Peer reconnects run on their own clocks, so a slow-returning
-        // Pi doesn't gate retries on the Mac. No flash on success —
-        // the row going from "disconnected" to live tells the story.
         for (session.devices.peers) |*p| {
             if (p.sock_opt == null) {
                 const before = p.have_hello;
@@ -136,9 +127,6 @@ pub fn run(session: *Session) !void {
         }
 
         var npfd: usize = 0;
-        // The socket slot is conditional: while disconnected we still
-        // want stdin (so `q` quits) and the engine fd (a local run
-        // keeps publishing tok/s with no probe attached).
         var sock_idx: ?usize = null;
         if (session.devices.primary.sock_opt) |fd| {
             sock_idx = npfd;
@@ -171,11 +159,8 @@ pub fn run(session: *Session) !void {
             npfd += 1;
         }
 
-        // EINTR (e.g. SIGWINCH landing during the syscall) is not
-        // surfaced here — std.posix.poll auto-restarts on it, so its
-        // error set is {NetworkSubsystemFailed, SystemResources,
-        // Unexpected}. All three mean the kernel-side poll loop is
-        // wedged; restarting the bench is the right move.
+        // Not for a signal such as SIGWINCH: `std.posix.poll` starts again on
+        // EINTR. What it does return, another try would not mend.
         _ = std.posix.poll(pfds[0..npfd], poll_timeout_ms) catch |e| {
             tty.diag("\nzzzbench: poll failed: {s}\n", .{@errorName(e)});
             return error.PollFailed;
@@ -190,13 +175,8 @@ pub fn run(session: *Session) !void {
             if (p.pump(pfds[idx].revents)) dirty = true;
             if (session.multi == .race and was_running and !p.engine_progress.isRunning()) runs.noteComparisonProgress(session);
         }
-        // A peer's Hello lands asynchronously, and it is what carries
-        // that device's core count, so the sweep goes here rather than
-        // inside `Peer.pump` — which has no session to write into.
-        // Unconditional, not gated on `dirty`: a peer that connected
-        // during startup has its Hello in hand before anything sets
-        // that flag, and gating meant `r` or `p` pressed first would
-        // use the seed thread count instead of the device's own.
+        // On every turn, `dirty` or not: a peer that connected at startup has
+        // sent its Hello already, and the first key may be `r` or `p`.
         session.devices.adoptPeerCoreCounts();
 
         // An SSH session quiet past `silence_ns` is lost, whatever ssh
@@ -218,15 +198,10 @@ pub fn run(session: *Session) !void {
             }
         }
 
-        // Drain stderr first, so error context the child wrote before
-        // exiting is captured before we tear it down.
-        // Keep pumping on poll timeouts after stdout EOF to collect exit.
+        // Also when the poll timed out: once stdout has ended, only a pump
+        // collects the exit.
         if (pumpEngine(session, if (engine_idx) |idx| pfds[idx].revents else 0)) dirty = true;
-        // After the engine pump, not before: a successful run makes the
-        // banner and the final report readable in the same iteration,
-        // and `runs.applyReport` flashes `engine done`. Warning first
-        // meant the build-mode warning was overwritten before it could
-        // be read — on the exact path where it matters most.
+        // After the pump, whose `engine done` would replace the warning.
         if (warnSlowEngine(session)) dirty = true;
 
         if (stdin_idx) |idx| {
@@ -239,11 +214,8 @@ pub fn run(session: *Session) !void {
             }
         }
 
-        // Redraw on event edges only: a frame arrived, a key was
-        // pressed, or the flash banner expired (so it actually
-        // disappears when its timer runs out, not on the probe's next
-        // frame). Skipping silent ticks keeps CPU near zero while the
-        // probe is paused.
+        // Drawn only when something arrived, a key was pressed, or a flash
+        // expired.
         const flash_active = session.ui.currentFlash() != null;
         if (prev_flash_active and !flash_active) dirty = true;
         prev_flash_active = flash_active;
@@ -293,10 +265,6 @@ fn foldFrame(session: *Session, frame: wire.Frame) void {
             session.hardware_info = hw;
             session.have_hardware_info = true;
         },
-        // Probe-side engine spawn: the bench reads tok/s from the
-        // probe's forwarded EngineReport stream instead of running
-        // the engine itself. Same history the local-engine path
-        // drives, different source.
         .engine_report => |rep| runs.applyReport(session, rep),
         .token_text => |chunk| {
             if (!session.engine.progress.abandoned) _ = session.output.push(chunk);
@@ -304,31 +272,13 @@ fn foldFrame(session: *Session, frame: wire.Frame) void {
     }
 }
 
-/// Append one column to each hero lane.
+/// Append one column to each hero lane. Called for every telemetry frame and
+/// nothing else, and always for both lanes, so column N of each is the same
+/// instant: engine reports come up to three times as often. Without a run the
+/// decode lane gets a 0, which draws as an empty column.
 ///
-/// Driven by telemetry arrivals and nothing else, which is what
-/// puts the two lanes on a shared time axis: the probe ticks at a
-/// fixed rate, so column N means the same instant in both, and a
-/// spike in load can be read directly against the throughput above
-/// it. Sampling each lane on its own source's arrival instead
-/// would scroll them at different speeds — engine reports come
-/// three times faster than telemetry on a quick host.
-///
-/// Both lanes are pushed every tick even when a lane has nothing
-/// to say. A zero draws as an empty column, which is the honest
-/// reading of "no run in progress", and it keeps the two rings the
-/// same length; skipping the push would slide them out of step and
-/// silently break the alignment the layout promises.
-///
-/// The corollary is that both lanes freeze while the probe is
-/// disconnected, even though a host-local engine may still be
-/// reporting and still moving the headline figure. That is
-/// deliberate: without telemetry there is no clock to place those
-/// samples on, and appending them anyway would put the two lanes
-/// at different instants for the same column — the one property
-/// the layout exists to guarantee. The title bar says
-/// `reconnecting` throughout, which is the honest account of why
-/// the chart is not moving.
+/// Both lanes therefore stand still while the probe is disconnected, also when
+/// this Mac's engine goes on reporting.
 fn sampleLanes(session: *Session) void {
     // What the run reports, not `engine.tok_s`: until a run replaces it,
     // that may be a rate typed with `--engine`.
@@ -407,14 +357,9 @@ fn readKeys(session: *Session) KeyOutcome {
                 }
             },
             'r', 'R' => {
-                // The host-local engine is the only one the bench can
-                // stop directly — probe-spawned engines run their
-                // lifecycle on the device. Pressing `r` while a local
-                // one is alive toggles it off; pressing `r` during a
-                // probe-spawned run is a no-op on the probe, which
-                // doesn't restart until phase=2 lands. Split view
-                // keeps the Mac in step with the phones instead, and
-                // `runs.start` asks twice before abandoning them all.
+                // `r` stops the engine on this Mac, the only one the bench can
+                // stop. In split view it runs in step with the other devices,
+                // and `runs.start` asks before it abandons them all.
                 if (session.multi != .race and session.host_run.isRunning()) {
                     session.host_run.stop();
                     runs.noteHostStopped(session);
@@ -434,9 +379,7 @@ fn readKeys(session: *Session) KeyOutcome {
             },
             'o', 'O' => {
                 session.ui.show_output = !session.ui.show_output;
-                // Say why the panel is empty at the moment it is
-                // opened, rather than leaving the user to conclude the
-                // toggle is broken.
+                // Says why the panel may stay empty.
                 if (session.ui.show_output and session.prompt.len == 0) {
                     session.ui.flash("output shown — pass --prompt to get any");
                 } else {

@@ -54,6 +54,8 @@ pub const result: result_mod.Result = .{
     .arms = &arms,
 };
 
+// Variables because a `Result` holds mutable slices. No test writes to them.
+
 var arms = [_]result_mod.ArmResult{
     .{
         .id = "zzz",

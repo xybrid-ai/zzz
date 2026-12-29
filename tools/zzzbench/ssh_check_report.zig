@@ -19,7 +19,7 @@ pub const Case = struct {
     processes_at_assertion: []const u8 = "",
 };
 
-pub const limits = [_][]const u8{
+const limits = [_][]const u8{
     "Heartbeats establish supervisor liveness, not main-thread progress.",
     "A hard probe crash protects direct children, not arbitrary forked descendants.",
     "Android parent-death protection is outside this Linux SSH check.",
@@ -66,7 +66,8 @@ pub const Report = struct {
 
     pub fn write(self: Report, writer: *std.Io.Writer, json: bool) !void {
         if (json) {
-            var stringify: std.json.Stringify = .{ .writer = writer, .options = .{ .whitespace = .indent_2 } };
+            var escaper: tty.JsonEscaper = .{ .out = writer };
+            var stringify: std.json.Stringify = .{ .writer = &escaper.interface, .options = .{ .whitespace = .indent_2 } };
             try stringify.write(self);
             return writer.writeByte('\n');
         }
@@ -96,12 +97,15 @@ test "incomplete and unverified checks cannot report success" {
 test "JSON reports round trip hostile host and diagnostic strings" {
     var out: std.Io.Writer.Allocating = .init(std.testing.allocator);
     defer out.deinit();
-    const report: Report = .{ .host = "pi\"\\host", .prerequisite_error = "bad\nreply" };
+    const report: Report = .{ .host = "pi\"\\host", .prerequisite_error = "bad\nreply", .remote_identity = "Linux p\u{9b}2Ji\x7f aarch64" };
     try report.write(&out.writer, true);
+    // A terminal may act on DEL and on the C1 controls.
+    try std.testing.expect(std.mem.indexOf(u8, out.written(), "\"remote_identity\": \"Linux p\\u009b2Ji\\u007f aarch64\"") != null);
     const parsed = try std.json.parseFromSlice(Report, std.testing.allocator, out.written(), .{});
     defer parsed.deinit();
     try std.testing.expectEqualStrings(report.host, parsed.value.host);
     try std.testing.expectEqualStrings(report.prerequisite_error, parsed.value.prerequisite_error);
+    try std.testing.expectEqualStrings(report.remote_identity, parsed.value.remote_identity);
 }
 
 test "a host's words cannot drive the terminal from the report, nor add a line to it" {

@@ -4,9 +4,8 @@ const exec_client = @import("../exec_client.zig");
 const tty = @import("../tty.zig");
 const run = @import("run.zig");
 
-/// Runs one repetition on the probe. Run IDs are unique per repetition
-/// so a late frame from a cancelled run can never be attributed to the
-/// one after it.
+/// Runs one repetition on the probe. Each has a run ID of its own, so a late
+/// frame of a cancelled one is not taken for the next one's.
 pub const ProbeTransport = struct {
     connection: *exec_client.Connection,
     run_id: u64,
@@ -36,9 +35,8 @@ pub const ProbeTransport = struct {
             .timeout_ms = invocation.timeout_ms,
             .argv = invocation.argv,
             .environment = invocation.environment,
-            // Above the device's own timeout: the probe should be the
-            // one to end a slow run, and this only covers a probe that
-            // stopped answering entirely.
+            // The probe ends a slow run. This is for a probe that has stopped
+            // answering.
             .client_deadline_ms = invocation.timeout_ms + 30_000,
             // Version-3 probes ignore this reserved request bit; their
             // outcome keeps metrics null. New probes emit an extra frame.
@@ -47,8 +45,8 @@ pub const ProbeTransport = struct {
         }, sink, .{ .notice = self.busy_notice, .waited_ms = &self.busy_waited_ms, .stop = self.busy_stop });
     }
 
-    /// Headless: one stderr line per wait, so a quiet minute is explained.
-    /// `label` must outlive the comparison.
+    /// Says each wait on stderr, in one line. `label`, the device's name, must
+    /// outlive the comparison.
     pub fn waitingNotice(label: *const []const u8) exec_client.Wait.Notice {
         return .{ .context = @ptrCast(@constCast(label)), .waiting = printWaiting };
     }

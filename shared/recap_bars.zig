@@ -116,7 +116,7 @@ fn run(init: std.process.Init, problem: *Problem) !void {
     defer gpa.free(input);
 
     var out_buf: [64 * 1024]u8 = undefined;
-    var ow = std.Io.File.stdout().writer(io, &out_buf);
+    var ow = output(.stdout(), io, &out_buf);
     const w = &ow.interface;
 
     if (std.mem.eql(u8, mode, "perf")) {
@@ -127,6 +127,12 @@ fn run(init: std.process.Init, problem: *Problem) !void {
         return problem.fail("mode must be perf or progress");
     }
     try w.flush();
+}
+
+/// Never positional: a file stdout leads to may already hold what an earlier
+/// command wrote, and a writer that begins at offset 0 would replace it.
+fn output(file: std.Io.File, io: std.Io, buffer: []u8) std.Io.File.Writer {
+    return file.writerStreaming(io, buffer);
 }
 
 fn parseWidth(problem: *Problem, text: []const u8) error{Usage}!usize {
@@ -408,6 +414,21 @@ test "--width takes a whole number from 1 to its documented maximum" {
         try testing.expectError(error.Usage, parseWidth(&problem, text));
         try testing.expectEqualStrings("--width must be a whole number from 1 to 200", problem.message);
     }
+}
+
+test "bars are added after what stdout's file already holds" {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const file = try tmp.dir.createFile(io, "SUMMARY.md", .{ .read = true });
+    defer file.close(io);
+    try file.writeStreamingAll(io, "an earlier command's\n");
+    var buffer: [16]u8 = undefined;
+    var bars = output(file, io, &buffer);
+    try renderBar(&bars.interface, 0.5, 4);
+    try bars.interface.flush();
+    var held: [64]u8 = undefined;
+    try testing.expectEqualStrings("an earlier command's\n██░░", held[0..try file.readPositionalAll(io, &held, 0)]);
 }
 
 test "renderBar draws exactly its width for any fraction" {

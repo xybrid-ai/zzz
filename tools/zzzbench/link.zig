@@ -45,6 +45,7 @@ pub const Link = struct {
         var latest: [@sizeOf(proto.Hello)]u8 align(@alignOf(proto.Hello)) = undefined;
         const fd = try wire.connectAndReadHello(endpoint, &latest);
         hello_buf.* = latest;
+        // A connection lost already shows at the next read.
         wire.requestHardwareInfo(fd) catch {};
         // After the connect, which over SSH can take seconds.
         self.last_heard_ns = time_compat.nanoTimestamp();

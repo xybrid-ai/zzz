@@ -17,8 +17,7 @@ const Session = @import("session/session.zig").Session;
 /// name, for finding the engine installed with it.
 pub fn run(init: std.process.Init, argv0: []const u8, wanted: cli.Dashboard) !cli.ExitStatus {
     const allocator = init.gpa;
-    // The working directory: relative run output and the development
-    // engine fallback (`zig-out/bin/zzz`) resolve against it.
+    // A development engine is looked for under it, at `zig-out/bin/zzz`.
     const workspace_path = try std.process.currentPathAlloc(init.io, allocator);
     defer allocator.free(workspace_path);
     const engine = host_engine.find(init, argv0, workspace_path, wanted.engine_bin) orelse return .setup;
@@ -59,8 +58,6 @@ pub fn run(init: std.process.Init, argv0: []const u8, wanted: cli.Dashboard) !cl
         }
     }
 
-    // `Session` must not move after `connect()`: it points into itself.
-    // Declared here and only ever used through a pointer.
     const cache_root = try model_sync.cacheRoot(init.arena.allocator(), workspace_path, init.environ_map);
     var opts = wanted;
     opts.endpoint = opened.endpoint;
@@ -75,8 +72,7 @@ pub fn run(init: std.process.Init, argv0: []const u8, wanted: cli.Dashboard) !cl
         cache_root,
         init.environ_map,
     );
-    // Armed before `connect()`, not after: the session owns the peers from
-    // here whether or not the primary turns out to be reachable.
+    // The session owns the peers from here, whether or not `connect` succeeds.
     defer session.deinit();
     session.connect() catch |e| {
         // The endpoint can carry a discovery-supplied hostname.
@@ -88,9 +84,7 @@ pub fn run(init: std.process.Init, argv0: []const u8, wanted: cli.Dashboard) !cl
     };
 
     events.run(&session) catch |err| switch (err) {
-        // Already explained on stderr by the code that raised it. A
-        // stack trace would bury that, and a scripted capture wants a
-        // non-zero exit it can test.
+        // Explained on stderr by the code that raised it.
         error.ModelNotFound,
         error.ModelAmbiguous,
         error.ModelScanFailed,

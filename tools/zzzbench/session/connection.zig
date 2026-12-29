@@ -21,11 +21,8 @@ pub const Connection = struct {
     endpoint: []const u8,
     /// Owned. Null while there is no connection.
     sock_opt: ?std.posix.fd_t = null,
-    /// An empty Hello until a probe sends one, never `undefined`: the
-    /// dashboard reads the names in here on every frame, and a session
-    /// installed by `c` is drawn before its primary has connected — or
-    /// if it never does. Undefined, that frame showed whatever the
-    /// previous session left in this memory, under the new device.
+    /// An empty Hello until a probe sends one, never `undefined`: a session is
+    /// drawn before its primary has connected.
     hello_buf: [@sizeOf(proto.Hello)]u8 align(@alignOf(proto.Hello)) = std.mem.toBytes(proto.Hello{}),
     link: Link = .{},
 

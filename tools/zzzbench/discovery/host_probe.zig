@@ -14,13 +14,13 @@ const process = @import("../process.zig");
 const stand_in = @import("../stand_in.zig");
 const tty = @import("../tty.zig");
 
-/// How long a probe this started gets to answer. Half a second, the old
-/// limit, failed on a loaded machine while the probe was still starting.
-pub const startup_ms: u32 = 3000;
+/// How long a probe this started gets to answer. On a loaded machine half a
+/// second is not enough for it to start.
+const startup_ms: u32 = 3000;
 
 /// One process, as `lsof` names it. The name is the arena's `lsof`'s output was
 /// read into.
-pub const Process = struct {
+const Process = struct {
     pid: i32,
     /// The short command name: `zzzprobe`, `zzzbench`.
     command: []const u8,
@@ -30,19 +30,19 @@ const max_clients = 4;
 
 /// Who has the port: the process listening on it, and the other processes
 /// connected to it.
-pub const Holders = struct {
+const Holders = struct {
     listener: ?Process = null,
     clients: [max_clients]Process = undefined,
     client_count: usize = 0,
 
     /// Borrows `self`.
-    pub fn clientList(self: *const Holders) []const Process {
+    fn clientList(self: *const Holders) []const Process {
         return self.clients[0..self.client_count];
     }
 };
 
 /// Why the probe cannot be reached.
-pub const Problem = union(enum) {
+const Problem = union(enum) {
     /// A zzzprobe holds the port and serves another dashboard: a Mac probe
     /// serves one at a time.
     busy: struct { probe: Process, client: Process },
@@ -57,7 +57,7 @@ pub const Problem = union(enum) {
     /// None of the above can be told, without `lsof`.
     unknown,
 
-    pub fn err(self: Problem) Error {
+    fn err(self: Problem) Error {
         return switch (self) {
             .busy => error.HostProbeBusy,
             .silent => error.HostProbeNotAnswering,
@@ -70,7 +70,7 @@ pub const Problem = union(enum) {
 };
 
 /// What `prepare` returns for each `Problem`.
-pub const Error = error{
+const Error = error{
     HostProbeBusy,
     HostProbeNotAnswering,
     HostProbePortTaken,
@@ -95,7 +95,7 @@ pub fn flash(err: anyerror) ?[]const u8 {
 
 /// What failed, and what the probe that was started said. `last_line` is the
 /// arena's of `start`, `log_path` the caller's own.
-pub const Failure = struct {
+const Failure = struct {
     problem: Problem,
     started_pid: i32,
     /// Its last line of output, when it wrote one.
@@ -127,7 +127,7 @@ pub fn prepare(gpa: std.mem.Allocator, arena: std.mem.Allocator, io: std.Io, end
 }
 
 /// Start the probe and wait for it; null once it answers.
-pub fn start(
+fn start(
     gpa: std.mem.Allocator,
     arena: std.mem.Allocator,
     io: std.Io,
@@ -181,7 +181,7 @@ pub fn start(
 
 /// The reason, from who holds the port (null without `lsof`) and whether
 /// the probe this started has exited.
-pub fn classify(holders: ?Holders, started_pid: i32, exited: bool) Problem {
+fn classify(holders: ?Holders, started_pid: i32, exited: bool) Problem {
     const known = holders orelse return if (exited) .exited else .unknown;
     if (known.listener) |listener| {
         if (listener.pid != started_pid) {
@@ -200,7 +200,7 @@ pub fn classify(holders: ?Holders, started_pid: i32, exited: bool) Problem {
 /// listens. `self_pid`'s own connections are not clients, and neither is a
 /// connection to the same port on another machine: an iPhone's probe is on
 /// 7779 too.
-pub fn parseLsof(arena: std.mem.Allocator, output: []const u8, port: u16, self_pid: i32) !Holders {
+fn parseLsof(arena: std.mem.Allocator, output: []const u8, port: u16, self_pid: i32) !Holders {
     var holders: Holders = .{};
     var pid: i32 = 0;
     var command: []const u8 = "";
@@ -279,14 +279,14 @@ fn portHolders(gpa: std.mem.Allocator, arena: std.mem.Allocator, io: std.Io, end
 }
 
 /// When a process started and its command line, from `ps`.
-pub const Detail = struct {
+const Detail = struct {
     started: []const u8,
     args: []const u8,
 };
 
 /// One `ps -o lstart=,args=` line, in the C locale `describe` runs it in: a
 /// fixed 24-column start time, then the command line. Borrows `line`.
-pub fn parsePs(line: []const u8) ?Detail {
+fn parsePs(line: []const u8) ?Detail {
     const trimmed = std.mem.trim(u8, line, " \t\r\n");
     if (trimmed.len <= 24) return null;
     return .{
@@ -327,7 +327,7 @@ fn describe(
 }
 
 /// The log's last non-empty line, a part of `text`, or "".
-pub fn lastLine(text: []const u8) []const u8 {
+fn lastLine(text: []const u8) []const u8 {
     var lines = std.mem.splitBackwardsScalar(u8, text, '\n');
     while (lines.next()) |line| {
         const trimmed = std.mem.trim(u8, line, " \t\r");
@@ -360,7 +360,7 @@ fn openLog(io: std.Io, log_path: ?[]const u8) error{Canceled}!?std.Io.File {
 
 /// `$XDG_CACHE_HOME/zzzbench/host-probe.log`, else under `~/.cache`; null with
 /// neither. The path is `arena`'s.
-pub fn defaultLogPath(arena: std.mem.Allocator) error{OutOfMemory}!?[]const u8 {
+fn defaultLogPath(arena: std.mem.Allocator) error{OutOfMemory}!?[]const u8 {
     if (std.c.getenv("XDG_CACHE_HOME")) |cache| {
         return try std.fs.path.join(arena, &.{ std.mem.span(cache), "zzzbench", "host-probe.log" });
     }

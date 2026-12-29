@@ -5,6 +5,7 @@
 const std = @import("std");
 const contract = @import("engine_contract");
 const proto = @import("proto");
+const time_compat = @import("time_compat");
 const bundle = @import("bundle.zig");
 const process = @import("process.zig");
 const StandIn = @import("stand_in.zig").StandIn;
@@ -24,10 +25,9 @@ pub const phase_prefill: u8 = 0;
 pub const phase_decode: u8 = 1;
 pub const phase_done: u8 = 2;
 
-/// What the dashboard is looking at. These were two states — running
-/// and not — until the header began reporting them differently. A
-/// finished run is a result worth reading; an empty session and a
-/// crashed one are not, and they are not each other either.
+/// What the dashboard is looking at. A finished run is a result worth
+/// reading; an empty session and a crashed one are not, and they are not
+/// each other either.
 pub const State = enum { never_ran, running, complete, failed };
 
 pub const Progress = struct {
@@ -110,14 +110,12 @@ pub const Progress = struct {
         return true;
     }
 
-    /// A report is proof of life, so it outranks `failed`. A probe whose
+    /// A report is proof of life, so it clears `failed`. A probe whose
     /// socket dropped mid-run is marked failed because nothing more may
-    /// ever arrive; when it reconnects and the run turns out to have
-    /// survived, the reports that follow are the run, and leaving the
-    /// flag set would caption a finished benchmark `NO RESULT` with its
-    /// rate sitting right beside it. A dead host-local engine cannot get
-    /// here: its pipe is closed before the flag is set. Callers holding a
-    /// live stream go through `take`, which knows about abandoned runs.
+    /// ever arrive; if it reconnects and the run has survived, the reports
+    /// that follow are that run. A dead host-local engine cannot get here:
+    /// its pipe is closed before the flag is set. Callers holding a live
+    /// stream go through `take`, which knows about abandoned runs.
     pub fn update(self: *Progress, rep: proto.EngineReport) void {
         self.failed = false;
         self.have_report = true;
@@ -142,10 +140,8 @@ pub const Progress = struct {
         if (self.failed or self.abandoned) return .failed;
         if (!self.have_report) return if (self.requested) .running else .never_ran;
         if (self.phase <= phase_decode) return .running;
-        // Zero tokens is not a result whatever rate came with it. An
-        // engine that decoded nothing and reported a rate anyway is
-        // reporting a division, not a measurement — that is exactly how
-        // a 9999 tok/s headline reached the dashboard.
+        // Zero tokens is not a result whatever rate came with it: that
+        // rate is a division, not a measurement.
         if (self.producedTokens() == 0) return .failed;
         return if (validTokS(self.decode_tok_s)) .complete else .failed;
     }
@@ -212,8 +208,7 @@ pub fn parseSpec(spec: []const u8) ?Engine {
 /// the broadcast path.
 pub const Runner = struct {
     allocator: std.mem.Allocator,
-    /// Io used to spawn/kill the engine child (0.16 routes process
-    /// control through the Io interface).
+    /// What the engine is started and ended with.
     io: std.Io,
     child: ?std.process.Child = null,
     // The run owns its pipes even after waitpid reaps the child. Buffered
@@ -270,7 +265,7 @@ pub const Runner = struct {
         self.child = c;
         self.term = null;
         self.terminal = null;
-        self.deadline_ns = @import("time_compat").nanoTimestamp() + idle_ns;
+        self.deadline_ns = time_compat.nanoTimestamp() + idle_ns;
         self.stdout_fd = if (c.stdout) |f| f.handle else null;
         self.stderr_fd = if (c.stderr) |f| f.handle else null;
         self.stderr_len = 0;
@@ -281,17 +276,16 @@ pub const Runner = struct {
     pub const idle_ns = 300 * std.time.ns_per_s;
     pub const finish_ns = 5 * std.time.ns_per_s;
 
-    /// Child.wait closes the pipes, so reap separately and leave them
-    /// available to the dashboard. Only stop() can wait on a live pid.
+    /// How the engine ended, or null while it runs. Its pipes stay open, for
+    /// what it left in them. One that cannot be waited for has ended as
+    /// `.unknown`.
     pub fn pollExit(self: *Runner) ?std.process.Child.Term {
         const child = &self.child.?;
-        const pid = child.id orelse return self.term;
-        var status: c_int = undefined;
-        const result = std.c.waitpid(pid, &status, std.posix.W.NOHANG);
-        if (result == 0) return null;
-        if (result == -1 and std.posix.errno(result) == .INTR) return null;
-        child.id = null;
-        self.term = if (result == pid) std.Io.Threaded.statusToTerm(@bitCast(status)) else .{ .unknown = 0 };
+        if (child.id == null) return self.term;
+        self.term = process.poll(child) catch unknown: {
+            child.id = null;
+            break :unknown .{ .unknown = 0 };
+        };
         return self.term;
     }
 
@@ -400,9 +394,8 @@ pub const TierMismatch = struct {
 /// not say.
 pub fn hostMismatch(allocator: std.mem.Allocator, io: std.Io, bin: []const u8) !?TierMismatch {
     try std.Io.Dir.cwd().access(io, bin, .{ .execute = true });
-    const info = try contract.queryInfo(allocator, io, &.{ bin, "bench-info" });
+    const info = try bundle.queryInfo(allocator, io, &.{ bin, "bench-info" }, .native);
     defer allocator.free(info);
-    try contract.validateInfo(allocator, info, .native);
     return mismatch(try bundle.engineTier(allocator, info), bundle.hostTier());
 }
 
@@ -740,6 +733,34 @@ test "stopping an engine that ignores the request ends and reaps it" {
     try tool.expectNothingLeft();
 }
 
+test "an engine's exit is kept, and one that cannot be waited for ends as unknown" {
+    const io = std.testing.io;
+    var tool: StandIn = try .init("engine", "echo ready; exit 3");
+    defer tool.deinit();
+    for ([_]struct { reaped_elsewhere: bool, term: std.process.Child.Term }{
+        .{ .reaped_elsewhere = false, .term = .{ .exited = 3 } },
+        .{ .reaped_elsewhere = true, .term = .{ .unknown = 0 } },
+    }) |case| {
+        var runner: Runner = .{ .allocator = std.testing.allocator, .io = io };
+        runner.child = try process.spawn(io, .{ .argv = &.{"engine"}, .environ_map = &tool.environ, .stdin = .ignore, .stdout = .pipe, .stderr = .pipe });
+        defer runner.stop();
+        if (case.reaped_elsewhere) {
+            var other = runner.child.?;
+            _ = try process.wait(&other, io, .within(10 * std.time.ns_per_s));
+        }
+        const limits: process.Limits = .within(10 * std.time.ns_per_s);
+        while (runner.pollExit() == null) {
+            try limits.check();
+            try std.Io.sleep(io, .fromMilliseconds(5), .awake);
+        }
+        try std.testing.expectEqual(case.term, runner.pollExit().?);
+        // Its last words are still in the pipe.
+        var said: [6]u8 = undefined;
+        try std.testing.expectEqual(said.len, try std.posix.read(runner.child.?.stdout.?.handle, &said));
+        try std.testing.expectEqualStrings("ready\n", &said);
+    }
+}
+
 test "the build mode is read out of the engine's own banner" {
     var runner: Runner = .{ .allocator = std.testing.allocator, .io = undefined };
     const banner =
@@ -764,8 +785,7 @@ test "no banner yet reads as unknown rather than as a fast build" {
 test "a run that decoded nothing is a failure, whatever rate it reports" {
     // What a harness produces when the model emits EOS at the first
     // step and the rate is computed anyway: zero tokens, essentially
-    // zero elapsed, and a division between them. The dashboard drew
-    // that as `9999 tok/s` for LFM2.5-350M before this gate existed.
+    // zero elapsed, and a division between them.
     var p = Progress{};
     p.update(.{
         .phase = phase_done,

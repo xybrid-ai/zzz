@@ -65,14 +65,11 @@ pub const Session = struct {
     /// The chosen model has not reached every device: nothing may run until
     /// it is sent again.
     model_sync_required: bool = false,
-    /// Title-bar model name to use when the probe's Hello carries
-    /// none. Held separately rather than assigned once, because
-    /// `engine.model` is overwritten with a slice into the primary's Hello on
-    /// every Hello — on a reconnect whose Hello has no name, the old
-    /// slice would point into a refilled buffer and render garbage.
+    /// The model name the title bar shows when the probe's Hello carries none.
+    /// Kept apart because every Hello points `engine.model` into itself, and
+    /// that slice is stale once the next one is read.
     fallback_model_name: []const u8,
-    /// `--model`: a choice made on the command line instead of through
-    /// the picker, applied once the alternate screen is up.
+    /// `--model`, which `events` applies once the alternate screen is up.
     pending_model: []const u8,
 
     // The primary's figures. Those of a run (`engine`, `output` and
@@ -86,31 +83,28 @@ pub const Session = struct {
     compare: ?engine_mod.Engine,
     /// Text the primary generated this run.
     output: Output = .{},
-    /// Sentinel frame (dashes everywhere) rather than zeroes, so the
-    /// first paint reads "no data yet" instead of fake 0% / 0°C.
+    /// The sentinel frame until the first arrives, which is drawn as dashes
+    /// rather than as readings of 0.
     current: proto.TelemetryFrame = proto.sentinelFrame(0),
     hardware_info: proto.HardwareInfo = .{},
     have_hardware_info: bool = false,
-    /// The hero's two lanes. Both are pushed on the same telemetry
-    /// tick, so column N of one lane covers the same instant as column
-    /// N of the other and the pair can be read against each other
-    /// vertically.
+    /// The hero's two lanes. Both are pushed on the same telemetry tick, so
+    /// column N of each is the same instant.
     tok_lane: Series = .{},
     prime_lane: Series = .{},
-    /// Per-report throughput for split view, retained after completion just
-    /// like each peer's history. A fast Mac can finish between telemetry ticks.
+    /// One sample per report for the split view, since a fast Mac can finish a
+    /// run between telemetry ticks. Kept after the run, like each peer's.
     race_tok_series: Series = .{},
 
-    /// The mark `--logo` named, resolved once at parse time.
+    /// The mark `--logo` named.
     logo: ?logos.Named,
     logo_at: cli.LogoAt,
     /// `--credit` override for the plate's middle line.
     credit_line: []const u8,
     /// Which multi-device layout to draw.
     multi: cli.Multi,
-    /// `--prompt`: what every engine in the window is asked to
-    /// continue. Empty leaves them on their synthetic sequence, in
-    /// which case there is no text worth showing.
+    /// `--prompt`: what every engine is asked to continue. Empty leaves them on
+    /// their synthetic sequence, whose output is not worth showing.
     prompt: []const u8,
     ui: UiState = .{},
     /// When to say again that an SSH login has ended (`devices.remindLogin`).
@@ -128,10 +122,8 @@ pub const Session = struct {
         cache_root: []const u8,
         environ: *const std.process.Environ.Map,
     ) Session {
-        // Local-engine fallback name: when the bench connects to a
-        // probe with no engine of its own but is configured with
-        // --engine-bin/--engine-model for the host dev loop, derive
-        // the title-bar model name from the local engine path.
+        // For a probe with no engine of its own, beside a local engine given
+        // with --engine-bin and --engine-model.
         const fallback = if (opts.engine_model.len > 0)
             proto.deriveModelName(opts.engine_model)
         else
@@ -232,9 +224,9 @@ pub const Session = struct {
         return false;
     }
 
-    /// A selected model remains runnable after the engine unloads its
-    /// weights. Use the launch configuration, not resident memory or
-    /// the last run's display name, for both the hint and the run action.
+    /// Whether `r` has a model to run, for the hint and the run action both.
+    /// It asks what is configured: a chosen model stays runnable after the
+    /// engine unloads its weights.
     pub fn hasRunModel(self: *const Session) bool {
         if (self.model_sync_required) return false;
         const devices = &self.devices;
@@ -254,39 +246,26 @@ pub const Session = struct {
         return devices.anyRemoteWillRun() or self.host_run.isReady();
     }
 
-    /// Whether this device's policy actually reaches it.
+    /// Whether the next `r` uses this device's policy. Must agree with
+    /// `runs.start`, or the screen shows settings that nothing sent.
     ///
-    /// Only the `RunSpec` path carries threads and token counts. A
-    /// probe launched by hand with `--engine --model`, and never
-    /// pointed at a model through `m`, uses the fixed-size
-    /// `RunRequest` — which carries none of them, so the device keeps
-    /// its own startup settings. Showing an editable `t8 · 128/60` for
-    /// that device would be a number the bench does not control.
-    ///
-    /// This mirrors `runs.start` exactly, and has to: the question it
-    /// answers is "will the next `r` use this device's policy", and any
-    /// disagreement between the two shows up as a figure on screen that
-    /// nothing sent.
+    /// Only a `RunSpec` carries threads and token counts. A probe launched by
+    /// hand with `--engine --model`, and never given a model through `m`, gets
+    /// a `RunRequest`, which has neither, and keeps its own startup settings.
     pub fn policyManaged(self: *const Session, index: usize) bool {
         if (self.devices.remoteTakesPolicy(index)) return true;
-        // Everything below is the host-local runner, which reads policy
-        // 0 and writes into the primary's state. There is exactly one
-        // of it, so a host target sitting at a peer index does not get
-        // its own run — `runs.start` skips it — and must not advertise a
-        // policy it will never use.
+        // The host-local runner reads policy 0 and writes the primary's state.
+        // There is one of it, so `runs.start` skips a host at a peer's index.
         if (index != 0 or !self.host_run.isReady()) return false;
         return self.devices.hostIsPrimary() or !self.devices.anyRemoteWillRun();
     }
 
-    /// The credit plate for this frame, or null when no `--logo` was
-    /// named. Built per frame rather than at init because the model
-    /// name arrives with the probe's Hello, after the session exists.
+    /// The credit plate for this frame, or null when no `--logo` was named.
+    /// Built for each frame because every Hello can change the model's name.
     fn credit(self: *Session) ?credit_mod.Credit {
         const named = self.logo orelse return null;
         return .{
-            // The plate variant: small enough to sit beside the hero
-            // without competing with the number for attention. Non-null
-            // because `cli.parse` rejects marks that have none.
+            // Non-null: `cli.parse` refuses a mark without one.
             .mark = named.plate.?,
             .mark_sm = named.plate_sm,
             .model = if (self.engine.model.len > 0) self.engine.model else "no model",
@@ -294,9 +273,8 @@ pub const Session = struct {
         };
     }
 
-    /// Per-device policies for the frame, with `null` where the policy
-    /// does not reach the device — the renderers draw nothing there
-    /// rather than a figure that is not in force.
+    /// Each device's policy for the frame, in `buf`; null, which is drawn as
+    /// nothing, where the policy does not reach the device.
     fn snapshotPolicies(
         self: *const Session,
         buf: *[model_sync.max_targets]?run_policy.Shown,
@@ -305,9 +283,6 @@ pub const Session = struct {
         for (0..count) |index| {
             buf[index] = if (self.policyManaged(index)) .{
                 .policy = self.devices.policies[index],
-                // A `--prompt` makes the engine prefill the prompt's
-                // own encoded length, so our prefill count is not what
-                // ran and does not get printed.
                 .prompt_overrides_prefill = self.prompt.len > 0,
             } else null;
         }

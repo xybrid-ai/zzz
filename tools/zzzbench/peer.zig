@@ -3,8 +3,7 @@
 //!
 //! Each peer owns its connection, its own reconnect clock, its
 //! last-frame buffer, and a small history — enough for one live
-//! comparison row. A single bench window watching "Pixel 8 vs Mac M3
-//! vs Pi 5" is three of these.
+//! comparison row.
 
 const std = @import("std");
 const proto = @import("proto");
@@ -86,13 +85,8 @@ pub const Peer = struct {
                 self.have_hardware_info = true;
             },
             .engine_report => |rep| {
-                // Each peer's probe forwards EngineReport frames over
-                // its own socket, so each peer drives its own tok/s
-                // history independently — the unlock that makes
-                // multi-device compare worth looking at.
-                //
-                // Except from a run the operator abandoned: that is
-                // not the run on screen — see `Progress.take`.
+                // A run the operator abandoned is not the run on
+                // screen: see `Progress.take`.
                 if (self.engine_progress.take(rep)) {
                     const rate = self.engine_progress.decode_tok_s;
                     if (engine.validTokS(rate) or rep.phase == engine.phase_done) {

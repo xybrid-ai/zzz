@@ -1,9 +1,7 @@
 //! Command-line parsing for zzzbench.
 //!
-//! Parsing and reporting are split: `parse` decides, `Diagnostic`
-//! describes what went wrong, and only the caller prints. That keeps
-//! the whole surface testable without a probe — and without a test run
-//! spraying diagnostics at stderr.
+//! `parse` decides, a `Diagnostic` says what is wrong, and the caller reports
+//! it.
 //!
 //! A command's payload holds what that command reads and nothing else, and
 //! `rules` says which flags each one takes. What is typed for one command
@@ -22,22 +20,16 @@ const stand_in = @import("stand_in.zig");
 const tty = @import("tty.zig");
 const wire = @import("wire.zig");
 
-/// Up to 4 peers (5 devices total) is plenty for one bench window;
-/// more won't fit at typical terminal heights.
+/// Devices beside the primary. More do not fit a terminal of ordinary height.
 pub const max_peers: usize = 4;
-pub const max_engine_dirs: usize = 8;
-/// Comparators named by `--vs`, on top of the `zzz` baseline. More than
-/// a handful of engines on one device stops being a comparison and
-/// starts being a sweep, which has its own harness.
-pub const max_comparators: usize = 4;
+const max_engine_dirs: usize = 8;
+/// Engines `--vs` can name, besides the `zzz` baseline.
+const max_comparators: usize = 4;
 
-/// The engine every ratio is taken against. Named here so the flag that
-/// refuses it and the arm order that assumes it cannot drift apart.
+/// The engine every ratio is taken against.
 pub const baseline_engine_id = "zzz";
 
-/// Default endpoint. `tcp:PORT` is the Android-friendly choice since
-/// `adb forward tcp:7779 tcp:7779` bridges the on-device probe to the
-/// host bench transparently.
+/// Where a probe on a phone is after `adb forward tcp:7779 tcp:7779`.
 pub const default_endpoint = "tcp:7779";
 
 /// What a command line asks for. Every string borrows from the arguments.
@@ -46,10 +38,8 @@ pub const Command = union(enum) {
     /// `--logos`: whether this build has artwork; no probe, no dashboard.
     logos,
     dashboard: Dashboard,
-    /// `--vs` without the `compare` word: the comparison with a screen in
-    /// front of it.
+    /// `--vs` without the word `compare`: a comparison shown on a screen.
     comparison_screen: Comparison,
-    /// The scriptable half of `--vs`: same coordinator, no TUI.
     compare: Compare,
     devices: DeviceList,
     models: ModelList,
@@ -59,7 +49,7 @@ pub const Command = union(enum) {
     probe_test: ProbeTest,
 };
 
-pub const CommandName = std.meta.Tag(Command);
+const CommandName = std.meta.Tag(Command);
 
 pub const Dashboard = struct {
     /// The primary device's probe, as typed. With discovery it stays the
@@ -78,17 +68,13 @@ pub const Dashboard = struct {
     /// the dashboard has them, so neither can reach a measured result.
     engine: engine_mod.Engine = .{ .name = "zzz", .tok_s = 0 },
     compare: ?engine_mod.Engine = null,
-    /// `--logo NAME`: which baked mark to credit on the dashboard.
-    /// Empty means no plate.
+    /// `--logo NAME`: the mark of the credit plate (`ui/logos.zig`). Empty
+    /// means no plate.
     logo: []const u8 = "",
-    /// Where that plate goes. Three placements because which one reads
-    /// best is a question about the whole frame, not one that can be
-    /// settled by argument — so it is a flag, not a constant.
     logo_at: LogoAt = .right,
     /// `--credit TEXT`: the plate's middle line. Defaults to the mark's
     /// own label when unset.
     credit: []const u8 = "",
-    /// How a multi-device window is laid out.
     multi: Multi = .bands,
     /// `--show-output`: start with the OUTPUT panel open. Off by
     /// default; `[o]` toggles it either way.
@@ -105,8 +91,7 @@ pub const Comparison = struct {
     comparators: Comparators = .{},
     /// Measured repetitions per engine, excluding the warm-up.
     reps: u8 = 3,
-    /// How repetitions become one number. Owned by the run, applied
-    /// identically to every engine in it.
+    /// How the repetitions of every engine become one number.
     stat: comparison.Stat = .mean,
     workload: Workload = .{},
     engine_dirs: EngineDirs = .{},
@@ -131,8 +116,8 @@ pub const ProbeTest = struct {
     discovery: ?Discovery = null,
 };
 
-/// Which devices to look for, and which of those found to open. With
-/// neither `devices` nor `select_all` the picker asks.
+/// Which devices to look for, and which of those found to open: with neither
+/// `devices` nor `select_all` the picker asks, and `parse` refuses both.
 pub const Discovery = struct {
     platform: PlatformFilter = .all,
     devices: []const u8 = "",
@@ -154,10 +139,8 @@ pub const Workload = struct {
     /// Scope depends on the supplied engine; a selected mode may not
     /// affect every operation. `auto` leaves selection to the engine.
     kernel: run_policy.Kernel = .auto,
-    /// `--prompt TEXT`: what the engine is asked to continue. Empty
-    /// leaves the engine on its synthetic token sequence, which is the
-    /// reproducible timing path — real text is opt-in because it
-    /// changes what gets prefilled.
+    /// `--prompt TEXT`: what the engine is asked to continue, which changes how
+    /// many tokens it prefills. Empty leaves it on its synthetic sequence.
     prompt: []const u8 = "",
 
     pub fn policy(self: Workload) run_policy.RunPolicy {
@@ -175,8 +158,8 @@ pub const Workload = struct {
 pub const Probe = struct { label: []const u8, endpoint: []const u8 };
 
 pub const Probes = Repeated(Probe, max_peers);
-pub const Comparators = Repeated([]const u8, max_comparators);
-pub const EngineDirs = Repeated([]const u8, max_engine_dirs);
+const Comparators = Repeated([]const u8, max_comparators);
+const EngineDirs = Repeated([]const u8, max_engine_dirs);
 
 /// The values of a flag that may be given more than once, in that order.
 fn Repeated(comptime T: type, comptime max: usize) type {
@@ -271,11 +254,8 @@ pub const PlatformFilter = enum { all, android, ios, host, linux };
 
 pub const LogoAt = enum { right, left, top };
 
-/// `bands` keeps the primary device as the subject and lists the rest
-/// beneath it; `race` drops the hero and gives every device an equal
-/// column. Which one reads better depends on whether you are watching
-/// one device or comparing several, so it is a flag rather than a
-/// guess made from the peer count.
+/// How several devices are laid out: `bands` shows the primary large and lists
+/// the rest beneath it, `race` gives each an equal column.
 pub const Multi = enum { bands, race };
 
 /// Every flag but help, which `isHelp` reads ahead of them.
@@ -388,6 +368,7 @@ pub const Diagnostic = union(enum) {
     second_endpoint: struct { first: []const u8, second: []const u8, command: CommandName },
     /// A command word that is not the first argument. `first` is one that is.
     late_command: struct { late: CommandName, first: ?CommandName },
+    devices_and_all,
     model_required,
     comparators_required,
     bad_platform: []const u8,
@@ -423,8 +404,6 @@ pub const Diagnostic = union(enum) {
                 const flag = @tagName(refused.flag);
                 const comparing = refused.command == .comparison_screen or refused.command == .compare;
                 if (comparing and refused.flag == .@"--probe") {
-                    // Benchmarking it anyway, or the default endpoint
-                    // instead, would record the run against the wrong device.
                     const probe = peer_mod.parseSpec(refused.value);
                     return w.print(
                         "zzzbench compare: runs one device at a time — pass it as the endpoint" ++
@@ -491,6 +470,7 @@ pub const Diagnostic = union(enum) {
                 // No word names these.
                 .help, .logos, .dashboard, .comparison_screen, .probe_test => unreachable,
             }}),
+            .devices_and_all => try w.writeAll("zzzbench: --devices names the devices to open and --all opens every one; use one of them\n"),
             .model_required => try w.writeAll("zzzbench compare: --model PATH is required (the path on the device)\n"),
             .comparators_required => try w.writeAll("zzzbench compare: --vs ID is required, e.g. --vs llamacpp\n"),
             .bad_platform => |s| try w.print("zzzbench: bad --platform '{f}', expected all, android, ios, host, or linux\n", .{tty.safe(s)}),
@@ -736,8 +716,8 @@ const Given = struct {
             },
             .@"--devices" => self.discovery().devices = value,
             .@"--all" => self.discovery().select_all = true,
-            // Only discovery bootstraps an Android probe, so the flag
-            // means nothing without it.
+            // It means nothing without discovery, which alone starts a probe
+            // on an Android device.
             .@"--replace-probe" => self.discovery().replace_probe = true,
             .@"--probe" => {
                 const probe = peer_mod.parseSpec(value) orelse return refuse(diag, .{ .bad_probe_spec = value });
@@ -764,15 +744,9 @@ const Given = struct {
             .@"--engine" => dashboard.engine = engine_mod.parseSpec(value) orelse return refuse(diag, .{ .bad_engine_spec = value }),
             .@"--compare" => dashboard.compare = engine_mod.parseSpec(value) orelse return refuse(diag, .{ .bad_compare_spec = value }),
             .@"--multi" => dashboard.multi = std.meta.stringToEnum(Multi, value) orelse return refuse(diag, .{ .bad_multi = value }),
-            // Resolved now rather than at first draw: a typo should fail
-            // before the terminal goes into alt-screen, not blank a plate
-            // silently forty frames in.
             .@"--logo" => {
                 if (value.len > 0) {
                     const named = logos.byName(value) orelse return refuse(diag, .{ .bad_logo = value });
-                    // A mark with no plate-sized art would parse and then
-                    // draw nothing, which reads as a broken flag rather than
-                    // a mark that cannot be drawn small enough.
                     if (named.plate == null) return refuse(diag, .{ .logo_has_no_plate = value });
                 }
                 dashboard.logo = value;
@@ -806,8 +780,7 @@ const Given = struct {
         while (ids.next()) |raw| {
             const id = std.mem.trim(u8, raw, " ");
             if (id.len == 0) continue;
-            // The baseline is already arm 0; naming it again would produce a
-            // run that reports 1.00x against itself having measured nothing.
+            // The baseline is arm 0 already.
             if (std.mem.eql(u8, id, baseline_engine_id)) return refuse(diag, .{ .baseline_comparator = id });
             // Two arms with one id would write the same receipt paths.
             for (self.comparators.slice()) |existing| {
@@ -820,6 +793,7 @@ const Given = struct {
 
     fn command(self: *const Given, name: CommandName, diag: *Diagnostic) Refused!Command {
         const shared = &self.dashboard;
+        if (shared.discovery) |wanted| if (wanted.devices.len > 0 and wanted.select_all) return refuse(diag, .devices_and_all);
         return switch (name) {
             .help => .help,
             .logos => .logos,
@@ -911,6 +885,9 @@ test "SSH check parses before endpoints and refuses unrelated flags" {
         &.{ "zzzbench", "ssh", "pi" },
         &.{ "zzzbench", "ssh", "check", "pi", "other" },
         &.{ "zzzbench", "ssh", "check", "pi:2222" },
+        &.{ "zzzbench", "ssh", "check", "pi\u{9b}2J" },
+        &.{ "zzzbench", "ssh", "check", "pi\x9b2J" },
+        &.{ "zzzbench", "ssh", "check", "@pi" },
     }) |args| {
         try std.testing.expectEqual(Diagnostic.bad_ssh_check, try refusalOf(args));
     }
@@ -1251,6 +1228,7 @@ test "a refusal names the flag and what takes it, or what to type instead" {
         .{ .args = &.{ "zzzbench", "compare" }, .line = "zzzbench compare: --model PATH is required (the path on the device)\n" },
         .{ .args = &.{ "zzzbench", "compare", "--model", "m" }, .line = "zzzbench compare: --vs ID is required, e.g. --vs llamacpp\n" },
         .{ .args = &.{ "zzzbench", "compare", "--reps", "17" }, .line = "zzzbench: --reps takes a number from 1 to 16 (got '17')\n" },
+        .{ .args = &.{ "zzzbench", "--devices", "pixel", "--all" }, .line = "zzzbench: --devices names the devices to open and --all opens every one; use one of them\n" },
         .{ .args = &.{ "zzzbench", "--threads", "0" }, .line = "zzzbench: --threads requires a positive integer (got '0')\n" },
     }) |case| {
         try std.testing.expectEqualStrings(case.line, try std.fmt.bufPrint(&buf, "{f}", .{try refusalOf(case.args)}));
@@ -1418,6 +1396,15 @@ test "devices subcommand and selectors parse without becoming endpoints" {
 
     const all = try dashboardFor(&.{ "zzzbench", "--all" });
     try std.testing.expect(all.discovery.?.select_all);
+
+    // Either order, and wherever both are taken.
+    for ([_][]const []const u8{
+        &.{ "zzzbench", "--devices", "pixel", "--all" },
+        &.{ "zzzbench", "--all", "tcp:9000", "--devices", "pixel" },
+        &.{ "zzzbench", "--probe-test", "--all", "--devices", "pixel" },
+    }) |args| {
+        try std.testing.expectEqual(Diagnostic.devices_and_all, try refusalOf(args));
+    }
 }
 
 test "--replace-probe opts in to stopping a foreign probe and keeps discovery on" {
@@ -1528,8 +1515,6 @@ test "compare takes a run policy, and --vs accepts either spelling" {
 test "a comparison refuses a policy it cannot apply" {
     try std.testing.expectEqualStrings("median", (try refusalOf(&.{ "zzzbench", "compare", "--stat", "median" })).bad_stat);
     try std.testing.expectEqual(max_comparators, (try refusalOf(&.{ "zzzbench", "compare", "--vs", "a,b,c,d,e" })).too_many_comparators);
-    // The baseline is arm 0 already; `--vs zzz` would report 1.00x
-    // against itself having measured no comparator.
     try std.testing.expectEqualStrings(baseline_engine_id, (try refusalOf(&.{ "zzzbench", "compare", "--vs", "llamacpp,zzz" })).baseline_comparator);
     // Two arms with one id would write the same receipt paths.
     try std.testing.expectEqualStrings("llamacpp", (try refusalOf(&.{ "zzzbench", "compare", "--vs", "llamacpp", "--vs", "llamacpp" })).duplicate_comparator);
@@ -1547,7 +1532,6 @@ test "--reps is refused outside its limits, and the message names them" {
         const command = try parseForTest(&.{ "zzzbench", "--vs", "other", "--model", "m", "--reps", case[0] });
         try std.testing.expectEqual(case[1], command.comparison_screen.reps);
     }
-    // 0 repetitions is not a faster comparison, it is no comparison.
     for ([_][]const u8{ "0", "17", "257", "4294967297", "-1", "two", "" }) |reps| {
         try std.testing.expectEqualStrings(reps, (try refusalOf(&.{ "zzzbench", "compare", "--reps", reps })).bad_reps);
     }
@@ -1774,6 +1758,7 @@ test "a command line that is refused says why on one line and contacts nothing" 
         // Endpoints that no device could be at.
         .{ .args = &.{ "--platform", "android", "--all", "tcp:99999" }, .reason = "bad endpoint 'tcp:99999'" },
         .{ .args = &.{ probe, "--probe", "tcp:17880" }, .reason = "bad --probe spec 'tcp:17880'" },
+        .{ .args = &.{ "--platform", "android", "--devices", "TESTANDROID001", "--all" }, .reason = "--devices names the devices to open" },
     }) |case| {
         const argv = try std.mem.concat(gpa, []const u8, &.{ &.{ExitTest.exe}, case.args });
         defer gpa.free(argv);

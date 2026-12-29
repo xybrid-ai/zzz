@@ -9,6 +9,7 @@ const net = @import("net_compat");
 const proto = @import("proto");
 const time_compat = @import("time_compat");
 
+const bundle = @import("../bundle.zig");
 const cli = @import("../cli.zig");
 const bootstrap_android = @import("../discovery/bootstrap_android.zig");
 const discovery_setup = @import("../discovery/setup.zig");
@@ -30,10 +31,8 @@ const receipt_mod = @import("receipt.zig");
 /// The manifest compiled in for zzz itself.
 const builtin_zzz = "builtin:zzz.toml";
 
-/// Everything a comparison needs, resolved and connected. Shared by the
-/// headless `compare` and the dashboard's `--vs`, so the two front-ends
-/// differ only in what they draw — a second resolution path is a second
-/// set of numbers waiting to disagree.
+/// Everything a comparison needs, resolved and connected, for the headless
+/// `compare` and the dashboard's `--vs` alike.
 ///
 /// Owns the connection. The rest belongs to the arena it was prepared with or
 /// borrows from the options, and both must outlive it.
@@ -75,9 +74,8 @@ pub const PreparedComparison = struct {
 };
 
 /// The caller owns what is returned and releases it with `deinit`. `arena` and
-/// the strings of `opts` must outlive it. The errors that
-/// `compare_command.reportComparisonError` passes over have been explained on
-/// stderr already; it names every other.
+/// the strings of `opts` must outlive it. An error that only this module has a
+/// name for has been explained on stderr; `compare_command` names the others.
 pub fn prepareComparison(
     gpa: std.mem.Allocator,
     arena: std.mem.Allocator,
@@ -91,13 +89,15 @@ pub fn prepareComparison(
         .home = environ.get("HOME"),
         .config_home = environ.get("XDG_CONFIG_HOME"),
         .engine_dirs = opts.engine_dirs.slice(),
-    }, &diagnostic) catch |err| {
-        engine_registry.reportError(err, diagnostic);
-        return error.InvalidManifest;
+    }, &diagnostic) catch |err| switch (err) {
+        error.OutOfMemory, error.Canceled => |e| return e,
+        else => {
+            engine_registry.reportError(err, diagnostic);
+            return if (err == error.InvalidManifest) error.InvalidManifest else error.EnginesUnreadable;
+        },
     };
 
-    // `compare ssh:HOST` stages the probe and engine first, like the
-    // dashboard does for a discovered host.
+    // `ssh:HOST` is staged first, as the dashboard does.
     const endpoint = try discovery_setup.resolveSshEndpoint(gpa, arena, io, workspace_path, opts.endpoint);
     var hello_buf: [@sizeOf(proto.Hello)]u8 align(@alignOf(proto.Hello)) = undefined;
     const fd = wire.connectAndReadHello(endpoint, &hello_buf) catch |err| {
@@ -107,8 +107,7 @@ pub fn prepareComparison(
         );
         return error.ProbeUnavailable;
     };
-    // Handed to the caller, who owns closing it: the socket has to
-    // outlive this function for the run itself.
+    // The caller closes it, with what is returned.
     errdefer net.close(fd);
     var connection: exec_client.Connection = .{ .fd = fd };
     const hello: *const proto.Hello = @ptrCast(@alignCast(&hello_buf));
@@ -130,19 +129,16 @@ pub fn prepareComparison(
             "a bare ssh:HOST stages a current one\n", .{});
     }
 
-    // The probe reports its operating system, which says whether the
-    // manifests' android, linux or host paths apply.
+    // Which of a manifest's android, linux or host paths apply.
     const platform: engine_manifest.Platform = switch (wire.probePlatform(hello)) {
         .android => .android,
         .linux => .linux,
         .darwin, .unknown => .host,
     };
 
-    // A relative `--model` means one file to the bench (which hashes it)
-    // and another to the probe (which opens it in its own working
-    // directory). Resolve it once, here, so the digest and the engines
-    // are provably talking about the same bytes. Only on the host: an
-    // android path names a file this process cannot see.
+    // The probe opens the model in a working directory of its own, so a
+    // relative `--model` is made absolute here, and the file this process
+    // hashes is the one the engines read. A path on another device stays.
     var model_path_buf: [std.fs.max_path_bytes]u8 = undefined;
     const model_path = if (platform == .host) resolved: {
         const length = std.Io.Dir.cwd().realPathFile(io, opts.model, &model_path_buf) catch |err| {
@@ -168,7 +164,6 @@ pub fn prepareComparison(
         .host => workspace_path,
     };
 
-    // One policy for every arm; only the engine differs.
     const policy: plan_mod.Policy = .{
         .reps = opts.reps,
         .warmup = true,
@@ -180,9 +175,8 @@ pub fn prepareComparison(
     const arms = try arena.alloc(plan_mod.ArmPlan, 1 + opts.comparators.len);
     const sources = try arena.alloc([]const u8, arms.len);
     const engine_ids = try arena.alloc([]const u8, arms.len);
-    // The baseline is first by construction: every ratio is against it.
-    // `--vs` has already refused the baseline and duplicates at parse
-    // time, so every id here is a distinct comparator.
+    // Every ratio is against the first. `cli.parse` has refused the baseline
+    // and duplicates among the rest.
     engine_ids[0] = cli.baseline_engine_id;
     @memcpy(engine_ids[1..], opts.comparators.slice());
     for (arms, sources, engine_ids) |*arm, *source, id| {
@@ -192,7 +186,7 @@ pub fn prepareComparison(
             .platform = platform,
             .binary = if (platform == .host and std.mem.eql(u8, id, "zzz") and opts.engine_bin.len > 0 and
                 (opts.engine_bin_override or std.mem.eql(u8, manifest.source, builtin_zzz)))
-                try std.Io.Dir.cwd().realPathFileAlloc(io, opts.engine_bin, arena)
+                std.Io.Dir.cwd().realPathFileAlloc(io, opts.engine_bin, arena) catch |err| return engineUnusable(opts.engine_bin, err)
             else
                 null,
             .home = environ.get("HOME"),
@@ -206,11 +200,8 @@ pub fn prepareComparison(
         });
     }
 
-    // Duped, not borrowed: `hello_buf` and `model_path_buf` are locals
-    // of this function, and the plan outlives it — the run reads both
-    // while rendering and while writing the receipt. Borrowing them
-    // renders as mojibake in the device row, which is how this was
-    // caught.
+    // Copied, like the model's path: the plan outlives `hello_buf` and
+    // `model_path_buf`.
     const device_label = try arena.dupe(u8, proto.Hello.nameSlice(&hello.device_name));
     // Waiting for a busy device starts here, while the device hashes the
     // files; the comparison's runs share what is left of the limit.
@@ -219,7 +210,7 @@ pub fn prepareComparison(
     const telemetry_available = !std.mem.eql(u8, proto.Hello.sourceSlice(&hello.source), "synthetic");
     var model_digest_buf: [64]u8 = undefined;
     const model_digest = switch (platform) {
-        .host => try arena.dupe(u8, hostFileSha256(io, model_path, &model_digest_buf)),
+        .host => try arena.dupe(u8, try hostFileSha256(io, model_path, &model_digest_buf)),
         // What the engines on the device will read, hashed there. The
         // comparison's own exec runs count up from `run_id << 8`, so that
         // id itself is free.
@@ -267,10 +258,38 @@ pub fn prepareComparison(
     };
 }
 
-/// Whether this comparison's repetitions can be voided by the device's
-/// state. A Linux device is judged on what its probe reports: firmware
-/// throttle bits and swap. Android's behaviour is unchanged, and a probe
-/// that predates the reports is left unjudged rather than passed as clean.
+/// Prepares a comparison on a probe that is not there, with the user's engines
+/// under `config_home`.
+fn prepareWithoutProbe(arena: std.mem.Allocator, io: std.Io, config_home: []const u8) !void {
+    var environ: std.process.Environ.Map = .init(arena);
+    try environ.put("XDG_CONFIG_HOME", config_home);
+    const opts: cli.Comparison = .{ .endpoint = "/no-such-zzzbench-probe.sock", .model = "model.gguf" };
+    if (prepareComparison(arena, arena, io, &environ, "/workspace", opts)) |_| return error.TestUnexpectedResult else |err| {
+        // Past the engines, which is where this ends.
+        if (err != error.ProbeUnavailable) return err;
+    }
+}
+
+test "engines that cannot be read are not invalid manifests, and a passing failure keeps its name" {
+    const failing_io = @import("../failing_io.zig");
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(std.testing.io, "zzzbench/engines");
+    const config_home = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
+    defer std.testing.allocator.free(config_home);
+    try @import("../failing_allocator.zig").checkEachInArena(prepareWithoutProbe, .{ std.testing.io, config_home });
+
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    try std.testing.expectError(error.Canceled, prepareWithoutProbe(arena_state.allocator(), failing_io.openDir(error.Canceled), config_home));
+    try std.testing.expectError(error.EnginesUnreadable, prepareWithoutProbe(arena_state.allocator(), failing_io.openDir(error.SystemResources), config_home));
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "zzzbench/engines/broken.toml", .data = "schema = 2\n" });
+    try std.testing.expectError(error.InvalidManifest, prepareWithoutProbe(arena_state.allocator(), std.testing.io, config_home));
+}
+
+/// Whether this comparison's repetitions can be voided by the device's state,
+/// which takes a Linux device whose probe reports it. One with an older probe
+/// is unjudged, not clean.
 fn conditionsFor(platform: engine_manifest.Platform, hello: *const proto.Hello) plan_mod.Conditions {
     if (platform != .linux) return .unjudged;
     if (hello.capabilities & proto.capability_device_conditions == 0) {
@@ -303,10 +322,7 @@ fn sshComparisonModel(
     endpoint: []const u8,
     wanted: []const u8,
 ) ![]const u8 {
-    const model = model_catalog.inspect(arena, wanted, .config) catch |err| switch (err) {
-        error.OutOfMemory, error.Canceled => |e| return e,
-        else => return wanted,
-    };
+    const model = model_catalog.inspect(arena, wanted, .config) catch |err| return ownFailure(err) orelse wanted;
     const cache_root = try model_sync.cacheRoot(arena, workspace_path, environ);
     const targets = [_]model_sync.Target{.{ .kind = .ssh, .endpoint = endpoint }};
     var log: SyncPhaseLog = .{};
@@ -314,7 +330,7 @@ fn sshComparisonModel(
     return prepared.paths[0];
 }
 
-test "a local model that cannot be read for want of memory is not a path on the device" {
+test "a local model this computer has no room to read is not a path on the device" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
@@ -332,13 +348,20 @@ test "a local model that cannot be read for want of memory is not a path on the 
         var no_memory = std.testing.FailingAllocator.init(arena_state.allocator(), .{ .fail_index = fail_index });
         try std.testing.expectError(error.OutOfMemory, sshComparisonModel(gpa, no_memory.allocator(), io, &environ, "/workspace", "ssh:example-pi", path));
     }
+    {
+        // Nor is one there was no descriptor to open it with.
+        const limits = try std.posix.getrlimit(.NOFILE);
+        try std.posix.setrlimit(.NOFILE, .{ .cur = 0, .max = limits.max });
+        const result = sshComparisonModel(gpa, arena_state.allocator(), io, &environ, "/workspace", "ssh:example-pi", path);
+        try std.posix.setrlimit(.NOFILE, limits);
+        try std.testing.expectError(error.ProcessFdQuotaExceeded, result);
+    }
     const remote = "/srv/models/Demo-1B-Q4_0.gguf";
     try std.testing.expectEqualStrings(remote, try sshComparisonModel(gpa, arena_state.allocator(), io, &environ, "/workspace", "ssh:example-pi", remote));
 }
 
-/// Model sync for a headless `compare`: one stderr line per phase it
-/// actually goes through, so an upload of several hundred MiB is not a
-/// silent minute, and a model already in place does not claim one.
+/// One stderr line for each phase a headless `compare`'s model sync goes
+/// through.
 const SyncPhaseLog = struct {
     last: ?model_sync.Status.Phase = null,
 
@@ -439,6 +462,34 @@ pub fn findManifest(
     return manifest;
 }
 
+/// Failures of this computer.
+const OwnFailure = error{ OutOfMemory, Canceled, SystemResources, ProcessFdQuotaExceeded, SystemFdQuotaExceeded };
+
+/// `err`, if it is this computer's: then it says nothing about the file it was
+/// met with. Null for any other.
+fn ownFailure(err: anyerror) ?OwnFailure {
+    return switch (err) {
+        error.OutOfMemory,
+        error.Canceled,
+        error.SystemResources,
+        error.ProcessFdQuotaExceeded,
+        error.SystemFdQuotaExceeded,
+        => |e| e,
+        else => null,
+    };
+}
+
+/// What `err`, met with the zzz engine at `path`, ends the comparison with.
+/// Says on stderr which engine it was, unless this computer is to blame.
+fn engineUnusable(path: []const u8, err: anyerror) (OwnFailure || error{EngineUnusable}) {
+    if (ownFailure(err)) |own| return own;
+    tty.diag(
+        "zzzbench compare: engine '{f}' cannot be used: {s}; check --engine-bin or ZZZBENCH_ENGINE_BIN\n",
+        .{ tty.safe(path), @errorName(err) },
+    );
+    return error.EngineUnusable;
+}
+
 /// How the engine of `manifest` runs with `options`. What is new is the
 /// arena's; names are the manifest's.
 pub fn planArm(
@@ -447,22 +498,25 @@ pub fn planArm(
     manifest: engine_manifest.Manifest,
     options: engine_command.ResolveOptions,
 ) !plan_mod.ArmPlan {
-    const command = engine_command.resolve(arena, manifest, options) catch |err| {
-        tty.diag(
-            "zzzbench compare: engine '{s}' cannot run this policy: {s}\n",
-            .{ manifest.id, @errorName(err) },
-        );
-        return err;
+    const command = engine_command.resolve(arena, manifest, options) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => {
+            tty.diag(
+                "zzzbench compare: engine '{s}' cannot run this policy: {s}\n",
+                .{ manifest.id, @errorName(err) },
+            );
+            return error.PolicyUnsupported;
+        },
     };
 
     // Third-party streaming adapters may emit these frames without implementing
     // zzz's CLI. Only the bundled zzz adapter owns this identity contract.
     if (options.platform == .host and std.mem.eql(u8, manifest.source, builtin_zzz)) {
-        try engine_contract.check(arena, io, command.argv[0]);
+        engine_contract.check(arena, io, command.argv[0]) catch |err| return engineUnusable(command.argv[0], err);
     }
 
-    // What actually ran, when this host can see it. A receipt that names
-    // a path proves nothing once that path has been rebuilt.
+    // Only of a file on this host. The path alone would not tell which build
+    // of the engine ran.
     const digest_buf = try arena.create([64]u8);
     return .{
         .profile = if (options.prompt.len != 0 or !std.mem.eql(u8, options.kernel, "auto"))
@@ -482,14 +536,48 @@ pub fn planArm(
         .metrics = manifest.metrics,
         .argv = command.argv,
         .environment = command.environment,
-        .binary_sha256 = if (options.platform == .host) hostFileSha256(io, command.argv[0], digest_buf) else "",
+        .binary_sha256 = if (options.platform == .host) try hostFileSha256(io, command.argv[0], digest_buf) else "",
     };
 }
 
-/// Run IDs also name the receipt directory, and whole seconds are not
-/// enough to keep two scripted comparisons started in the same second
-/// from writing into each other's evidence. Mixing the monotonic clock
-/// in gives the sub-second entropy the wall clock does not have.
+test "a digest is unknown for a file that cannot be read, not for a failure of this computer" {
+    const failing_io = @import("../failing_io.zig");
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var diagnostic: engine_manifest.Diagnostic = .{};
+    const manifests = try engine_registry.loadBuiltins(arena, &diagnostic);
+    const manifest = try findManifest(manifests, "llamacpp", .host);
+    const options: engine_command.ResolveOptions = .{ .platform = .host, .home = "/home/bench", .model = "model.gguf" };
+    inline for (.{ error.FileNotFound, error.AccessDenied }) |unreadable| {
+        const arm = try planArm(arena, failing_io.openFile(unreadable), manifest, options);
+        try std.testing.expectEqualStrings("", arm.binary_sha256);
+    }
+    inline for (.{ error.Canceled, error.SystemResources, error.ProcessFdQuotaExceeded, error.SystemFdQuotaExceeded }) |failure| {
+        try std.testing.expectError(failure, planArm(arena, failing_io.openFile(failure), manifest, options));
+    }
+}
+
+test "an engine is not blamed for a failure of this computer" {
+    const failing_io = @import("../failing_io.zig");
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var diagnostic: engine_manifest.Diagnostic = .{};
+    const manifest = try findManifest(try engine_registry.loadBuiltins(arena, &diagnostic), "zzz", .host);
+    const options: engine_command.ResolveOptions = .{ .platform = .host, .binary = "/bench/zzz", .model = "model.gguf" };
+    inline for (.{ error.Canceled, error.SystemResources }) |failure| {
+        try std.testing.expectError(failure, planArm(arena, failing_io.access(failure), manifest, options));
+    }
+    for ([_]anyerror{ error.ProcessFdQuotaExceeded, error.SystemFdQuotaExceeded }) |failure| {
+        try std.testing.expectEqual(failure, @as(anyerror, engineUnusable("/bench/zzz", failure)));
+    }
+    try std.testing.expectError(error.EngineUnusable, planArm(arena, failing_io.access(error.AccessDenied), manifest, options));
+}
+
+/// An ID that names the receipt's directory and numbers the runs on the probe.
+/// The monotonic clock is in it because two scripted comparisons can start in
+/// the same second.
 fn comparisonRunId() u64 {
     const seconds: u64 = @bitCast(time_compat.realtimeSeconds());
     const monotonic: u64 = @truncate(@as(u128, @bitCast(time_compat.nanoTimestamp())));
@@ -499,25 +587,9 @@ fn comparisonRunId() u64 {
 /// Digest of a file on this computer, empty if it cannot be read: unknown,
 /// not the digest of something else. The files of a phone or a Linux host
 /// are hashed there, by `deviceDigests`.
-///
-/// Distinct from `model_sync`'s hashing, which interleaves progress
-/// reporting for a multi-gigabyte push; this one is silent and only runs
-/// on a path that is already local.
-fn hostFileSha256(io: std.Io, path: []const u8, out: *[64]u8) []const u8 {
-    const file = std.Io.Dir.cwd().openFile(io, path, .{}) catch return "";
-    defer file.close(io);
-    var hash = std.crypto.hash.sha2.Sha256.init(.{});
-    var buf: [64 * 1024]u8 = undefined;
-    while (true) {
-        const n = file.readStreaming(io, &.{&buf}) catch |err| switch (err) {
-            error.EndOfStream => break,
-            else => return "",
-        };
-        if (n == 0) break;
-        hash.update(buf[0..n]);
-    }
-    const hex = std.fmt.bytesToHex(hash.finalResult(), .lower);
-    @memcpy(out, &hex);
+fn hostFileSha256(io: std.Io, path: []const u8, out: *[64]u8) ![]const u8 {
+    const digest = bundle.sha256File(io, path) catch |err| return ownFailure(err) orelse "";
+    out.* = std.fmt.bytesToHex(digest, .lower);
     return out;
 }
 

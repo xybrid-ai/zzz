@@ -29,6 +29,9 @@ pub const native_target = @tagName(builtin.cpu.arch) ++ "-" ++ @tagName(builtin.
 /// Generous so a first launch through macOS's code-signing check still fits.
 pub const info_timeout_s = 10;
 
+/// Each of the query's streams; the answer is one line of JSON.
+const info_bytes_max = 16 * 1024;
+
 pub const Options = struct {
     threads: u32 = 4,
     n_prompt: u32 = 16,
@@ -103,22 +106,63 @@ pub fn queryInfo(allocator: std.mem.Allocator, io: std.Io, argv: []const []const
 }
 
 fn queryInfoWithin(allocator: std.mem.Allocator, io: std.Io, argv: []const []const u8, timeout_ms: i64) ![]u8 {
-    const timeout: std.Io.Timeout = .{ .duration = .{ .raw = .fromMilliseconds(timeout_ms), .clock = .awake } };
-    const result = std.process.run(allocator, io, .{
-        .argv = argv,
-        .stdout_limit = .limited(16 * 1024),
-        .stderr_limit = .limited(16 * 1024),
-        // A deadline, not a duration: `run` applies the timeout per read, so
-        // a duration would restart on every byte a trickling child writes.
-        .timeout = timeout.toDeadline(io),
-    }) catch |err| return switch (err) {
-        error.Timeout => error.EngineInfoTimeout,
-        else => err,
-    };
-    allocator.free(result.stderr);
-    errdefer allocator.free(result.stdout);
-    if (result.term != .exited or result.term.exited != 0) return error.EngineInfoFailed;
-    return result.stdout;
+    const limit: std.Io.Timeout = .{ .duration = .{ .raw = .fromMilliseconds(timeout_ms), .clock = .awake } };
+    // One deadline for the whole query. A duration would restart on every byte
+    // a trickling child writes.
+    const deadline = limit.toDeadline(io);
+    var child = try std.process.spawn(io, .{ .argv = argv, .stdin = .ignore, .stdout = .pipe, .stderr = .pipe });
+    defer kill(&child, io);
+
+    var streams_buf: std.Io.File.MultiReader.Buffer(2) = undefined;
+    var streams: std.Io.File.MultiReader = undefined;
+    streams.init(allocator, io, streams_buf.toStreams(), &.{ child.stdout.?, child.stderr.? });
+    defer streams.deinit();
+    while (streams.fill(64, deadline)) |_| {
+        for (0..2) |index| {
+            if (streams.reader(index).buffered().len > info_bytes_max) return error.StreamTooLong;
+        }
+    } else |err| switch (err) {
+        error.EndOfStream => {},
+        error.Timeout => return error.EngineInfoTimeout,
+        else => |e| return e,
+    }
+    try streams.checkAnyError();
+
+    const term = try waitUntil(&child, io, deadline.deadline);
+    if (term != .exited or term.exited != 0) return error.EngineInfoFailed;
+    return streams.toOwnedSlice(0);
+}
+
+/// End `child`, if it has not. `Child.kill` asks with SIGTERM, which a program
+/// may ignore, and then waits for as long as it runs.
+fn kill(child: *std.process.Child, io: std.Io) void {
+    if (builtin.os.tag != .windows) if (child.id) |pid| std.posix.kill(pid, .KILL) catch {};
+    child.kill(io);
+}
+
+/// Reap `child`, whose output has ended. That does not mean it has: a process
+/// can close both streams and stay, and `Child.wait` would stay with it.
+fn waitUntil(child: *std.process.Child, io: std.Io, deadline: std.Io.Clock.Timestamp) !std.process.Child.Term {
+    if (builtin.os.tag == .windows) return child.wait(io);
+    while (true) {
+        var status: if (builtin.link_libc) c_int else u32 = 0;
+        const reaped = std.posix.system.wait4(child.id.?, &status, std.posix.W.NOHANG, null);
+        switch (std.posix.errno(reaped)) {
+            .SUCCESS => if (reaped != 0) {
+                // Its PID may be another process's from here on.
+                child.id = null;
+                inline for (.{ "stdout", "stderr" }) |name| {
+                    @field(child, name).?.close(io);
+                    @field(child, name) = null;
+                }
+                return std.Io.Threaded.statusToTerm(@bitCast(status));
+            },
+            .INTR => continue,
+            else => |err| return std.posix.unexpectedErrno(err),
+        }
+        if (deadline.durationFromNow(io).raw.nanoseconds <= 0) return error.EngineInfoTimeout;
+        try std.Io.sleep(io, .fromMilliseconds(5), .awake);
+    }
 }
 
 /// Identity check for an engine that runs on this machine.
@@ -169,21 +213,45 @@ test "contract rejects an engine built for another architecture or OS" {
     try std.testing.expectError(error.InvalidEngineInfo, validateInfo(gpa, testInfo("aarch64"), apple));
 }
 
-test "a bench-info query that never exits is killed at the deadline" {
-    if (builtin.os.tag == .windows) return error.SkipZigTest;
+/// Queries a script that stands in for an engine.
+fn queryScript(script: []const u8, timeout_ms: i64) ![]u8 {
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     const file = try tmp.dir.createFile(io, "server", .{ .permissions = .fromMode(0o755) });
-    try file.writeStreamingAll(io, "#!/bin/sh\nexec sleep 30\n");
+    try file.writeStreamingAll(io, script);
     file.close(io);
     const path = try tmp.dir.realPathFileAlloc(io, "server", std.testing.allocator);
     defer std.testing.allocator.free(path);
-    const started = std.Io.Clock.awake.now(io);
-    try std.testing.expectError(
-        error.EngineInfoTimeout,
-        queryInfoWithin(std.testing.allocator, io, &.{ path, "bench-info" }, 200),
-    );
-    // Well short of the 30 s sleep: the wait ended at the deadline.
-    try std.testing.expect(started.durationTo(std.Io.Clock.awake.now(io)).toSeconds() < 10);
+    return queryInfoWithin(std.testing.allocator, io, &.{ path, "bench-info" }, timeout_ms);
+}
+
+test "a bench-info query that never exits is killed at the deadline" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const io = std.testing.io;
+    for ([_][]const u8{
+        "#!/bin/sh\nexec sleep 30\n",
+        // Its output ends at once, and it does not.
+        "#!/bin/sh\nexec >&- 2>&-\nexec sleep 30\n",
+        // Asked to end, it stays.
+        "#!/bin/sh\ntrap '' TERM\nexec sleep 30\n",
+    }) |script| {
+        const started = std.Io.Clock.awake.now(io);
+        try std.testing.expectError(error.EngineInfoTimeout, queryScript(script, 200));
+        // Well short of the 30 s sleep: the wait ended at the deadline.
+        try std.testing.expect(started.durationTo(std.Io.Clock.awake.now(io)).toSeconds() < 10);
+    }
+}
+
+test "a bench-info query takes the answer of an engine that exits after its output has ended" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const answer = try queryScript("#!/bin/sh\nprintf '{}'\nexec >&- 2>&-\nsleep 0.05\n", 10_000);
+    defer std.testing.allocator.free(answer);
+    try std.testing.expectEqualStrings("{}", answer);
+    try std.testing.expectError(error.EngineInfoFailed, queryScript("#!/bin/sh\nprintf '{}'\nexec >&- 2>&-\nexit 3\n", 10_000));
+    // The limit on its output, and one byte past it.
+    const longest = try queryScript("#!/bin/sh\nhead -c 16384 /dev/zero\n", 10_000);
+    defer std.testing.allocator.free(longest);
+    try std.testing.expectEqual(@as(usize, 16384), longest.len);
+    try std.testing.expectError(error.StreamTooLong, queryScript("#!/bin/sh\nhead -c 16385 /dev/zero\n", 10_000));
 }

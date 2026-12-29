@@ -44,6 +44,7 @@ const ssh_client = @import("ssh_client.zig");
 const ssh_login = @import("ssh_login.zig");
 const process = @import("process.zig");
 
+/// Two parts of the endpoint `parse` was given, which it borrows.
 pub const Endpoint = struct {
     host: []const u8,
     dir: []const u8,
@@ -51,11 +52,15 @@ pub const Endpoint = struct {
 
 pub const prefix = "ssh:";
 
-/// The application's Io, set once by `main`. Spawning needs an Io that owns
-/// an allocator (process spawn builds its argv and environment in an arena)
-/// and carries the real environment, so ssh still finds SSH_AUTH_SOCK and
-/// agent-held keys. A bare single-threaded Io has neither.
+/// The application's Io. Spawning needs one that owns an allocator (process
+/// spawn builds its argv and environment in an arena) and carries the real
+/// environment, so ssh still finds SSH_AUTH_SOCK and agent-held keys. A bare
+/// single-threaded Io has neither.
+///
+/// This and the two below are set at startup, before any session or check;
+/// every thread only reads them from then on.
 var app_io: ?std.Io = null;
+/// The ssh every host is reached with.
 var app_client: ssh_client.Client = .{};
 /// The environment of every ssh the bench starts, but a login: the bench's
 /// own plus the askpass route (`ssh_askpass.guarded`), so no ssh in the
@@ -79,6 +84,7 @@ pub fn appIo() ?std.Io {
     return app_io;
 }
 
+/// `map` is borrowed from then on.
 pub fn setEnviron(map: ?*const std.process.Environ.Map) void {
     app_environ = map;
 }
@@ -100,7 +106,7 @@ pub fn isSsh(endpoint: []const u8) bool {
 /// ~/.ssh/config, `user@host`, an IPv4 address); it may not contain ':' or
 /// whitespace, or start with '-' (it would be parsed as an option). DIR is
 /// absolute: the remote home is never guessed from this machine's
-/// environment.
+/// environment. Both borrow `endpoint`.
 pub fn parse(endpoint: []const u8) !Endpoint {
     if (!isSsh(endpoint)) return error.NotSshEndpoint;
     const rest = endpoint[prefix.len..];
@@ -115,7 +121,7 @@ pub fn parse(endpoint: []const u8) !Endpoint {
 
 /// The host of `ssh:HOST` — a host with nothing named on it yet, which
 /// setup turns into `ssh:HOST:DIR` by staging the probe and engine. Null
-/// for every other endpoint.
+/// for every other endpoint. It borrows `endpoint`.
 pub fn bareHost(endpoint: []const u8) ?[]const u8 {
     if (!isSsh(endpoint)) return null;
     const host = endpoint[prefix.len..];
@@ -139,7 +145,8 @@ pub fn writeQuoted(writer: *std.Io.Writer, arg: []const u8) !void {
     try writer.writeByte('\'');
 }
 
-pub fn remoteCommand(buf: []u8, dir: []const u8) ![]const u8 {
+/// What starts the probe of `dir` on the host. Written to `buf`, and borrows it.
+fn remoteCommand(buf: []u8, dir: []const u8) ![]const u8 {
     var writer: std.Io.Writer = .fixed(buf);
     try writeQuoted(&writer, dir);
     try writer.writeAll("/zzzprobe --stdio --allow-exec --engine ");
@@ -148,11 +155,15 @@ pub fn remoteCommand(buf: []u8, dir: []const u8) ![]const u8 {
     return writer.buffered();
 }
 
+pub const Argv = ssh_client.Argv;
+
 /// The argv the bench runs. `BatchMode` means ssh never prompts — a missing
 /// key or an unknown host key fails fast instead of hanging the dashboard
 /// behind an invisible prompt.
-pub const Argv = ssh_client.Argv;
-
+///
+/// The result is a part of `buf`. Its arguments borrow `host`, `command`, and
+/// strings that last as long as the bench: the client's path, and that of the
+/// login the host is reached through.
 pub fn argv(buf: *Argv, host: []const u8, command: []const u8) ![]const []const u8 {
     // A host logged in to (`ssh_login`) is reached through its master.
     if (ssh_login.controlPath(host)) |control_path| return app_client.viaMasterArgv(buf, host, command, control_path);
@@ -490,7 +501,7 @@ fn recvNow(fd: net.fd_t, buf: []u8) error{ WouldBlock, ReadFailed }!usize {
 }
 
 // The live sessions, so the bench can arm one after its Hello and end them
-// all when it exits.
+// all when it exits. `registry_mutex` guards all but their count.
 const max_sessions = 32;
 var registry_mutex: std.Io.Mutex = .init;
 var registry: [max_sessions]?*Supervisor = @splat(null);
@@ -641,22 +652,26 @@ fn sessionPair() ![2]std.posix.fd_t {
     return fds;
 }
 
-/// Hosts the bench will put after `--`: what `parse` accepts, without
-/// whitespace or control bytes, which would split or corrupt the argument.
+/// Hosts the bench will put after `--`: UTF-8 without a colon, whitespace or a
+/// control character, and with a name on both sides of an `@`. Nothing else is
+/// a host to ssh, or fits in a report's JSON.
 pub fn validHost(host: []const u8) bool {
-    if (host.len == 0 or host[0] == '-') return false;
-    for (host) |c| {
-        if (c == ':' or c <= ' ' or c == 0x7f) return false;
+    if (host.len == 0 or host[0] == '-' or host[0] == '@' or host[host.len - 1] == '@') return false;
+    const text = std.unicode.Utf8View.init(host) catch return false;
+    var characters = text.iterator();
+    while (characters.nextCodepoint()) |c| {
+        if (c == ':' or c <= ' ' or (c >= 0x7f and c <= 0x9f)) return false;
     }
     return true;
 }
 
+/// What `validHost` asks of a host, for a message about one it refused.
+pub const host_rule = "a host may not be empty, start with '-', start or end with '@', or hold ':', whitespace, control characters or invalid UTF-8";
+
 pub const RunOptions = struct {
     /// Budget for the remote command's output once its input is sent,
-    /// connection included; on expiry `run` returns `error.Timeout`. It
-    /// also bounds each wait while the input is sent: input the remote side
-    /// stops taking for this long is `error.UploadStalled`. Either way ssh
-    /// is killed.
+    /// connection included; on expiry `run` ends ssh and returns
+    /// `error.Timeout`.
     timeout_s: u32,
     /// Streamed to the remote command as its stdin — how uploads travel,
     /// so they take the same session options, host checks and quoting as
@@ -670,12 +685,15 @@ pub const RunOptions = struct {
     limits: Limits = .{},
 };
 
-/// Optional command-wide limits, including upload time. Ordinary model uploads
-/// retain their existing per-stall budget; diagnostics opt into an absolute cap.
+/// Limits on a whole command, its upload included. A model upload sets none, and
+/// has only `Input.stall_ms`; the SSH check sets a deadline.
 pub const Limits = process.Limits;
 
 pub const Input = struct {
     file: std.Io.File,
+    /// How long the remote side may take none of it. `run` then ends ssh and
+    /// returns `error.UploadStalled`.
+    stall_ms: u32 = process.transfer_idle_ms,
     progress: ?Progress = null,
 };
 
@@ -686,6 +704,8 @@ pub const Progress = struct {
     sent: *const fn (context: *anyopaque, bytes: u64) void,
 };
 
+/// What a remote command wrote and how ssh ended. `deinit` frees the output,
+/// with the allocator given to `run`.
 pub const Run = struct {
     term: std.process.Child.Term,
     stdout: []u8,
@@ -711,6 +731,9 @@ pub const Run = struct {
 /// One remote command over a fresh session, output collected. `command`
 /// reaches the remote login shell as one string; quote what it interpolates
 /// with `writeQuoted`.
+///
+/// `host`, `command` and the input's file are borrowed until it returns. The
+/// caller frees the result with `gpa`.
 pub fn run(
     gpa: std.mem.Allocator,
     io: std.Io,
@@ -730,7 +753,7 @@ pub fn run(
         .environ_map = app_environ,
     });
     defer process.cleanup(&child, io);
-    if (options.input) |input| try feed(io, &child, input, stallMs(options.timeout_s), options.limits);
+    if (options.input) |input| try feed(io, &child, input, options.limits);
 
     // A deadline, not a duration: one that restarted on every read would
     // never end for a trickling remote.
@@ -750,7 +773,7 @@ pub fn run(
 /// returned instead — sending a truncated file would read as a checksum
 /// mismatch, which it is not.
 ///
-/// Each wait for ssh to take more is bounded by `stall_ms`. ssh reads its
+/// Each wait for ssh to take more is bounded by `input.stall_ms`. ssh reads its
 /// stdin only as fast as the remote command consumes it, so a command that
 /// stops — `cat` on a hung filesystem — fills the pipe while the server
 /// still answers every keep-alive. Unbounded, that write would hang.
@@ -758,7 +781,7 @@ pub fn run(
 /// Output is drained only after the feed. That is safe because every
 /// command fed this way writes nothing before its input ends, and ssh's
 /// own diagnostics are a few lines, far below a pipe's 64 KiB.
-fn feed(io: std.Io, child: *std.process.Child, input: Input, stall_ms: i32, limits: Limits) !void {
+fn feed(io: std.Io, child: *std.process.Child, input: Input, limits: Limits) !void {
     const stdin = child.stdin.?;
     defer {
         stdin.close(io);
@@ -774,7 +797,7 @@ fn feed(io: std.Io, child: *std.process.Child, input: Input, stall_ms: i32, limi
             else => return err,
         };
         if (n == 0) return;
-        writeWithin(stdin.handle, buf[0..n], stall_ms, limits) catch |err| switch (err) {
+        writeWithin(stdin.handle, buf[0..n], input.stall_ms, limits) catch |err| switch (err) {
             error.UploadStalled, error.Timeout, error.Interrupted => return err,
             // ssh is gone; its exit status and stderr say why.
             else => return,
@@ -786,7 +809,7 @@ fn feed(io: std.Io, child: *std.process.Child, input: Input, stall_ms: i32, limi
 
 /// All of `bytes` into a non-blocking pipe, waiting at most `stall_ms`
 /// whenever it is full, and never past `limits`.
-fn writeWithin(fd: std.posix.fd_t, bytes: []const u8, stall_ms: i32, limits: Limits) !void {
+fn writeWithin(fd: std.posix.fd_t, bytes: []const u8, stall_ms: u32, limits: Limits) !void {
     var written: usize = 0;
     var last_progress = time_compat.nanoTimestamp();
     while (written < bytes.len) {
@@ -802,10 +825,6 @@ fn writeWithin(fd: std.posix.fd_t, bytes: []const u8, stall_ms: i32, limits: Lim
         };
         last_progress = time_compat.nanoTimestamp();
     }
-}
-
-fn stallMs(timeout_s: u32) i32 {
-    return @intCast(@min(@as(u64, timeout_s) * 1000, std.math.maxInt(i32)));
 }
 
 /// What stopped ssh from running the command, read off its own message so
@@ -827,7 +846,7 @@ pub const Failure = enum {
     no_answer,
     other,
 
-    /// A device row's transport state.
+    /// A device row's transport state. Static.
     pub fn state(self: Failure) []const u8 {
         return switch (self) {
             .auth => "auth-failed",
@@ -840,6 +859,7 @@ pub const Failure = enum {
         };
     }
 
+    /// What a person can do about it. Static.
     pub fn hint(self: Failure) []const u8 {
         return switch (self) {
             .auth => "authorize this machine's key on it (ssh-copy-id), or add the key to the agent (ssh-add)",
@@ -981,8 +1001,6 @@ test "input the far side stops taking ends as a stall, not a hang" {
     defer std.testing.allocator.free(bytes);
     @memset(bytes, 'x');
     try std.testing.expectError(error.UploadStalled, writeWithin(fds[1], bytes, 50, .{}));
-    try std.testing.expectEqual(@as(i32, 300_000), stallMs(300));
-    try std.testing.expectEqual(@as(i32, std.math.maxInt(i32)), stallMs(std.math.maxInt(u32)));
 }
 
 test "a bare ssh:HOST is told apart from a staged ssh:HOST:DIR" {
@@ -1002,6 +1020,19 @@ test "hosts that would split or reorder ssh's arguments are refused" {
     try std.testing.expect(!validHost("pi 5"));
     try std.testing.expect(!validHost("pi\n"));
     try std.testing.expect(!validHost("[fe80::1]"));
+    // Half of `USER@HOST`, which ssh takes for no host at all.
+    try std.testing.expect(!validHost("@pi"));
+    try std.testing.expect(!validHost("pi@"));
+    // Controls of one byte and of two, up to the first character past them.
+    try std.testing.expect(!validHost("pi\x7f"));
+    try std.testing.expect(!validHost("pi\u{80}"));
+    try std.testing.expect(!validHost("pi\u{9b}2J"));
+    try std.testing.expect(!validHost("pi\u{9f}"));
+    try std.testing.expect(validHost("pi\u{a0}"));
+    try std.testing.expect(validHost("b\u{fc}ro-pi"));
+    // Not text, which no JSON string can hold.
+    try std.testing.expect(!validHost("pi\x9b2J"));
+    try std.testing.expect(!validHost("pi\xc3"));
 }
 
 test "the session pair is close-on-exec on both ends" {

@@ -1,10 +1,6 @@
-//! Splits one raw-mode read into the keys it actually carries.
-//!
-//! A single `read()` in raw mode is not one keypress. Terminals coalesce
-//! auto-repeat (holding `j` arrives as `jjjj`), and every arrow key is a
-//! three-byte CSI sequence. A picker that inspects only `input[0]` drops
-//! the rest of the burst, which reads to the operator as a list that
-//! ignores keypresses — the failure this iterator exists to prevent.
+//! Splits one raw-mode read into the keys it carries. A read is not one
+//! keypress: a held `j` can arrive as `jjjj`, and an arrow key is a three-byte
+//! CSI sequence.
 
 const std = @import("std");
 
@@ -32,9 +28,7 @@ pub const Iterator = struct {
         };
     }
 
-    /// An ESC at the cursor. Consumes the whole CSI sequence when one
-    /// is here, so its `[` and final byte never come back around as
-    /// keys of their own.
+    /// An ESC at the cursor, with the whole CSI sequence when it starts one.
     fn escape(self: *Iterator) Key {
         const rest = self.bytes[self.pos + 1 ..];
         if (rest.len >= 2 and rest[0] == '[') {
@@ -48,12 +42,9 @@ pub const Iterator = struct {
                 else => .unknown,
             };
         }
-        // Anything else starting with ESC is either a bare Escape or a
-        // sequence the terminal split across reads — a slow pty can
-        // hand over `\x1b[` and `A` separately. Only a burst that is
-        // exactly one ESC is read as a deliberate cancel; treating a
-        // split prefix that way aborts the picker on a plain arrow
-        // press.
+        // Either the Escape key or a sequence split across reads: a slow pty
+        // can hand over `\x1b[` and `A` separately. Only a read that is exactly
+        // one ESC cancels.
         self.pos = self.bytes.len;
         return if (self.bytes.len == 1) .cancel else .unknown;
     }
@@ -95,7 +86,7 @@ test "a bare escape cancels but an escape sequence does not" {
 }
 
 test "a CSI sequence split across reads never reads as cancel" {
-    // `\x1b[` now, `A` on the next read: the picker must survive it.
+    // `\x1b[` now, `A` on the next read.
     var head: Iterator = .{ .bytes = "\x1b[" };
     try std.testing.expectEqual(Key.unknown, head.next().?);
     try std.testing.expectEqual(@as(?Key, null), head.next());
@@ -103,7 +94,7 @@ test "a CSI sequence split across reads never reads as cancel" {
     var tail: Iterator = .{ .bytes = "A" };
     try std.testing.expectEqual(Key.unknown, tail.next().?);
 
-    // An ESC riding at the end of a longer burst is the same case.
+    // The same for an ESC at the end of a longer read.
     var trailing: Iterator = .{ .bytes = "j\x1b" };
     try std.testing.expectEqual(Key.down, trailing.next().?);
     try std.testing.expectEqual(Key.unknown, trailing.next().?);

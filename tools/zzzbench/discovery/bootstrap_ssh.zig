@@ -26,9 +26,6 @@ pub const Prepared = struct {
     bootstrapped: bool,
 };
 
-const marker = ssh_store.marker;
-const query_timeout_s = ssh_store.query_timeout_s;
-
 pub fn prepare(
     gpa: std.mem.Allocator,
     arena: std.mem.Allocator,
@@ -42,7 +39,7 @@ pub fn prepare(
     var name_buf: [ssh_store.workspace_name_len]u8 = undefined;
     var command_buf: [1024]u8 = undefined;
     const command = try queryCommand(&command_buf, ssh_store.workspaceDirName(workspace_path, &name_buf));
-    const query = try ssh_store.runReported(gpa, io, host, command, .{ .timeout_s = query_timeout_s });
+    const query = try ssh_store.runReported(gpa, io, host, command, .{ .timeout_s = ssh_store.query_timeout_s });
     defer query.deinit(gpa);
     if (!query.succeeded()) return ssh_store.remoteFailure(host, "inspecting the workspace", query);
     const state = parseQuery(query.stdout) catch |err| {
@@ -165,7 +162,7 @@ const query_script = std.fmt.comptimePrint(
     \\cd "$d" 2>/dev/null && for f in zzzprobe zzz; do [ -x "$f" ] && sha256sum "$f"; done 2>/dev/null
     \\echo ---
     \\cat /proc/cpuinfo
-, .{marker});
+, .{ssh_store.marker});
 
 const QueryState = struct {
     /// Absolute path of this workspace's directory on the host.
@@ -181,7 +178,7 @@ fn parseQuery(stdout: []const u8) !QueryState {
         error.SshMarkerMissing => return error.SshQueryMalformed,
         error.SshShellOutput => return error.SshShellOutput,
     };
-    const body = stdout[marker.len + 1 ..];
+    const body = stdout[ssh_store.marker.len + 1 ..];
     const separator = std.mem.indexOf(u8, body, "\n---\n") orelse return error.SshQueryMalformed;
     var lines = std.mem.splitScalar(u8, body[0..separator], '\n');
     const dir = std.mem.trimEnd(u8, lines.next() orelse return error.SshQueryMalformed, "\r");
@@ -210,10 +207,11 @@ fn checkEngine(gpa: std.mem.Allocator, io: std.Io, host: []const u8, dir: []cons
     try writer.writeByte('/');
     try ssh_transport.writeQuoted(&writer, name);
     try writer.writeAll(" bench-info");
-    const result = try ssh_store.runReported(gpa, io, host, writer.buffered(), .{ .timeout_s = contract.info_timeout_s + query_timeout_s });
+    const result = ssh_store.runReported(gpa, io, host, writer.buffered(), .{ .timeout_s = contract.info_timeout_s + ssh_store.query_timeout_s }) catch |err|
+        return bundle.infoError(err);
     defer result.deinit(gpa);
     if (!result.succeeded()) return ssh_store.remoteFailure(host, "querying the engine", result);
-    try contract.validateInfo(gpa, result.stdout, .linux_aarch64);
+    try bundle.checkInfo(gpa, result.stdout, .linux_aarch64);
     const built = bundle.engineTier(gpa, result.stdout) catch |err| {
         if (err == error.EngineTierUnknown) tty.diag(
             "zzzbench: {f}: the engine is built with i8mm but not dotprod, which matches no CPU tier, and its feature guard " ++
@@ -267,7 +265,7 @@ fn checkProbe(gpa: std.mem.Allocator, io: std.Io, host: []const u8, dir: []const
     try writer.writeByte('/');
     try ssh_transport.writeQuoted(&writer, engine);
     const result = try ssh_store.runReported(gpa, io, host, writer.buffered(), .{
-        .timeout_s = query_timeout_s,
+        .timeout_s = ssh_store.query_timeout_s,
         .answer_bytes = @sizeOf(proto.Hello),
     });
     defer result.deinit(gpa);
@@ -302,7 +300,7 @@ fn promote(
 ) !void {
     var command_buf: [std.fs.max_path_bytes + 256]u8 = undefined;
     const command = try promoteCommand(&command_buf, dir, files, changed) orelse return;
-    const result = try ssh_store.runReported(gpa, io, host, command, .{ .timeout_s = query_timeout_s });
+    const result = try ssh_store.runReported(gpa, io, host, command, .{ .timeout_s = ssh_store.query_timeout_s });
     defer result.deinit(gpa);
     if (!result.succeeded()) return ssh_store.remoteFailure(host, "installing the checked binaries", result);
 }
@@ -320,7 +318,7 @@ fn discardCandidates(
 ) void {
     var command_buf: [std.fs.max_path_bytes + 256]u8 = undefined;
     const command = (discardCommand(&command_buf, dir, files, changed) catch return) orelse return;
-    const result = ssh_transport.run(gpa, io, host, command, .{ .timeout_s = query_timeout_s }) catch return;
+    const result = ssh_transport.run(gpa, io, host, command, .{ .timeout_s = ssh_store.query_timeout_s }) catch return;
     result.deinit(gpa);
 }
 
@@ -370,7 +368,7 @@ test "the workspace query reads the directory, staged digests and CPU features" 
     const probe_hex = "a" ** 64;
     const engine_hex = "b" ** 64;
     const state = try parseQuery(
-        marker ++ "\n" ++
+        ssh_store.marker ++ "\n" ++
             "/home/bench/.cache/zzzbench/zzz-1a2b3c4d5e6f\n" ++
             "aarch64\n" ++
             probe_hex ++ "  zzzprobe\n" ++
@@ -386,14 +384,14 @@ test "the workspace query reads the directory, staged digests and CPU features" 
 }
 
 test "a fresh workspace has nothing staged, and a relative directory is refused" {
-    const fresh = try parseQuery(marker ++ "\n/home/pi/.cache/zzzbench/zzz-000000000000\naarch64\n---\nFeatures : fp\n");
+    const fresh = try parseQuery(ssh_store.marker ++ "\n/home/pi/.cache/zzzbench/zzz-000000000000\naarch64\n---\nFeatures : fp\n");
     try std.testing.expect(fresh.probe == null and fresh.engine == null);
-    try std.testing.expectError(error.SshQueryMalformed, parseQuery(marker ++ "\n.cache/zzzbench/zzz-0\naarch64\n---\n"));
-    try std.testing.expectError(error.SshQueryMalformed, parseQuery(marker ++ "\n/home/pi\naarch64\n"));
+    try std.testing.expectError(error.SshQueryMalformed, parseQuery(ssh_store.marker ++ "\n.cache/zzzbench/zzz-0\naarch64\n---\n"));
+    try std.testing.expectError(error.SshQueryMalformed, parseQuery(ssh_store.marker ++ "\n/home/pi\naarch64\n"));
     try std.testing.expectError(error.SshQueryMalformed, parseQuery("/home/pi\naarch64\n---\n"));
     // A login script's output ahead of the reply is named, not read past:
     // the probe session that follows could not skip it.
-    try std.testing.expectError(error.SshShellOutput, parseQuery("motd line\n" ++ marker ++ "\n/home/pi\naarch64\n---\n"));
+    try std.testing.expectError(error.SshShellOutput, parseQuery("motd line\n" ++ ssh_store.marker ++ "\n/home/pi\naarch64\n---\n"));
 }
 
 test "a staged probe counts only if it greets as a session-ready Linux probe" {

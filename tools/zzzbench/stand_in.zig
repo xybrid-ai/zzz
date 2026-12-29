@@ -63,7 +63,8 @@ pub const StandIn = struct {
         self.tmp.cleanup();
     }
 
-    /// A file the script wrote in its directory; "" when there is none.
+    /// A file the script wrote in its directory, read into `buf`; "" when there
+    /// is none.
     pub fn read(self: *StandIn, name: []const u8, buf: []u8) ![]const u8 {
         return self.tmp.dir.readFile(io, name, buf) catch |err| switch (err) {
             error.FileNotFound => "",
@@ -91,7 +92,7 @@ pub const StandIn = struct {
 };
 
 /// `keep` stands in for `process.reportTimeout`, and keeps what that would
-/// have said.
+/// have said, for the one test that is running.
 pub const TimeoutReport = struct {
     /// How many there have been since the last `take`.
     pub var count: usize = 0;

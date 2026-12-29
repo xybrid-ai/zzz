@@ -21,15 +21,13 @@ const workers = @import("workers.zig");
 
 /// Long enough for a first connection over Wi-Fi with mDNS resolution;
 /// a host still silent after it is reported unreachable.
-pub const scan_timeout_s = 8;
-
-const marker = ssh_store.marker;
+const scan_timeout_s = 8;
 
 /// POSIX sh, wrapped in `sh -c` so the user's login shell (bash, zsh, fish)
 /// only has to pass one single-quoted word through. The script itself has
 /// no single quotes, so the wrapping needs no escaping.
 const identity_command = "sh -c '" ++
-    "printf \"%s\\n\" " ++ marker ++ "; " ++
+    "printf \"%s\\n\" " ++ ssh_store.marker ++ "; " ++
     "tr -d \"\\000\" 2>/dev/null </proc/device-tree/model; echo; " ++
     "tr \"\\000\" \" \" 2>/dev/null </proc/device-tree/compatible; echo; " ++
     "uname -m; uname -n; uname -s'";
@@ -61,20 +59,20 @@ pub fn configuredHosts(
     };
     // Counted, never echoed: a rejected entry may hold control bytes.
     if (parsed.skipped > 0) tty.diag(
-        "zzzbench: config.toml: skipped {d} ssh_hosts entr{s} — a host may not be empty, start with '-', or hold ':' or whitespace\n",
-        .{ parsed.skipped, if (parsed.skipped == 1) "y" else "ies" },
+        "zzzbench: config.toml: skipped {d} ssh_hosts entr{s} — {s}\n",
+        .{ parsed.skipped, if (parsed.skipped == 1) "y" else "ies", ssh_transport.host_rule },
     );
     return parsed.hosts;
 }
 
-pub const Hosts = struct {
+const Hosts = struct {
     hosts: []const []const u8,
     /// Entries ssh would misread.
     skipped: usize,
 };
 
 /// The usable entries of `ssh_hosts`, in order, each once, in `arena`.
-pub fn parseHosts(arena: std.mem.Allocator, text: []const u8) !Hosts {
+fn parseHosts(arena: std.mem.Allocator, text: []const u8) !Hosts {
     const hosts = try config_file.stringArray(arena, text, "ssh_hosts");
     var kept: usize = 0;
     var skipped: usize = 0;
@@ -281,7 +279,7 @@ fn upperDupe(arena: std.mem.Allocator, text: []const u8) ![]const u8 {
 }
 
 /// A host's own words, straight from the reply that was parsed.
-pub const Identity = struct {
+const Identity = struct {
     /// Device-tree model ("Raspberry Pi 5 Model B Rev 1.1"); empty off
     /// device-tree machines.
     model: []const u8,
@@ -294,12 +292,12 @@ pub const Identity = struct {
 };
 
 /// The answer to `identity_command`. Borrows `stdout`.
-pub fn parseIdentity(stdout: []const u8) !Identity {
+fn parseIdentity(stdout: []const u8) !Identity {
     ssh_store.expectQuietShell(stdout) catch |err| switch (err) {
         error.SshMarkerMissing => return error.SshIdentityMalformed,
         error.SshShellOutput => return error.SshShellOutput,
     };
-    var lines = std.mem.splitScalar(u8, stdout[marker.len + 1 ..], '\n');
+    var lines = std.mem.splitScalar(u8, stdout[ssh_store.marker.len + 1 ..], '\n');
     var fields: [4][]const u8 = undefined;
     for (&fields) |*field| {
         field.* = std.mem.trim(u8, lines.next() orelse return error.SshIdentityMalformed, " \t\r");
@@ -327,7 +325,7 @@ fn socName(compatible: []const u8) []const u8 {
 
 test "a Raspberry Pi identifies by model and SoC" {
     const identity = try parseIdentity(
-        marker ++ "\n" ++
+        ssh_store.marker ++ "\n" ++
             "Raspberry Pi 5 Model B Rev 1.1\n" ++
             "raspberrypi,5-model-b brcm,bcm2712 \n" ++
             "aarch64\n" ++
@@ -343,18 +341,18 @@ test "a login script that writes to stdout is named, not read past" {
     // The identity alone would parse, but the probe session after it could
     // not: report the host as unusable now, with the reason.
     try std.testing.expectError(error.SshShellOutput, parseIdentity(
-        "Welcome to the example Pi\n" ++ marker ++ "\nRaspberry Pi 5\nbrcm,bcm2712\naarch64\npi\n",
+        "Welcome to the example Pi\n" ++ ssh_store.marker ++ "\nRaspberry Pi 5\nbrcm,bcm2712\naarch64\npi\n",
     ));
 }
 
 test "a host without a device tree identifies by hostname" {
-    const identity = try parseIdentity(marker ++ "\n\n\nx86_64\nexample-builder\nLinux\n");
+    const identity = try parseIdentity(ssh_store.marker ++ "\n\n\nx86_64\nexample-builder\nLinux\n");
     try std.testing.expectEqualStrings("", identity.model);
     try std.testing.expectEqualStrings("", identity.soc);
     try std.testing.expectEqualStrings("x86_64", identity.machine);
     try std.testing.expectEqualStrings("example-builder", identity.nodename);
     try std.testing.expectEqualStrings("Linux", identity.system);
-    const mac = try parseIdentity(marker ++ "\n\n\narm64\nexample-mac\nDarwin\n");
+    const mac = try parseIdentity(ssh_store.marker ++ "\n\n\narm64\nexample-mac\nDarwin\n");
     try std.testing.expectEqualStrings("Darwin", mac.system);
     try std.testing.expect(!isLinux(mac.system) and isLinux("") and isLinux("Linux"));
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
@@ -377,8 +375,8 @@ test "a check folds into its row, keeping an alias the user chose" {
 
 test "identity output without the marker or with fields missing is refused" {
     try std.testing.expectError(error.SshIdentityMalformed, parseIdentity("Raspberry Pi 5\nbcm2712\naarch64\npi\n"));
-    try std.testing.expectError(error.SshIdentityMalformed, parseIdentity(marker ++ "\nRaspberry Pi 5\n"));
-    try std.testing.expectError(error.SshIdentityMalformed, parseIdentity(marker ++ "\nmodel\ncompat\n\nhost\n"));
+    try std.testing.expectError(error.SshIdentityMalformed, parseIdentity(ssh_store.marker ++ "\nRaspberry Pi 5\n"));
+    try std.testing.expectError(error.SshIdentityMalformed, parseIdentity(ssh_store.marker ++ "\nmodel\ncompat\n\nhost\n"));
 }
 
 test "configured hosts keep order, drop repeats and skip what ssh would misread" {
@@ -453,7 +451,7 @@ test "a listing asks eight hosts at a time and keeps their order" {
     defer ssh_transport.setClient(.{});
     const hosts = [_][]const u8{ "pi-0", "pi-1", "pi-2", "pi-3", "pi-4", "pi-5", "pi-6", "pi-7", "pi-8", "pi-9", "pi-10", "pi-11" };
     var crowd: workers.TestCrowd = .{ .io = std.testing.io, .expected = hosts.len };
-    const io = crowd.launching("printf '" ++ marker ++ "\\n\\n\\naarch64\\nboard-%s\\nLinux\\n' \"$1\"");
+    const io = crowd.launching("printf '" ++ ssh_store.marker ++ "\\n\\n\\naarch64\\nboard-%s\\nLinux\\n' \"$1\"");
     const rows = try scan(std.testing.allocator, arena_state.allocator(), io, &hosts);
     try std.testing.expectEqual(@as(usize, 8), crowd.most_present);
     // The last hosts asked answered first.

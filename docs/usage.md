@@ -50,7 +50,8 @@ zig build zzzbench -Doptimize=ReleaseFast -- --devices DEVICE_ID
 Each `adb` command that finds or sets up a phone has 10 seconds to answer, and
 one that does not is named on stderr. Uploads to a phone or an
 [SSH host](#ssh-hosts) take as long as they need, but zzzbench stops one that
-makes no progress for five minutes. Checksums of files on a phone have 10 minutes.
+makes no progress for five minutes. Checksums of files on a phone or an SSH
+host have 10 minutes.
 
 When `adb` or `devicectl` is installed but fails to list its devices, the picker
 opens and says so, even if your Mac is the only device found. Without a terminal,
@@ -195,7 +196,9 @@ model_dirs = ["/absolute/path/to/models"]
 
 Each list in `config.toml` holds up to 256 entries. A longer `ssh_hosts` or
 `ssh_config_exclude` is ignored, and with a longer `model_dirs` no models are
-listed; the message names the list.
+listed; the message names the list. The same goes for a `config.toml` you may not
+read. A directory of models you may not read is named on stderr, and the models
+elsewhere are listed.
 
 ```sh
 zig build zzzbench -Doptimize=ReleaseFast -- models --json   # list what zzzbench found
@@ -381,14 +384,17 @@ with exit status `2`, and a few other command lines have changed:
 | `zzzbench --probe phone:probe.sock` did the same | `zzzbench --probe phone:./probe.sock` |
 | `zzzbench tcp:17879 --probe tcp:17880` added a device called `tcp` that never connected | Give it a label: `zzzbench tcp:17879 --probe phone:tcp:17880` |
 | `zzzbench tcp:17879 tcp:17880` connected to the last one | `zzzbench tcp:17879 --probe phone:tcp:17880` |
+| `zzzbench --devices DEVICE_ID --all` opened only the devices named | Leave out `--all`: `zzzbench --devices DEVICE_ID` |
 | `zzzbench devices help` listed the devices | Prints the help, as `--help` does wherever it stands |
 | `zzzbench ssh check --json my-pi` was refused | Runs, as `zzzbench ssh check my-pi --json` does |
+| `zzzbench ssh check @pi --json` printed a report of a check that could not run | Give the user too, or leave out the `@`: `zzzbench ssh check pi --json`. `@pi`, `pi@`, and a host with control characters or invalid UTF-8 are refused in any endpoint |
 | `ZZZBENCH_RUNS_DIR=DIR zzzbench compare ...` exited with `2` and ran nothing when it could not create its receipt in `DIR` | Runs, prints its numbers, and exits with `0`; a script that needs the receipt checks for it: `ls DIR/*/result.json` |
 
 ### Output Changes
 
-What the JSON says is the same as before. The rest has changed where text was
-lost, cut without saying so, or shown as it came:
+What the JSON says is the same as before, except that hosts and manifests now
+refused are not in it. The rest has changed where text was lost, cut without
+saying so, or shown as it came:
 
 | Output | Before | Now |
 |--------|--------|-----|
@@ -397,6 +403,16 @@ lost, cut without saying so, or shown as it came:
 | A device's label in `--probe-test` | Cut at 48 characters | Whole |
 | A message that quotes `adb`, `devicectl`, `ssh`, or a probe | Ran its lines together, and cut long text without saying so | Starts each line after the first with `\|`, and says how much it cut, as in `[88 B more]` |
 | The name of a command that ran out of time | Cut without saying so when too long to print | Ends in `...` when cut |
+| A phone or SSH host that could not be set up | The name of an error, as in `device setup failed: AdbTimeout` | Says what to do about it, unless the message above it has |
+| `compare` with an engine it cannot use | The name of an error, as in `zzzbench compare: FileNotFound` | Names the engine, and `--engine-bin` |
+| `compare` with a run an engine does not support | Gave the reason twice | Gives it once |
+| `--logos` when its output cannot be written, as on a full disk | `SocketError` | The reason, as in `NoSpaceLeft` |
+| DEL and the characters U+0080 to U+009F in `result.json`, `plan.json`, and the `--json` of `compare`, `devices`, `models`, `engines`, and `ssh check` | Written as they came | Written as `\u` escapes, which a JSON reader turns back into the same characters |
+| `devices` with a host such as `@pi` or `pi@` in `~/.ssh/config` or `ssh_hosts` | Listed, though ssh cannot reach it | Left out, and stderr says how many were |
+| `engines` and `compare` with a manifest that has a NUL byte in a string or an empty `bin.*` path | Took the manifest | Exits with `2`, and names the file and line |
+| A `config.toml`, a directory of models, or `~/.config/zzzbench/engines/` that you may not read | Taken for a missing one | Reported on stderr. `models` exits with `2` for the first, `engines` and `compare` for the last |
+| `engines` and `compare` with an `--engine-dir` or a manifest that cannot be read | The name of an error, as in `engine discovery failed: FileNotFound` | Names the directory or file |
+| What the device picker says of a host with a very long name | Nothing | Shortens the name |
 | The live comparison, and the progress of a model upload | Long names and narrow terminals wrapped their rows | Names are cut to the row; on a narrow terminal the comparison closes up its columns and leaves out words, never part of a number |
 
 The table a live comparison prints when it closes still names the device, model,
@@ -411,8 +427,9 @@ and receipt in full.
 | Model upload record | `$XDG_CACHE_HOME/zzzbench/pushed.json`, else `~/.cache/zzzbench/pushed.json` |
 
 Each receipt holds the plan, the raw output of every process, the result JSON,
-and a `SUMMARY.md`. Receipts can contain local paths, device identifiers, and
-configuration; review them before sharing.
+and a `SUMMARY.md`. It has a directory of its own, named for the time in UTC and
+the run, with `-2` and so on after it if that name is taken. Receipts can contain
+local paths, device identifiers, and configuration; review them before sharing.
 
 A comparison that cannot save all of its receipt still runs and prints its
 numbers. stderr names what is missing after them, and also before the first run

@@ -1,23 +1,13 @@
-//! The comparison coordinator: what actually makes two engines'
-//! numbers comparable.
+//! The comparison coordinator. What makes two engines' numbers comparable is
+//! decided here, in `plan.zig` and in `aggregate.zig`, never by an adapter:
+//! repetitions, statistic and order are the same for every engine.
 //!
-//! Everything that decides fairness lives here, in `plan.zig` and in
-//! `aggregate.zig`, not in the adapters. An adapter declares what its tool
-//! *can* do; the run policy — how many repetitions, which statistic, what
-//! order — is applied identically to every engine in the comparison. A
-//! manifest cannot ask for three repetitions of itself and one of its rival.
-//!
-//! Three rules the rest of the tool is built around:
-//!
-//! 1. **One warm-up per engine, excluded.** The first run of anything on
-//!    a phone pays for page cache and clock ramp.
-//! 2. **Round-major rotating order.** Engines alternate within a round so
-//!    a device that ratchets down across a session drags both arms
-//!    together instead of the one that always ran last.
-//! 3. **No ratio from a partial sample.** A failed repetition leaves the
-//!    other arms running for diagnosis, but the arm it belonged to
-//!    publishes no aggregate. A smaller accidental sample is how a
-//!    published number becomes irreproducible.
+//! 1. **One warm-up per engine, excluded.** The first run on a device pays for
+//!    the page cache and the clock ramp.
+//! 2. **Round-major rotating order.** Every engine runs once in a round, so a
+//!    device that slows down over a session slows all of them.
+//! 3. **No aggregate from a partial sample.** After a failed repetition the
+//!    others still run, for diagnosis, but its engine gets no number.
 
 const std = @import("std");
 const proto = @import("proto");
@@ -44,9 +34,7 @@ pub const Invocation = struct {
     timeout_ms: u32,
 };
 
-/// How a repetition actually gets run. Injected so the fairness rules
-/// above are testable without a device: the coordinator is the part
-/// that has to be right, and it never talks to a socket itself.
+/// How a repetition is run: on a probe, or in a test without a device.
 ///
 /// A repetition is over when `execute` returns. Its sink can still be called,
 /// from the same thread, while the comparison's arena lives; the bytes are
@@ -60,11 +48,8 @@ pub const Transport = struct {
     ) anyerror!exec_client.Outcome,
 };
 
-/// Watches the run without changing it: the audit receipt writes the
-/// raw bytes to disk through this, and a UI renders progress through the
-/// same three calls. Nothing here can fail the run — a receipt that
-/// cannot be written is reported at the end, not by aborting a
-/// measurement halfway.
+/// Watches the run, for the receipt and the screen. None of these calls can
+/// fail it: a receipt that cannot be written is reported at the end.
 pub const Recorder = struct {
     context: *anyopaque,
     started: *const fn (context: *anyopaque, invocation: Invocation) void = noopStarted,
@@ -75,13 +60,13 @@ pub const Recorder = struct {
         bytes: []const u8,
     ) void = noopOutput,
     finished: *const fn (context: *anyopaque, invocation: Invocation, repetition: result_mod.Repetition) void = noopFinished,
-    /// Mid-run signal from a streaming adapter, so a UI can render a run
-    /// that has not finished. Summary adapters never produce one.
+    /// Progress of a streaming adapter during a run. Summary adapters report
+    /// none.
     progress: *const fn (context: *anyopaque, invocation: Invocation, update: engine_parser.Progress) void = noopProgress,
     /// Asked before each repetition. Stopping leaves the repetitions
     /// that did not happen marked `not_run`, so the arm publishes no
     /// aggregate rather than a shorter one.
-    stopRequested: *const fn (context: *anyopaque) bool = noopStop,
+    stop_requested: *const fn (context: *anyopaque) bool = noopStop,
 
     fn noopStarted(_: *anyopaque, _: Invocation) void {}
     fn noopProgress(_: *anyopaque, _: Invocation, _: engine_parser.Progress) void {}
@@ -113,9 +98,8 @@ pub fn execute(
     for (plan.arms, 0..) |arm, index| {
         const count = plan.policy.reps + @as(usize, if (plan.policy.warmup) 1 else 0);
         const repetitions = try arena.alloc(result_mod.Repetition, count);
-        // Pre-filled rather than left undefined: a run stopped part way
-        // still has to serialize, and every slot it never reached must
-        // say so instead of reading as whatever was on the heap.
+        // A comparison that is stopped is still written out, so each repetition
+        // counts as not run until it has.
         for (repetitions, 0..) |*repetition, slot| {
             const round: u8 = @intCast(slot + @as(usize, if (plan.policy.warmup) 0 else 1));
             repetition.* = .{
@@ -154,7 +138,7 @@ pub fn execute(
                 .timeout_ms = plan.policy.timeout_ms,
             };
             if (recorder) |watch| {
-                if (watch.stopRequested(watch.context)) break :rounds;
+                if (watch.stop_requested(watch.context)) break :rounds;
                 watch.started(watch.context, invocation);
             }
             const repetition = try runOnce(gpa, arena, parse_buffer, plan, arm, invocation, transport, recorder);
@@ -202,9 +186,8 @@ fn runOnce(
     defer feed.parser = null;
     const outcome = transport.execute(transport.context, invocation, feed.sink()) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
-        // The run never reached a verdict: the probe went away, or the
-        // client's ceiling fired. Not a measurement, and not the
-        // engine's fault — recorded as its own kind of failure.
+        // The probe went away or stopped answering, which is not the engine's
+        // failure.
         else => return .{
             .round = invocation.round,
             .measured = invocation.round > 0,
@@ -279,7 +262,7 @@ fn runOnce(
 ///   each run's engine is a fresh process none of whose pages were out;
 /// - the device has the firmware interface but would not show it, or a
 ///   read of it failed, because unknown is never clean.
-pub fn conditionsReason(arena: std.mem.Allocator, seen: exec_client.Telemetry) error{OutOfMemory}!?[]const u8 {
+fn conditionsReason(arena: std.mem.Allocator, seen: exec_client.Telemetry) error{OutOfMemory}!?[]const u8 {
     var text: std.Io.Writer.Allocating = .init(arena);
     writeConditions(&text, seen) catch |err| switch (err) {
         // The only way growing memory fails to take a write.
@@ -331,10 +314,8 @@ fn firmwareNames(out: *std.Io.Writer, bits: u8) !void {
     }
 }
 
-/// Fans one run's bytes out to the parser and the recorder. stdout is
-/// parsed; stderr is only recorded, because engines print progress there
-/// and a number lifted out of a progress line is not the number the tool
-/// reported. Both streams reach the receipt verbatim.
+/// Passes one run's bytes to the recorder as they are, and its stdout to the
+/// parser. stderr is not parsed: engines print progress there.
 const ParserSink = struct {
     /// Null once the repetition is over. Whatever arrives then belongs to no
     /// repetition: the parse buffer is the next one's.
@@ -353,9 +334,7 @@ const ParserSink = struct {
         if (stream == .stdout) parser.push(bytes);
         if (self.recorder) |watch| {
             watch.output(watch.context, self.invocation, stream, bytes);
-            // Streaming adapters advance `latest` as frames arrive; a
-            // summary adapter leaves it null and the UI says so rather
-            // than animating a number it does not have.
+            // Null for a summary adapter.
             if (parser.latest) |update| {
                 if (!std.meta.eql(self.last_progress, update)) {
                     self.last_progress = update;
@@ -386,8 +365,7 @@ fn requestedDepth(arm: plan_mod.ArmPlan, policy: plan_mod.Policy) ?u32 {
 const testing = std.testing;
 const json_mod = @import("json.zig");
 
-/// A transport that answers with canned output instead of a device, so
-/// the ordering and aggregation rules can be tested exactly.
+/// A transport that answers with canned output.
 const FakeTransport = struct {
     /// tok/s the arm reports on each round; index 0 is the warm-up.
     prefill: [2][]const f64,
@@ -469,7 +447,7 @@ const FakeTransport = struct {
                 self.decode[invocation.arm][invocation.round],
             },
         );
-        // Deliberately split: a summary parser has to survive chunking.
+        // In two chunks, which the parser has to join.
         sink.write(sink.context, .stdout, body[0 .. body.len / 2]);
         sink.write(sink.context, .stdout, body[body.len / 2 ..]);
         sink.write(sink.context, .stderr, "loading\n");
@@ -517,8 +495,7 @@ test "the warm-up runs, is recorded, and is never aggregated" {
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
     var fake: FakeTransport = .{
-        // Warm-up is deliberately absurd: if it reached the mean, the
-        // aggregate would not be 100/50.
+        // With the warm-up in it the mean would not be 100 and 50.
         .prefill = .{ &.{ 10, 90, 100, 110 }, &.{ 5, 45, 50, 55 } },
         .decode = .{ &.{ 1, 9, 10, 11 }, &.{ 2, 4, 5, 6 } },
     };
@@ -575,8 +552,7 @@ test "one failed repetition costs that arm its aggregate, not the run" {
         null,
     );
 
-    // Every arm still ran every round — a failure is diagnosed, not
-    // aborted around.
+    // Every arm still ran every round.
     try testing.expectEqual(@as(usize, 8), fake.order.items.len);
     try testing.expect(result.arms[0].complete);
     try testing.expect(!result.arms[1].complete);
@@ -801,8 +777,6 @@ test "a stopped run leaves holes, not a shorter sample" {
     try testing.expectEqual(@as(usize, 4), fake.order.items.len);
     for (result.arms) |arm| {
         try testing.expect(!arm.complete);
-        // Two repetitions did happen; publishing their mean would be a
-        // different measurement than the one the policy asked for.
         try testing.expectEqual(@as(?f64, null), arm.metrics.get(.decode).tps);
         try testing.expectEqual(result_mod.Failure.not_run, arm.repetitions[2].failure);
         try testing.expectEqualStrings("not run", arm.repetitions[2].reason);
@@ -816,7 +790,7 @@ const Stopper = struct {
     started_count: usize = 0,
 
     fn recorder(self: *Stopper) Recorder {
-        return .{ .context = self, .started = started, .stopRequested = stopRequested };
+        return .{ .context = self, .started = started, .stop_requested = stopRequested };
     }
 
     fn started(context: *anyopaque, _: Invocation) void {
@@ -850,8 +824,7 @@ test "a streaming adapter's progress reaches the recorder" {
 
     _ = try execute(testing.allocator, arena.allocator(), plan, fake.transport(), watcher.recorder());
 
-    // One update per distinct report, and none at all from the summary
-    // arm — which is the difference the UI labels.
+    // One update per distinct report, and none from the summary arm.
     try testing.expectEqual(@as(usize, 2), watcher.updates);
     try testing.expectEqual(@as(u8, 2), watcher.last.phase);
     try testing.expectEqual(@as(f64, 9), watcher.last.decode_tps);

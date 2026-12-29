@@ -6,15 +6,11 @@
 
 const tui = @import("tuiz");
 
-/// Outer gutter approximating the mock's card padding. Every row
-/// starts this far in, and rules plus right-aligned content stop the
-/// same distance before the terminal edge.
+/// Cells between either edge of the terminal and what a row shows.
 pub const margin: usize = 2;
 
-/// The stacked header + hero + stats needs both a minimum width and a
-/// minimum height: below 20 rows the hero number and its chart can't
-/// coexist, so the bench bails to the too-small message rather than
-/// drawing a broken frame.
+/// A terminal of fewer columns or rows gets a message that it is too small,
+/// and one of more columns is drawn as wide as `max_cols`.
 pub const limits = tui.Limits{
     .min_cols = 56,
     .min_rows = 20,

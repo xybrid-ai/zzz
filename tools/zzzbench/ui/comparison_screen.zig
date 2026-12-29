@@ -1,20 +1,9 @@
-//! The screen a comparison runs behind.
+//! The screen a comparison runs behind, which takes minutes on a phone: the
+//! engine and the round that are running, what the finished repetitions
+//! measured, and the tokens of a streaming adapter as they arrive.
 //!
-//! `zzzbench compare` prints a table when it is over. A comparison on a
-//! phone takes minutes — one model load per repetition, per engine — and
-//! a frozen terminal for that long is indistinguishable from a hang. So
-//! `--vs` draws the run as it happens: which engine is executing, which
-//! round, what the finished repetitions measured, and for a streaming
-//! adapter the tokens as they land.
-//!
-//! It draws through the same canvas, gutter and palette as the
-//! dashboard, for the reason the pickers do: a comparison must not drop
-//! the operator out of the bench's visual language.
-//!
-//! The screen owns no measurement logic. Everything it renders is a
-//! snapshot the coordinator handed it — which is what keeps "what the
-//! table says" and "what the receipt says" the same thing by
-//! construction.
+//! It works out no figure of its own. Everything drawn is in the `View` it is
+//! given, so the screen, the table and the receipt cannot differ.
 
 const std = @import("std");
 const tui = @import("tuiz");
@@ -72,7 +61,7 @@ const Columns = struct {
 const failures_cells = 4;
 
 /// Repetition cells, in the order a reader scans them.
-pub const Cell = enum {
+const Cell = enum {
     pending,
     running,
     done,
@@ -111,9 +100,8 @@ pub const Arm = struct {
     failures: usize = 0,
 };
 
-/// What the streaming arm is doing right now. Summary adapters have no
-/// live signal, which is the distinction the screen labels rather than
-/// papering over with a synthesized one.
+/// What the arm that is running reports. Only a streaming adapter reports
+/// progress.
 pub const Live = struct {
     arm: usize = 0,
     round: u8 = 0,
@@ -236,9 +224,7 @@ fn armRow(
 ) !void {
     var lw: std.Io.Writer = .fixed(&canvas.scratch);
     const is_baseline = index == 0;
-    // The label comes from a manifest — a file the operator may have
-    // copied from anywhere — so it is untrusted text like every other
-    // string this screen did not write itself.
+    // The label is a manifest's, which may come from anywhere.
     try lw.print("{s}{s}", .{
         theme.margin_pad,
         if (is_baseline) theme.accent else theme.reset,
@@ -269,8 +255,6 @@ fn armRow(
     if (arm.failures > 0) try writeFailures(&lw, arm.failures, limit);
     try cutRow(canvas, lw.buffered(), content_w);
 
-    // The live line belongs under the arm producing it, and only a
-    // streaming adapter has one.
     if (v.live) |live| {
         if (live.arm == index and !v.done) try liveRow(canvas, live, content_w);
     }
@@ -321,8 +305,7 @@ fn liveRow(canvas: *tui.Canvas, live: Live, content_w: usize) !void {
             .{ live.token_index, live.tokens_total, live.decode_tps },
         ),
         2 => try lw.print("done · {d:.1} tok/s", .{live.decode_tps}),
-        // A summary adapter reports nothing until it exits; saying so
-        // beats an empty line that reads as a stall.
+        // A summary adapter reports nothing until it exits.
         else => if (!try addWhole(&lw, theme.margin + content_w, "running (no live signal from this adapter)", .{})) {
             try lw.writeAll("running (no live signal)");
         },
@@ -335,8 +318,7 @@ fn liveRow(canvas: *tui.Canvas, live: Live, content_w: usize) !void {
 /// `limit` cells has room for each.
 fn writeMetric(lw: *std.Io.Writer, metric: result_mod.Metric, is_baseline: bool, limit: usize) !void {
     const number = metric.tps orelse {
-        // Nothing yet, or nothing at all — the same dash the table and
-        // the JSON use for "this arm published no number".
+        // The dash the table also uses for an arm without a number.
         return lw.print("{s}      —{s}", .{ theme.faint, theme.reset });
     };
     if (!try addWhole(lw, limit, "{s}{d: >7.2}{s}", .{ theme.text, number, theme.reset })) return;
@@ -408,14 +390,10 @@ fn receiptRow(canvas: *tui.Canvas, v: View, content_w: usize) !void {
     try notedRow(canvas, "receipt", note, v.receipt, content_w);
 }
 
-/// `value` is never ours: a device name arrives off the wire, a model
-/// path off the command line, a receipt path from the filesystem. One
-/// `\x1b` in any of them would let its source move the cursor, repaint
-/// rows, or write the clipboard through OSC 52 — and even without
-/// malice it breaks the layout, because an escape measures as zero
-/// cells. See `tui/sanitize.zig`. A path has no bound worth relying on
-/// either: one wider than the row is cut, and the table printed at the end
-/// has it whole.
+/// `value` is text this program did not write, such as a device's name or a
+/// path, so it is sanitized: an escape in it could move the cursor or write
+/// the clipboard (OSC 52). One wider than the row is cut, and the table
+/// printed at the end has it whole.
 fn metaRow(canvas: *tui.Canvas, key: []const u8, value: []const u8, content_w: usize) !void {
     try notedRow(canvas, key, "", value, content_w);
 }
@@ -520,11 +498,8 @@ test "a run in flight shows which engine is where, and what it is doing" {
     try testing.expect(std.mem.indexOf(u8, frame, "PHONE01") != null);
     try testing.expect(std.mem.indexOf(u8, frame, "3 reps (mean)") != null);
     try testing.expect(std.mem.indexOf(u8, frame, "pp128/tg32") != null);
-    // The live line names the round and the tokens, so a long run is
-    // visibly progressing rather than merely open.
     try testing.expect(std.mem.indexOf(u8, frame, "decoding 12/32") != null);
     try testing.expect(std.mem.indexOf(u8, frame, "87.4 tok/s") != null);
-    // No numbers before the run earns them.
     try testing.expect(std.mem.indexOf(u8, frame, "—") != null);
     try testing.expect(std.mem.indexOf(u8, frame, "1 failed") != null);
     try testing.expect(std.mem.indexOf(u8, frame, "stop after this repetition") != null);
@@ -559,8 +534,6 @@ test "the finished screen carries the ratios and the receipt path" {
     try testing.expect(std.mem.indexOf(u8, frame, "1.48x") != null);
     try testing.expect(std.mem.indexOf(u8, frame, "1.14x") != null);
     try testing.expect(std.mem.indexOf(u8, frame, "20260828-120631-abc") != null);
-    // The baseline carries no ratio against itself in the live view's
-    // ratio column — 1.00x is noise there, the row is the reference.
     try testing.expect(std.mem.indexOf(u8, frame, "stop after") == null);
 }
 
@@ -576,8 +549,7 @@ test "an arm that published nothing renders a dash, not a zero" {
     var buf: [16 * 1024]u8 = undefined;
     const frame = try drawToBuf(v, &buf);
     try testing.expect(std.mem.indexOf(u8, frame, "2 failed") != null);
-    // Both of that arm's metrics render as the same dash the table and
-    // the JSON use, never as a zero that would read as a measurement.
+    // Both of that arm's metrics are dashes: a 0 would read as a measurement.
     var dashes: usize = 0;
     var cursor: usize = 0;
     while (std.mem.indexOfPos(u8, frame, cursor, "—")) |at| : (cursor = at + 3) dashes += 1;
@@ -586,10 +558,6 @@ test "an arm that published nothing renders a dash, not a zero" {
 
 test "text this screen did not write cannot drive the terminal" {
     var v = testView();
-    // A device name arrives off the wire and a model path off the
-    // command line; a manifest label can say anything at all. An escape
-    // in any of them would repaint the screen, and OSC 52 would reach
-    // the clipboard.
     v.device = "Pixel\x1b[2J\x1b]52;c;cGFzcw==\x07";
     v.model = "/tmp/\x1b[31mmodel.gguf";
     v.arms[1].label = "llama\x1b[1;1Hcpp";
@@ -599,7 +567,6 @@ test "text this screen did not write cannot drive the terminal" {
     var buf: [16 * 1024]u8 = undefined;
     const frame = try drawToBuf(v, &buf);
 
-    // The visible text survives; the commands do not.
     try testing.expect(std.mem.indexOf(u8, frame, "Pixel") != null);
     try testing.expect(std.mem.indexOf(u8, frame, "model.gguf") != null);
     try testing.expect(std.mem.indexOf(u8, frame, "\x1b[2J") == null);
@@ -752,8 +719,7 @@ test "completed comparisons keep all engines and the footer within the viewport"
             try testing.expect(std.mem.indexOf(u8, frame, "compare") != null);
             try testing.expect(std.mem.indexOf(u8, frame, v.receipt) != null);
             try testing.expect(std.mem.indexOf(u8, frame, "any key") != null);
-            // A shorter frame must retain both spreads, not merely hide
-            // the overflowing rows; a tall frame retains the full ranges.
+            // Both spreads of every arm, in either form.
             try testing.expectEqual(count, std.mem.count(u8, frame, "20.0%") + std.mem.count(u8, frame, "20.00%"));
             try testing.expectEqual(count, std.mem.count(u8, frame, "40.0%") + std.mem.count(u8, frame, "40.00%"));
             if (rows == 40) try testing.expect(std.mem.indexOf(u8, frame, "range 90.00–110.00") != null);
