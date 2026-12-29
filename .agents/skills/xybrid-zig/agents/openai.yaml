@@ -1,0 +1,4 @@
+interface:
+  display_name: "Xybrid Zig"
+  short_description: "Write and review Zig using Xybrid conventions"
+  default_prompt: "Use $xybrid-zig to review this Zig change for ownership, bounds, and test coverage."
