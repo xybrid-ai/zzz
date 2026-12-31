@@ -198,6 +198,22 @@ pub const Probe = struct {
         self.tmp.cleanup();
     }
 
+    /// Listen on a port of this computer's instead of at `endpoint`, as a
+    /// probe that is reached by a host name does. Returns the port.
+    pub fn listenOnTcp(self: *Probe) !u16 {
+        const listener = try net.socket(std.posix.AF.INET, std.posix.SOCK.STREAM, 0);
+        errdefer net.close(listener);
+        const any: net.Address = .initIp4(.{ 127, 0, 0, 1 }, 0);
+        try net.bind(listener, any.ptr(), any.len());
+        try net.listen(listener, 4);
+        var bound: std.posix.sockaddr.in = undefined;
+        var len: std.posix.socklen_t = @sizeOf(std.posix.sockaddr.in);
+        if (std.c.getsockname(listener, @ptrCast(&bound), &len) != 0) return error.GetSockNameFailed;
+        net.close(self.listener);
+        self.listener = listener;
+        return std.mem.bigToNative(u16, bound.port);
+    }
+
     /// What the last connection sent. Valid until the next `serve`.
     pub fn received(self: *const Probe) []const u8 {
         return self.received_buf[0..self.received_len];

@@ -14,11 +14,14 @@ const net = @import("net_compat");
 const proto = @import("proto");
 const time_compat = @import("time_compat");
 
+const host_lookup = @import("host_lookup.zig");
+const stand_in = @import("stand_in.zig");
 const wire = @import("wire.zig");
 
 /// The part of a connection that is the same for every probe. It owns no
 /// descriptor: the socket and the Hello stay with the device, which hands
-/// them in.
+/// them in. What it does own is a lookup of the device's host name, so it is
+/// for one endpoint.
 pub const Link = struct {
     /// Sized for the largest frame the probe can interleave on the
     /// wire. Magic-dispatch picks the size once the first 4 bytes land
@@ -32,18 +35,33 @@ pub const Link = struct {
     /// The wait after the next failure. It doubles each time, up to
     /// `wire.reconnect_max_ms`.
     backoff_ms: i64 = wire.reconnect_min_ms,
+    lookup: host_lookup.Lookup = .{},
+
+    pub fn deinit(self: *Link) void {
+        self.lookup.deinit();
+    }
 
     /// Connect to `endpoint`, read its Hello into `hello_buf` and ask for its
     /// hardware. The caller owns the socket and gives it back to `drop`. On
     /// failure `hello_buf` is as it was: the last Hello stays on screen, and
-    /// slices of it stay in use, until another has arrived whole.
+    /// slices of it stay in use, until another has arrived whole. A host name
+    /// is waited for, so this is not for the event loop: `reopen` is.
     pub fn open(
         self: *Link,
         endpoint: []const u8,
         hello_buf: *align(@alignOf(proto.Hello)) [@sizeOf(proto.Hello)]u8,
     ) !std.posix.fd_t {
+        return self.openWithin(endpoint, hello_buf, host_lookup.patience_ms);
+    }
+
+    fn openWithin(
+        self: *Link,
+        endpoint: []const u8,
+        hello_buf: *align(@alignOf(proto.Hello)) [@sizeOf(proto.Hello)]u8,
+        lookup_wait_ms: u32,
+    ) !std.posix.fd_t {
         var latest: [@sizeOf(proto.Hello)]u8 align(@alignOf(proto.Hello)) = undefined;
-        const fd = try wire.connectAndReadHello(endpoint, &latest);
+        const fd = try wire.connectAndReadHelloWithin(endpoint, &latest, &self.lookup, lookup_wait_ms);
         hello_buf.* = latest;
         // A connection lost already shows at the next read.
         wire.requestHardwareInfo(fd) catch {};
@@ -55,7 +73,9 @@ pub const Link = struct {
     }
 
     /// `open`, unless the last failure was too short a while ago. Null then,
-    /// and when it fails, which puts the next attempt off.
+    /// and when it fails, which puts the next attempt off. Null too while the
+    /// host name is being looked up: the attempt has not failed, and the next
+    /// turn of the event loop goes on with it.
     pub fn reopen(
         self: *Link,
         endpoint: []const u8,
@@ -63,8 +83,8 @@ pub const Link = struct {
     ) ?std.posix.fd_t {
         const now_ns = time_compat.nanoTimestamp();
         if (now_ns < self.next_retry_at_ns) return null;
-        return self.open(endpoint, hello_buf) catch {
-            self.backOff(now_ns);
+        return self.openWithin(endpoint, hello_buf, 0) catch |err| {
+            if (err != error.LookupUnanswered) self.backOff(now_ns);
             return null;
         };
     }
@@ -262,6 +282,47 @@ test "what a probe sent before it left is taken before the link is lost" {
         for (device.reports[0..device.len]) |report| try std.testing.expectEqualSlices(u8, bytes, std.mem.asBytes(&report));
         try std.testing.expectEqual(0, device.link.read_pos);
     }
+}
+
+test "a link goes on while a host name is looked up, and connects once it is found" {
+    const Resolver = host_lookup.StandInResolver;
+    const hello: proto.Hello = .{};
+    var probe: stand_in.Probe = try .init();
+    defer probe.deinit();
+    const port = try probe.listenOnTcp();
+    var endpoint_buf: [64]u8 = undefined;
+    const endpoint = try std.fmt.bufPrint(&endpoint_buf, "tcp:phone.local:{d}", .{port});
+    var hello_buf: [@sizeOf(proto.Hello)]u8 align(@alignOf(proto.Hello)) = undefined;
+    var link: Link = .{ .lookup = .{ .look_up = Resolver.lookUp } };
+    defer link.deinit();
+
+    // A name nobody answers to: the attempt has failed only once that is known.
+    for ([_]bool{ false, true }) |finds| {
+        Resolver.hold(finds);
+        {
+            defer Resolver.release();
+            const before_ns = time_compat.nanoTimestamp();
+            for (0..100) |_| try std.testing.expectEqual(null, link.reopen(endpoint, &hello_buf));
+            try std.testing.expect(time_compat.nanoTimestamp() - before_ns < std.time.ns_per_s);
+            try std.testing.expectEqual(0, link.next_retry_at_ns);
+            try std.testing.expectEqual(wire.reconnect_min_ms, link.backoff_ms);
+        }
+        try std.testing.expectEqual(1, Resolver.timesAsked());
+        if (finds) break;
+        try std.testing.expectEqual(null, link.reopen(endpoint, &hello_buf));
+        try std.testing.expect(link.next_retry_at_ns > 0);
+        try std.testing.expectEqual(2 * wire.reconnect_min_ms, link.backoff_ms);
+        link.retryNow();
+    }
+
+    probe.greeting = std.mem.asBytes(&hello);
+    const thread = try std.Thread.spawn(.{}, stand_in.Probe.serve, .{&probe});
+    const reopened = link.reopen(endpoint, &hello_buf);
+    if (reopened) |fd| net.close(fd);
+    thread.join();
+    try std.testing.expect(reopened != null);
+    try std.testing.expectEqual(null, probe.failure);
+    try std.testing.expectEqualSlices(u8, std.mem.asBytes(&hello), &hello_buf);
 }
 
 test "a lost link waits twice as long after each failure, up to the limit" {

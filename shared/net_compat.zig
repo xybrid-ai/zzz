@@ -235,12 +235,19 @@ pub const Address = union(enum) {
         };
     }
 
+    /// The address `text` writes out, or null when it is not four numbers
+    /// and so has to be looked up.
+    pub fn parseIp4(text: []const u8, port: u16) ?Address {
+        return initIp4(parseIp4Bytes(text) orelse return null, port);
+    }
+
     /// Build an IPv4 TCP address from either a dotted-quad literal or,
     /// on Darwin hosts, a DNS/mDNS hostname. zzzbench uses this for
     /// non-Android device probes such as `tcp:iphone.local:7779`. A
-    /// name is looked up on the calling thread, without a limit.
+    /// name is looked up on the calling thread, without a limit: the
+    /// bench asks through `host_lookup.zig`, which has one.
     pub fn initIp4Host(host: []const u8, port: u16) Error!Address {
-        if (parseIp4Bytes(host)) |bytes| return initIp4(bytes, port);
+        if (parseIp4(host, port)) |known| return known;
 
         // Linux/Android zzzprobe never needs outbound hostname connects.
         // Keep that path libc-free; Darwin zzzbench already depends on

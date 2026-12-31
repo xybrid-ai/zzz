@@ -139,6 +139,7 @@ pub const Peer = struct {
     pub fn deinit(self: *Peer) void {
         if (self.sock_opt) |s| net.close(s);
         self.sock_opt = null;
+        self.link.deinit();
     }
 };
 

@@ -41,6 +41,7 @@ test {
     _ = @import("exec_client.zig");
     _ = @import("failing_allocator.zig");
     _ = @import("held_messages.zig");
+    _ = @import("host_lookup.zig");
     _ = @import("link.zig");
     _ = @import("logos_preview.zig");
     _ = @import("peer.zig");
