@@ -934,7 +934,7 @@ test "every repository path the documents name exists, and the source map is who
 /// Everything there but what is generated, whatever it is.
 fn repositoryFiles(arena: std.mem.Allocator) ![]const []const u8 {
     var files: std.ArrayList([]const u8) = .empty;
-    try files.appendSlice(arena, try listFiles(arena, &(scanned_dirs ++ .{"assets"}), &.{""}));
+    try files.appendSlice(arena, try listFiles(arena, &(scanned_dirs ++ .{ ".agents", "assets" }), &.{""}));
     var root = try std.Io.Dir.cwd().openDir(io, ".", .{ .iterate = true });
     defer root.close(io);
     var entries = root.iterate();
