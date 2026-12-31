@@ -112,10 +112,16 @@ pub const DeviceSet = struct {
     /// together, for `host_lookup.patience_ms` at most: a peer that can be
     /// reached is connected when this returns, unless its name took longer.
     pub fn connectPeers(self: *DeviceSet, io: std.Io) void {
-        const deadline_ns = time_compat.nanoTimestamp() + @as(i128, host_lookup.patience_ms) * std.time.ns_per_ms;
+        self.connectPeersWithin(io, host_lookup.patience_ms);
+    }
+
+    fn connectPeersWithin(self: *DeviceSet, io: std.Io, lookup_wait_ms: u32) void {
         for (self.peers) |*peer| {
             if (peer.sock_opt == null) peer.tryReconnect();
         }
+        // From here, when every lookup has begun: over SSH a peer that comes
+        // before a name in the list can take longer than the limit to connect.
+        const deadline_ns = time_compat.nanoTimestamp() + @as(i128, lookup_wait_ms) * std.time.ns_per_ms;
         while (time_compat.nanoTimestamp() < deadline_ns) {
             var looking = false;
             for (self.peers) |*peer| {
@@ -325,6 +331,44 @@ test "peers reached by a host name are connected once it is found, and none is w
     try std.testing.expectEqual(null, probe.failure);
     try std.testing.expectEqual(2, Resolver.timesAsked());
     for (peers[1..]) |*peer| try std.testing.expectEqual(null, peer.sock_opt);
+}
+
+test "a slow peer does not use up the time of a host name after it" {
+    const Resolver = host_lookup.StandInResolver;
+    // It lets the bench connect, and never says Hello.
+    var silent: stand_in.Probe = try .init();
+    defer silent.deinit();
+    var probe: stand_in.Probe = try .init();
+    defer probe.deinit();
+    const hello: proto.Hello = .{};
+    probe.greeting = std.mem.asBytes(&hello);
+    var endpoint_buf: [64]u8 = undefined;
+    const by_name = try std.fmt.bufPrint(&endpoint_buf, "tcp:phone.local:{d}", .{try probe.listenOnTcp()});
+    var peers = [_]Peer{
+        .{ .label = "silent", .endpoint = silent.endpoint },
+        .{ .label = "phone", .endpoint = by_name, .link = .{ .lookup = .{ .look_up = Resolver.lookUp } } },
+    };
+    var set: DeviceSet = .{
+        .primary = .{ .endpoint = "/no-such-zzzbench-test-path/primary.sock" },
+        .peers = &peers,
+        .targets = &.{},
+        .policies = @splat(.{}),
+        .threads_pinned = @splat(false),
+    };
+    defer set.deinit();
+
+    Resolver.hold(true);
+    defer Resolver.release();
+    const serving = try std.Thread.spawn(.{}, stand_in.Probe.serve, .{&probe});
+    const answering = try std.Thread.spawn(.{}, Resolver.releaseOnceAsked, .{1});
+    // Less than the silent peer is given for its Hello, about a second.
+    set.connectPeersWithin(std.testing.io, 900);
+    const connected = peers[1].sock_opt != null;
+    peers[1].deinit();
+    answering.join();
+    serving.join();
+    try std.testing.expect(connected);
+    try std.testing.expectEqual(null, peers[0].sock_opt);
 }
 
 test "a device set that is closed gives up the lookups of its devices" {

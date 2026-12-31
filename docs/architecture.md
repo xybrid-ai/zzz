@@ -140,7 +140,7 @@ under [Known Limits](#known-limits).
 | Asking SSH hosts at once | 8 workers | The other hosts wait their turn |
 | SSH sessions and logins open at once | 32 and 16 | The next is refused |
 | A login someone types | 10 minutes | It is ended |
-| Looking up a probe's host name | 5 s for a command, the dashboard's start, or a change of devices, with the peers' names looked up together; no wait to connect a lost probe again; 16 at once | A command fails. The dashboard asks for the answer again on its next turn |
+| Looking up a probe's host name | 5 s for a command, or for the first device at the dashboard's start and after a change of devices; then 5 s for the names of all its peers together; no wait to connect a lost probe again; 16 at once | A command fails, and so does starting the dashboard on that first device. A peer or a lost probe is asked for again on the event loop's next turn |
 | Connecting to a probe | 250 ms once its address is known, then about 1 s for its Hello; 8 s over SSH | The attempt fails; the next follows after 250 ms, then twice as long each time, up to 4 s |
 | A frame from a probe | `proto.max_frame_bytes` | A longer length is a desync: the connection is dropped |
 | An SSH session gone quiet | 20 s | It is closed and connected again |
