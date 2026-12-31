@@ -45,7 +45,8 @@ pub const Link = struct {
     /// hardware. The caller owns the socket and gives it back to `drop`. On
     /// failure `hello_buf` is as it was: the last Hello stays on screen, and
     /// slices of it stay in use, until another has arrived whole. A host name
-    /// is waited for, so this is not for the event loop: `reopen` is.
+    /// is waited for, up to `host_lookup.patience_ms`: this is for a command,
+    /// or a device the operator has just chosen.
     pub fn open(
         self: *Link,
         endpoint: []const u8,
@@ -74,8 +75,8 @@ pub const Link = struct {
 
     /// `open`, unless the last failure was too short a while ago. Null then,
     /// and when it fails, which puts the next attempt off. Null too while the
-    /// host name is being looked up: the attempt has not failed, and the next
-    /// turn of the event loop goes on with it.
+    /// host name is being looked up, which it never waits for: the attempt has
+    /// not failed, and the next turn of the event loop goes on with it.
     pub fn reopen(
         self: *Link,
         endpoint: []const u8,
@@ -298,12 +299,14 @@ test "a link goes on while a host name is looked up, and connects once it is fou
 
     // A name nobody answers to: the attempt has failed only once that is known.
     for ([_]bool{ false, true }) |finds| {
-        Resolver.hold(finds);
         {
+            Resolver.hold(finds);
             defer Resolver.release();
             const before_ns = time_compat.nanoTimestamp();
-            for (0..100) |_| try std.testing.expectEqual(null, link.reopen(endpoint, &hello_buf));
-            try std.testing.expect(time_compat.nanoTimestamp() - before_ns < std.time.ns_per_s);
+            for (0..100) |_| {
+                try std.testing.expectEqual(null, link.reopen(endpoint, &hello_buf));
+                try std.testing.expect(time_compat.nanoTimestamp() - before_ns < std.time.ns_per_s);
+            }
             try std.testing.expectEqual(0, link.next_retry_at_ns);
             try std.testing.expectEqual(wire.reconnect_min_ms, link.backoff_ms);
         }
@@ -322,6 +325,30 @@ test "a link goes on while a host name is looked up, and connects once it is fou
     thread.join();
     try std.testing.expect(reopened != null);
     try std.testing.expectEqual(null, probe.failure);
+    try std.testing.expectEqualSlices(u8, std.mem.asBytes(&hello), &hello_buf);
+}
+
+test "a link that is opened waits for its host name" {
+    const Resolver = host_lookup.StandInResolver;
+    const hello: proto.Hello = .{};
+    var probe: stand_in.Probe = try .init();
+    defer probe.deinit();
+    probe.greeting = std.mem.asBytes(&hello);
+    var endpoint_buf: [64]u8 = undefined;
+    const endpoint = try std.fmt.bufPrint(&endpoint_buf, "tcp:phone.local:{d}", .{try probe.listenOnTcp()});
+    var hello_buf: [@sizeOf(proto.Hello)]u8 align(@alignOf(proto.Hello)) = undefined;
+    var link: Link = .{ .lookup = .{ .look_up = Resolver.lookUp } };
+    defer link.deinit();
+
+    Resolver.hold(true);
+    defer Resolver.release();
+    const serving = try std.Thread.spawn(.{}, stand_in.Probe.serve, .{&probe});
+    const answering = try std.Thread.spawn(.{}, Resolver.releaseOnceAsked, .{1});
+    const opened = link.open(endpoint, &hello_buf);
+    if (opened) |fd| net.close(fd) else |_| {}
+    answering.join();
+    serving.join();
+    _ = try opened;
     try std.testing.expectEqualSlices(u8, std.mem.asBytes(&hello), &hello_buf);
 }
 

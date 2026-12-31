@@ -6,8 +6,10 @@
 
 const std = @import("std");
 const proto = @import("proto");
+const time_compat = @import("time_compat");
 
 const connection = @import("connection.zig");
+const host_lookup = @import("../host_lookup.zig");
 const model_sync = @import("../model_sync.zig");
 const run_policy = @import("../run_policy.zig");
 const ssh_login = @import("../ssh_login.zig");
@@ -19,6 +21,9 @@ const RunPolicy = run_policy.RunPolicy;
 /// adb-forwarded probe to answer, and what an absent peer costs a script.
 const settle_deadline_ms: usize = 3000;
 const settle_step_ms: usize = 50;
+
+/// How often `connectPeers` asks whether a host name has been found.
+const lookup_step_ms: usize = 10;
 
 /// One set at a time: `c` prepares another and puts it in this one's place.
 ///
@@ -100,6 +105,27 @@ pub const DeviceSet = struct {
         if (index == 0) return "primary";
         const peer = &self.peers[index - 1];
         return if (peer.label.len > 0) peer.label else peer.endpoint;
+    }
+
+    /// The first attempt at every peer, for when nothing else has to go on
+    /// meanwhile. Their host names are looked up side by side and waited for
+    /// together, for `host_lookup.patience_ms` at most: a peer that can be
+    /// reached is connected when this returns, unless its name took longer.
+    pub fn connectPeers(self: *DeviceSet, io: std.Io) void {
+        const deadline_ns = time_compat.nanoTimestamp() + @as(i128, host_lookup.patience_ms) * std.time.ns_per_ms;
+        for (self.peers) |*peer| {
+            if (peer.sock_opt == null) peer.tryReconnect();
+        }
+        while (time_compat.nanoTimestamp() < deadline_ns) {
+            var looking = false;
+            for (self.peers) |*peer| {
+                if (!peer.link.lookup.isUnderWay()) continue;
+                peer.tryReconnect();
+                looking = looking or peer.link.lookup.isUnderWay();
+            }
+            if (!looking) return;
+            std.Io.sleep(io, .fromMilliseconds(lookup_step_ms), .awake) catch return;
+        }
     }
 
     /// Waits until every peer has connected, for `settle_deadline_ms` at most.
@@ -234,6 +260,7 @@ pub fn deviceId(endpoint: []const u8) []const u8 {
 const net = @import("net_compat");
 const device = @import("../discovery/device.zig");
 const device_comparison = @import("../device_comparison.zig");
+const stand_in = @import("../stand_in.zig");
 const RunTest = @import("test_support.zig").RunTest;
 const Session = @import("session.zig").Session;
 
@@ -260,6 +287,65 @@ test "a kept Android device that dropped off is prepared again, a connected one 
     const phone = try RunTest.connectPhone(&peers[0]);
     defer net.close(phone);
     try std.testing.expect(!session.devices.needsPreparing(1));
+}
+
+test "peers reached by a host name are connected once it is found, and none is waited for alone" {
+    const Resolver = host_lookup.StandInResolver;
+    var probe: stand_in.Probe = try .init();
+    defer probe.deinit();
+    const hello: proto.Hello = .{};
+    probe.greeting = std.mem.asBytes(&hello);
+    var endpoint_buf: [64]u8 = undefined;
+    const by_name = try std.fmt.bufPrint(&endpoint_buf, "tcp:phone.local:{d}", .{try probe.listenOnTcp()});
+    var peers = [_]Peer{
+        .{ .label = "phone", .endpoint = by_name, .link = .{ .lookup = .{ .look_up = Resolver.lookUp } } },
+        .{ .label = "absent", .endpoint = "/no-such-zzzbench-test-path/probe.sock" },
+        .{ .label = "nowhere", .endpoint = "tcp:nowhere.local:1", .link = .{ .lookup = .{ .look_up = Resolver.lookUp } } },
+    };
+    var set: DeviceSet = .{
+        .primary = .{ .endpoint = "/no-such-zzzbench-test-path/primary.sock" },
+        .peers = &peers,
+        .targets = &.{},
+        .policies = @splat(.{}),
+        .threads_pinned = @splat(false),
+    };
+    defer set.deinit();
+
+    Resolver.hold(true);
+    defer Resolver.release();
+    const serving = try std.Thread.spawn(.{}, stand_in.Probe.serve, .{&probe});
+    // Both names have to be asked for before either is answered.
+    const answering = try std.Thread.spawn(.{}, Resolver.releaseOnceAsked, .{2});
+    set.connectPeers(std.testing.io);
+    const connected = peers[0].sock_opt != null and peers[0].have_hello;
+    peers[0].deinit();
+    answering.join();
+    serving.join();
+    try std.testing.expect(connected);
+    try std.testing.expectEqual(null, probe.failure);
+    try std.testing.expectEqual(2, Resolver.timesAsked());
+    for (peers[1..]) |*peer| try std.testing.expectEqual(null, peer.sock_opt);
+}
+
+test "a device set that is closed gives up the lookups of its devices" {
+    const Resolver = host_lookup.StandInResolver;
+    var peers = [_]Peer{.{ .label = "phone", .endpoint = "tcp:phone.local:1", .link = .{ .lookup = .{ .look_up = Resolver.lookUp } } }};
+    var set: DeviceSet = .{
+        .primary = .{ .endpoint = "tcp:tablet.local:1", .link = .{ .lookup = .{ .look_up = Resolver.lookUp } } },
+        .peers = &peers,
+        .targets = &.{},
+        .policies = @splat(.{}),
+        .threads_pinned = @splat(false),
+    };
+    {
+        defer set.deinit();
+        Resolver.hold(true);
+        try std.testing.expect(!set.primary.tryReconnect());
+        peers[0].tryReconnect();
+        try std.testing.expectEqual(2, Resolver.slotsTaken());
+    }
+    Resolver.release();
+    try std.testing.expectEqual(0, Resolver.slotsTaken());
 }
 
 test "an SSH device stays one row while it reconnects" {

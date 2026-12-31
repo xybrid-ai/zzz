@@ -207,8 +207,9 @@ test "probe platform comes from Hello.platform, else the legacy source inference
 
 // --- connecting ---------------------------------------------------
 
-/// Cap on the time spent in a single connect attempt, but for looking a host
-/// name up, which takes as long as the system does. Picked short so
+/// Cap on the time spent in a single connect attempt once its address is
+/// known. Looking a host name up has a limit of its own: see
+/// `connectWithin`. Picked short so
 /// a peer at a network-unreachable address (`--probe pixel:tcp:
 /// 192.0.2.50:7779` after the wifi drops) doesn't stall the render
 /// loop on the OS-level TCP SYN timeout (20–75 s on Linux/macOS).
@@ -332,8 +333,8 @@ pub fn connectAndReadHello(
 }
 
 /// `connectAndReadHello` with a lookup that outlasts the call, and that it
-/// waits `lookup_wait_ms` for: 0 on the event loop's thread, which asks again
-/// after `LookupUnanswered`.
+/// waits `lookup_wait_ms` for: 0 to connect a lost probe again while there are
+/// frames to draw, and to ask once more after `LookupUnanswered`.
 pub fn connectAndReadHelloWithin(
     endpoint: []const u8,
     hello_buf: *align(@alignOf(proto.Hello)) [@sizeOf(proto.Hello)]u8,
@@ -697,4 +698,20 @@ test "the bench's requests go out as known bytes" {
     try pair.expectSent("Szzz" ++ "\x01\x00" ++ "\x01\x00" ++
         "\x06\x00\x00\x00" ++ "\x06\x00\x00\x00" ++ "\x00\x02\x00\x00" ++ "\x80\x00\x00\x00" ++
         "\x06\x00" ++ "\x00\x00" ++ "\x01" ++ "\x00" ** 3 ++ "m.gguf" ++ "\x00" ** 2);
+}
+
+test "a command connects to a probe by a name macOS knows" {
+    if (!@import("builtin").os.tag.isDarwin()) return error.SkipZigTest;
+    var probe: @import("stand_in.zig").Probe = try .init();
+    defer probe.deinit();
+    var endpoint_buf: [32]u8 = undefined;
+    const endpoint = try std.fmt.bufPrint(&endpoint_buf, "tcp:localhost:{d}", .{try probe.listenOnTcp()});
+    net.close(try connectEndpoint(endpoint));
+    const hello: proto.Hello = .{};
+    probe.greeting = std.mem.asBytes(&hello);
+    // It takes the connection above first, which has ended.
+    probe.serve();
+    const serving = try std.Thread.spawn(.{}, @TypeOf(probe).serve, .{&probe});
+    defer serving.join();
+    try std.testing.expect(probeHello(endpoint) != null);
 }

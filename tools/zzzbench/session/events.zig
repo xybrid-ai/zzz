@@ -7,8 +7,8 @@
 //!
 //! - A lost probe being connected again. One that accepts and says nothing
 //!   holds the loop for the time `wire.connectAndReadHello` gives its Hello,
-//!   about a second, or `ssh_transport.hello_timeout_ns` over SSH; a host name
-//!   is looked up first, for as long as the system takes.
+//!   about a second, or `ssh_transport.hello_timeout_ns` over SSH. Its host
+//!   name is not waited for: the loop asks for it again on its next turn.
 //! - This Mac's engine being asked what it is before a run. One that does not
 //!   answer holds the loop for `engine_contract.info_timeout_s`.
 
@@ -39,8 +39,9 @@ const default_winsize = std.posix.winsize{ .col = 86, .row = 24, .xpixel = 0, .y
 /// Run the dashboard until the operator quits. `session` stays connected; the
 /// caller closes it.
 pub fn run(session: *Session) !void {
-    // A peer that cannot be reached is tried again by the loop.
-    for (session.devices.peers) |*p| p.tryReconnect();
+    // Nothing is drawn yet, and the first key may be `r`. A peer that cannot
+    // be reached is tried again by the loop.
+    session.devices.connectPeers(session.io);
 
     // With a stdin that is no terminal the dashboard runs without keys.
     const has_keys = try tty.enterScreen(.stdout);

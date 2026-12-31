@@ -3,8 +3,9 @@
 //! Every iOS device is reached by a `.local` name. macOS takes seconds to
 //! give up on one that is unplugged, and a lookup cannot be called off. So
 //! each runs on a thread of its own, and a caller waits for no longer than it
-//! says: the event loop not at all, a command that has nothing to draw for up
-//! to `patience_ms`.
+//! says: not at all to connect a lost probe again while there are frames to
+//! draw, and up to `patience_ms` for a command, or for a device the operator
+//! has just chosen.
 
 const std = @import("std");
 const net = @import("net_compat");
@@ -40,6 +41,11 @@ pub const Lookup = struct {
         self.slot = null;
     }
 
+    /// Whether the answer to a lookup it began has still to be taken.
+    pub fn isUnderWay(self: *const Lookup) bool {
+        return self.slot != null;
+    }
+
     /// The address of `host`, waiting for up to `wait_ms`. After
     /// `LookupUnanswered` the lookup goes on, and the next call asks for its
     /// answer: that call must name the same host and port. An address written
@@ -63,6 +69,9 @@ pub const Lookup = struct {
 /// Every device of a session may have a lookup under way, beside those given
 /// up when the devices were changed.
 const max_lookups = 16;
+
+/// Any thread may take a free one, by its `state`. After that it belongs to
+/// the caller that took it and to the lookup's own thread.
 var slots: [max_lookups]Slot = @splat(.{});
 
 /// One lookup, shared by the thread that does it and the caller that began it.
@@ -132,80 +141,103 @@ fn pause(ms: u32) void {
     _ = std.c.nanosleep(&wanted, null);
 }
 
-/// A system resolver that answers when a test lets it.
+/// A system resolver that answers when a test lets it. One test at a time.
 pub const StandInResolver = struct {
+    // Written by the thread of the test, but for `asked`; read by the threads
+    // of the lookups.
     var held: std.atomic.Value(bool) = .init(false);
+    var finds: std.atomic.Value(bool) = .init(true);
+    /// Counted by the threads of the lookups.
     var asked: std.atomic.Value(u32) = .init(0);
-    var known: std.atomic.Value(bool) = .init(true);
 
-    /// Hold every lookup from here on until `release`.
-    pub fn hold(finds: bool) void {
+    /// The longest anything here waits, so that a test fails and does not hang.
+    const limit_ns: i128 = 5 * std.time.ns_per_s;
+
+    /// Hold every lookup from here on until `release`, and then find each
+    /// name on this computer, or none.
+    pub fn hold(names_are_found: bool) void {
         asked.store(0, .monotonic);
-        known.store(finds, .monotonic);
+        finds.store(names_are_found, .monotonic);
         held.store(true, .release);
     }
 
     /// Answer the lookups held, and wait until their threads have left. Those
-    /// not given up must have been taken by their callers, or be taken next.
+    /// not given up are then their callers' to take. Does no harm twice.
     pub fn release() void {
         held.store(false, .release);
-        while (countRunning() > 0) pause(1);
+        const deadline_ns = time_compat.nanoTimestamp() + limit_ns;
+        while (anyRunning() and time_compat.nanoTimestamp() < deadline_ns) pause(1);
+    }
+
+    /// `release`, once `count` names have been asked for. For a thread of its
+    /// own, while the test's waits for the answers.
+    pub fn releaseOnceAsked(count: u32) void {
+        const deadline_ns = time_compat.nanoTimestamp() + limit_ns;
+        while (timesAsked() < count and time_compat.nanoTimestamp() < deadline_ns) pause(1);
+        release();
     }
 
     pub fn timesAsked() u32 {
         return asked.load(.acquire);
     }
 
+    pub fn slotsTaken() usize {
+        var count: usize = 0;
+        for (&slots) |*slot| count += @intFromBool(slot.state.load(.acquire) != .free);
+        return count;
+    }
+
     pub fn lookUp(_: []const u8, port: u16) net.Error!net.Address {
         _ = asked.fetchAdd(1, .acq_rel);
-        while (held.load(.acquire)) pause(1);
-        if (!known.load(.monotonic)) return error.SocketError;
+        const deadline_ns = time_compat.nanoTimestamp() + limit_ns;
+        while (held.load(.acquire)) {
+            if (time_compat.nanoTimestamp() >= deadline_ns) return error.SocketError;
+            pause(1);
+        }
+        if (!finds.load(.monotonic)) return error.SocketError;
         return .initIp4(.{ 127, 0, 0, 1 }, port);
     }
 
-    fn countRunning() usize {
-        var count: usize = 0;
+    fn anyRunning() bool {
         for (&slots) |*slot| switch (slot.state.load(.acquire)) {
-            .running, .abandoned => count += 1,
+            .running, .abandoned => return true,
             .free, .answered => {},
         };
-        return count;
+        return false;
     }
 };
 
-fn countTaken() usize {
-    var count: usize = 0;
-    for (&slots) |*slot| count += @intFromBool(slot.state.load(.acquire) != .free);
-    return count;
-}
+const localhost_7779: net.Address = .initIp4(.{ 127, 0, 0, 1 }, 7779);
 
 test "a caller that cannot wait is told so at once, and has the answer when it is there" {
     for ([_]bool{ true, false }) |finds| {
         StandInResolver.hold(finds);
+        defer StandInResolver.release();
         var lookup: Lookup = .{ .look_up = StandInResolver.lookUp };
         defer lookup.deinit();
         const before_ns = time_compat.nanoTimestamp();
         for (0..100) |_| try std.testing.expectError(error.LookupUnanswered, lookup.address("phone.local", 7779, 0));
-        // A hundred turns of the event loop, against a resolver that never
-        // answers. The limit is generous for a busy machine.
+        // A hundred turns of the event loop, while the system does not answer.
+        // The limit is generous, for a busy machine.
         try std.testing.expect(time_compat.nanoTimestamp() - before_ns < std.time.ns_per_s);
+        try std.testing.expect(lookup.isUnderWay());
 
         StandInResolver.release();
         // One lookup, however often its answer was asked for.
         try std.testing.expectEqual(1, StandInResolver.timesAsked());
         if (finds) {
-            const found = try lookup.address("phone.local", 7779, 0);
-            try std.testing.expectEqual(net.Address.initIp4(.{ 127, 0, 0, 1 }, 7779).in, found.in);
+            try std.testing.expectEqual(localhost_7779.in, (try lookup.address("phone.local", 7779, 0)).in);
         } else {
             try std.testing.expectError(error.SocketError, lookup.address("phone.local", 7779, 0));
         }
-        try std.testing.expectEqual(null, lookup.slot);
-        try std.testing.expectEqual(0, countTaken());
+        try std.testing.expect(!lookup.isUnderWay());
+        try std.testing.expectEqual(0, StandInResolver.slotsTaken());
     }
 }
 
 test "a caller that waits has the answer, or is told when its time is up" {
     StandInResolver.hold(true);
+    defer StandInResolver.release();
     var lookup: Lookup = .{ .look_up = StandInResolver.lookUp };
     defer lookup.deinit();
     const before_ns = time_compat.nanoTimestamp();
@@ -217,46 +249,44 @@ test "a caller that waits has the answer, or is told when its time is up" {
     // The next is a new lookup: the phone may have another address by then.
     _ = try lookup.address("phone.local", 7779, patience_ms);
     try std.testing.expectEqual(2, StandInResolver.timesAsked());
-    try std.testing.expectEqual(0, countTaken());
+    try std.testing.expectEqual(0, StandInResolver.slotsTaken());
 }
 
 test "a lookup given up frees its slot once it is answered, and there are only so many" {
     StandInResolver.hold(true);
+    defer StandInResolver.release();
     var lookups: [max_lookups]Lookup = @splat(.{ .look_up = StandInResolver.lookUp });
+    defer for (&lookups) |*lookup| lookup.deinit();
     for (&lookups) |*lookup| try std.testing.expectError(error.LookupUnanswered, lookup.address("phone.local", 7779, 0));
     // Given up or not, a lookup the system is still at keeps its slot.
     for (lookups[1..]) |*lookup| lookup.deinit();
-    try std.testing.expectEqual(max_lookups, countTaken());
+    try std.testing.expectEqual(max_lookups, StandInResolver.slotsTaken());
     var another: Lookup = .{ .look_up = StandInResolver.lookUp };
+    defer another.deinit();
     try std.testing.expectError(error.TooManyLookups, another.address("phone.local", 7779, 0));
-    try std.testing.expectEqual(null, another.slot);
+    try std.testing.expect(!another.isUnderWay());
 
     StandInResolver.release();
-    try std.testing.expectEqual(1, countTaken());
+    try std.testing.expectEqual(1, StandInResolver.slotsTaken());
     // Answered, and then given up.
     lookups[0].deinit();
-    try std.testing.expectEqual(0, countTaken());
+    try std.testing.expectEqual(0, StandInResolver.slotsTaken());
     _ = try another.address("phone.local", 7779, patience_ms);
 }
 
-test "an address written out is not looked up, nor is a name no system would know" {
+test "an address written out is not looked up, nor is a name that cannot be one" {
     StandInResolver.hold(true);
     defer StandInResolver.release();
     var lookup: Lookup = .{ .look_up = StandInResolver.lookUp };
     defer lookup.deinit();
-    const known = try lookup.address("192.0.2.7", 7779, 0);
-    try std.testing.expectEqual(net.Address.initIp4(.{ 192, 0, 2, 7 }, 7779).in, known.in);
+    try std.testing.expectEqual(localhost_7779.in, (try lookup.address("127.0.0.1", 7779, 0)).in);
     for ([_][]const u8{ "", "a" ** (host_bytes_max + 1) }) |name| {
         try std.testing.expectError(error.SocketError, lookup.address(name, 7779, 0));
     }
-    try std.testing.expectEqual(0, StandInResolver.timesAsked());
-}
+    try std.testing.expectEqual(0, StandInResolver.slotsTaken());
 
-test "macOS answers for a name of its own" {
-    if (!@import("builtin").os.tag.isDarwin()) return error.SkipZigTest;
-    var lookup: Lookup = .{};
-    defer lookup.deinit();
-    const found = try lookup.address("localhost", 7779, patience_ms);
-    try std.testing.expectEqual(net.Address.initIp4(.{ 127, 0, 0, 1 }, 7779).in.addr, found.in.addr);
-    try std.testing.expectEqual(std.mem.nativeToBig(u16, 7779), found.in.port);
+    StandInResolver.release();
+    for ([_][]const u8{ "a", "a" ** host_bytes_max }) |name| {
+        try std.testing.expectEqual(localhost_7779.in, (try lookup.address(name, 7779, patience_ms)).in);
+    }
 }
