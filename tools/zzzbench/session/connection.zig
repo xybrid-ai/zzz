@@ -29,6 +29,7 @@ pub const Connection = struct {
     pub fn deinit(self: *Connection) void {
         if (self.sock_opt) |fd| net.close(fd);
         self.sock_opt = null;
+        self.link.deinit();
     }
 
     pub fn hello(self: *const Connection) *const proto.Hello {

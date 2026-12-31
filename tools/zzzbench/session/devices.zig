@@ -175,6 +175,7 @@ fn install(
         session.scheduleReconnect();
         return;
     };
+    session.devices.connectPeers(session.io);
     session.devices.settlePeers(session.io);
     session.devices.adoptPeerCoreCounts();
     if (session.selection.current()) |model| {

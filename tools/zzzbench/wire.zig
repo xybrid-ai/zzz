@@ -8,6 +8,7 @@ const std = @import("std");
 const proto = @import("proto");
 const net = @import("net_compat");
 const time_compat = @import("time_compat");
+const host_lookup = @import("host_lookup.zig");
 const ssh_transport = @import("ssh_transport.zig");
 
 /// Reconnect backoff bounds, shared by the primary probe and every
@@ -206,8 +207,9 @@ test "probe platform comes from Hello.platform, else the legacy source inference
 
 // --- connecting ---------------------------------------------------
 
-/// Cap on the time spent in a single connect attempt, but for looking a host
-/// name up, which takes as long as the system does. Picked short so
+/// Cap on the time spent in a single connect attempt once its address is
+/// known. Looking a host name up has a limit of its own: see
+/// `connectWithin`. Picked short so
 /// a peer at a network-unreachable address (`--probe pixel:tcp:
 /// 192.0.2.50:7779` after the wifi drops) doesn't stall the render
 /// loop on the OS-level TCP SYN timeout (20–75 s on Linux/macOS).
@@ -238,20 +240,29 @@ pub fn parseTcpEndpoint(endpoint: []const u8) !TcpEndpoint {
     };
 }
 
+/// Connect to the probe, for a caller that has nothing to draw meanwhile: a
+/// host name is given `host_lookup.patience_ms` to be found.
+pub fn connectEndpoint(endpoint: []const u8) !net.fd_t {
+    var lookup: host_lookup.Lookup = .{};
+    defer lookup.deinit();
+    return connectWithin(endpoint, &lookup, host_lookup.patience_ms);
+}
+
 /// Connect to the probe with a latency bounded by `connect_timeout_ms`, plus
-/// the lookup of a host name if there is one. The socket is created
-/// `SOCK_NONBLOCK` so `connect()` returns immediately with
+/// `lookup_wait_ms` when the endpoint has a host name to look up. After
+/// `LookupUnanswered`, a call with the same `lookup` goes on with it. The
+/// socket is created `SOCK_NONBLOCK` so `connect()` returns immediately with
 /// `EINPROGRESS`; we then poll() up to `connect_timeout_ms` for
 /// POLL.OUT and check SO_ERROR to confirm the connect actually
 /// succeeded vs. the peer rejecting after the SYN. The returned fd
 /// stays non-blocking — the rest of the bench polls before every read,
 /// so blocking semantics aren't required.
-pub fn connectEndpoint(endpoint: []const u8) !net.fd_t {
+fn connectWithin(endpoint: []const u8, lookup: *host_lookup.Lookup, lookup_wait_ms: u32) !net.fd_t {
     if (ssh_transport.isSsh(endpoint)) return ssh_transport.connect(endpoint);
     if (std.mem.startsWith(u8, endpoint, "tcp:")) {
         const tcp = try parseTcpEndpoint(endpoint);
         const addr = if (tcp.host) |host|
-            try net.Address.initIp4Host(host, tcp.port)
+            try lookup.address(host, tcp.port, lookup_wait_ms)
         else
             net.Address.initIp4(.{ 127, 0, 0, 1 }, tcp.port);
         const sock = try net.socket(
@@ -311,12 +322,26 @@ fn connectWithTimeout(
 /// and at every reconnect: the user can swap phones mid-session, and the
 /// title bar names the current device. A Hello that cannot be used is a
 /// different error from a failed connect, though the dashboard retries
-/// after either.
+/// after either. For a caller that can wait, as `connectEndpoint` is.
 pub fn connectAndReadHello(
     endpoint: []const u8,
     hello_buf: *align(@alignOf(proto.Hello)) [@sizeOf(proto.Hello)]u8,
 ) !std.posix.fd_t {
-    const sock = try connectEndpoint(endpoint);
+    var lookup: host_lookup.Lookup = .{};
+    defer lookup.deinit();
+    return connectAndReadHelloWithin(endpoint, hello_buf, &lookup, host_lookup.patience_ms);
+}
+
+/// `connectAndReadHello` with a lookup that outlasts the call, and that it
+/// waits `lookup_wait_ms` for: 0 to connect a lost probe again while there are
+/// frames to draw, and to ask once more after `LookupUnanswered`.
+pub fn connectAndReadHelloWithin(
+    endpoint: []const u8,
+    hello_buf: *align(@alignOf(proto.Hello)) [@sizeOf(proto.Hello)]u8,
+    lookup: *host_lookup.Lookup,
+    lookup_wait_ms: u32,
+) !std.posix.fd_t {
+    const sock = try connectWithin(endpoint, lookup, lookup_wait_ms);
     errdefer net.close(sock);
 
     // One deadline for the whole Hello, not for its first byte: TCP can
@@ -673,4 +698,20 @@ test "the bench's requests go out as known bytes" {
     try pair.expectSent("Szzz" ++ "\x01\x00" ++ "\x01\x00" ++
         "\x06\x00\x00\x00" ++ "\x06\x00\x00\x00" ++ "\x00\x02\x00\x00" ++ "\x80\x00\x00\x00" ++
         "\x06\x00" ++ "\x00\x00" ++ "\x01" ++ "\x00" ** 3 ++ "m.gguf" ++ "\x00" ** 2);
+}
+
+test "a command connects to a probe by a name macOS knows" {
+    if (!@import("builtin").os.tag.isDarwin()) return error.SkipZigTest;
+    var probe: @import("stand_in.zig").Probe = try .init();
+    defer probe.deinit();
+    var endpoint_buf: [32]u8 = undefined;
+    const endpoint = try std.fmt.bufPrint(&endpoint_buf, "tcp:localhost:{d}", .{try probe.listenOnTcp()});
+    net.close(try connectEndpoint(endpoint));
+    const hello: proto.Hello = .{};
+    probe.greeting = std.mem.asBytes(&hello);
+    // It takes the connection above first, which has ended.
+    probe.serve();
+    const serving = try std.Thread.spawn(.{}, @TypeOf(probe).serve, .{&probe});
+    defer serving.join();
+    try std.testing.expect(probeHello(endpoint) != null);
 }

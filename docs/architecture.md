@@ -76,6 +76,7 @@ execution paths.
 | `tools/zzzbench/engine_manifest.zig`, `engine_registry.zig`, `engines/` | Manifest validation, discovery, overrides; the built-in manifests |
 | `tools/zzzbench/engine_command.zig`, `engine_parser.zig` | Direct argument construction and output interpretation |
 | `tools/zzzbench/exec_client.zig`, `wire.zig`, `link.zig` | Probe requests, responses, connecting and reconnecting |
+| `tools/zzzbench/host_lookup.zig` | Looking up a probe's host name without holding up the event loop |
 | `tools/zzzbench/engine.zig` | Direct host runner and engine progress state |
 | `tools/zzzbench/process.zig` | Every child process: starting, reading, limiting, and ending it |
 | `tools/zzzbench/discovery/`, `bundle.zig`, `model_sync.zig` | Device discovery, supplied-binary setup, model transfer |
@@ -139,6 +140,7 @@ under [Known Limits](#known-limits).
 | Asking SSH hosts at once | 8 workers | The other hosts wait their turn |
 | SSH sessions and logins open at once | 32 and 16 | The next is refused |
 | A login someone types | 10 minutes | It is ended |
+| Looking up a probe's host name | 5 s for a command, or for the first device at the dashboard's start and after a change of devices; then 5 s for the names of all its peers together; no wait to connect a lost probe again; 16 at once | A command fails, and so does starting the dashboard on that first device. A peer or a lost probe is asked for again on the event loop's next turn |
 | Connecting to a probe | 250 ms once its address is known, then about 1 s for its Hello; 8 s over SSH | The attempt fails; the next follows after 250 ms, then twice as long each time, up to 4 s |
 | A frame from a probe | `proto.max_frame_bytes` | A longer length is a desync: the connection is dropped |
 | An SSH session gone quiet | 20 s | It is closed and connected again |
@@ -234,8 +236,8 @@ this section says otherwise. Remove an entry with the change that makes it untru
   limit on that, since a shortened stream could not be checked again.
 - A lost probe that accepts a connection and says nothing holds the dashboard for
   the time its Hello is given, on every attempt.
-- Looking up a probe's host name, as every iOS device has one, takes as long as
-  macOS does to answer, on every attempt to connect. The dashboard waits for it.
+- A thread that looks up a host name lasts for as long as macOS takes to answer,
+  since a lookup cannot be called off. The bench does not wait for it when it exits.
 - An SSH session's own thread waits for as long as it takes the system to give up a
   killed `ssh`. The bench does not wait for that thread longer than 5 s when it
   exits.
